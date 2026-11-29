@@ -1292,15 +1292,22 @@ export default function Today() {
       {!hasSummaryFood ? <p className="text-sm text-text-2">{t('Sin registros')}</p>
         : !target || summaryStates.length === 0 ? <p className="text-sm text-text-2">{t('Sin objetivos')}</p>
           : <div className="grid grid-cols-2 rounded-xl bg-surface-2 px-3 py-1">
-              {summaryStates.map((state, index) => (
-                <div key={state.meta.key} className={`min-w-0 py-2.5 ${index % 2 ? 'border-l border-border pl-3' : 'pr-3'} ${index > 1 ? 'border-t border-border' : ''}`}>
-                  <span className="block text-xs leading-tight text-text-3">{t(state.label)}</span>
-                  {state.coupled ? <span className={`block mt-1 text-sm ${state.color}`}>{t('Según energía')}</span>
-                    : <span className={`block mt-1 font-mono tabular-nums text-lg leading-tight whitespace-nowrap ${state.color}`}>
-                        {state.difference == null ? t(state.coverage === 'unknown' ? 'Sin dato' : 'Datos parciales') : <>{state.difference > 0 ? '+' : ''}{round(state.difference, state.meta.decimals)} <span className="text-xs">{state.meta.unit}</span></>}
-                      </span>}
-                </div>
-              ))}
+              {summaryStates.map((state, index) => {
+                const partial = state.coverage === 'partial';
+                const amount = partial ? state.value : state.difference;
+                return (
+                  <div key={state.meta.key} className={`min-w-0 py-2.5 ${index % 2 ? 'border-l border-border pl-3' : 'pr-3'} ${index > 1 ? 'border-t border-border' : ''}`}>
+                    <span className="block text-xs leading-tight text-text-3">{t(state.label)}</span>
+                    {state.coupled ? <span className={`block mt-1 text-sm ${state.color}`}>{t('Según energía')}</span>
+                      : <>
+                          <span className={`block mt-1 font-mono tabular-nums text-lg leading-tight whitespace-nowrap ${state.color}`}>
+                            {amount == null ? t('Sin dato') : <>{!partial && amount > 0 ? '+' : ''}{round(amount, state.meta.decimals)} <span className="text-xs">{state.meta.unit}</span></>}
+                          </span>
+                          {partial && amount != null && <span className="block text-xs text-text-3">{t('Parcial')}</span>}
+                        </>}
+                  </div>
+                );
+              })}
             </div>}
     </div>
   );

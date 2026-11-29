@@ -2944,6 +2944,9 @@ private struct JournalSummary: View {
                             Text(store.tr(label)).font(.nutriSans(12)).foregroundStyle(palette.text3)
                             Text(liveValue(s)).font(s.coupled ? .nutriSans(14) : .nutriMono(18))
                                 .foregroundStyle(s.color(palette)).lineLimit(1).minimumScaleFactor(0.65)
+                            if !s.coupled, s.coverage == .partial, s.value != nil {
+                                Text(store.tr("Parcial")).font(.nutriSans(12)).foregroundStyle(palette.text3)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 10).padding(.horizontal, 12)
@@ -2957,7 +2960,8 @@ private struct JournalSummary: View {
 
     private func liveValue(_ s: JournalNutrient) -> String {
         if s.coupled { return store.tr("Según energía") }
-        guard let value = s.value, s.coverage == .complete else { return store.tr(s.coverage == .unknown ? "Sin dato" : "Datos parciales") }
+        guard let value = s.value else { return store.tr("Sin dato") }
+        if s.coverage == .partial { return "\(s.amount(store)) \(s.unit)" }
         let delta: Double
         if let minimum = s.bounds.min, value < minimum {
             delta = value - minimum

@@ -435,6 +435,38 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
+    func testLocalDemoLiveDifferenceShowsPartialPotassiumAsGramsChange() {
+        let app = launch(demo: true)
+        let add = app.buttons["today.add"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.tap()
+        let search = app.textFields["entryEditor.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5), app.debugDescription)
+        search.tap()
+        search.typeText("Avena integral")
+        let choice = app.buttons["Avena integral"]
+        XCTAssertTrue(choice.waitForExistence(timeout: 5), app.debugDescription)
+        choice.tap()
+
+        let amount = app.textFields["entryEditor.amount"]
+        XCTAssertTrue(amount.waitForExistence(timeout: 5), app.debugDescription)
+        amount.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), app.debugDescription)
+        keyboard.keys["1"].tap()
+        keyboard.keys["5"].tap()
+        app.buttons["keyboard.done"].tap()
+        // The day already has 447.35 mg observed. Avena integral adds 429 mg per 100 g.
+        XCTAssertTrue(app.staticTexts["512 mg"].waitForExistence(timeout: 5), app.debugDescription)
+        amount.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), app.debugDescription)
+        keyboard.keys["0"].tap()
+        app.buttons["keyboard.done"].tap()
+        XCTAssertTrue(app.staticTexts["1091 mg"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Parcial"].exists, app.debugDescription)
+    }
+
+    @MainActor
     private func assertEntryFooter(_ label: String, keyboard: XCUIElement, in app: XCUIApplication) {
         let save = app.buttons["entryEditor.save"]
         let done = app.buttons["keyboard.done"]
