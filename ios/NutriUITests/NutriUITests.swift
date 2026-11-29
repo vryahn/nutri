@@ -435,7 +435,7 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
-    func testLocalDemoLiveDifferenceShowsPartialPotassiumAsGramsChange() {
+    func testLocalDemoLiveDifferenceShowsPartialSodiumAsGramsChange() {
         let app = launch(demo: true)
         let add = app.buttons["today.add"]
         XCTAssertTrue(add.waitForExistence(timeout: 10))
@@ -456,14 +456,16 @@ final class NutriUITests: XCTestCase {
         keyboard.keys["1"].tap()
         keyboard.keys["5"].tap()
         app.buttons["keyboard.done"].tap()
-        // The day already has 447.35 mg observed. Avena integral adds 429 mg per 100 g.
-        XCTAssertTrue(app.staticTexts["512 mg"].waitForExistence(timeout: 5), app.debugDescription)
+        let liveSummary = app.scrollViews.containing(.staticText, identifier: "HOY · DIFERENCIA EN VIVO").firstMatch
+        // The day already has 85.9 mg observed. Avena integral adds 2 mg per 100 g.
+        XCTAssertTrue(liveSummary.staticTexts["86 mg"].waitForExistence(timeout: 5), app.debugDescription)
         amount.tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5), app.debugDescription)
         keyboard.keys["0"].tap()
         app.buttons["keyboard.done"].tap()
-        XCTAssertTrue(app.staticTexts["1091 mg"].waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Parcial"].exists, app.debugDescription)
+        XCTAssertTrue(liveSummary.staticTexts["89 mg"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(liveSummary.staticTexts["Parcial"].exists, app.debugDescription)
+        capture("Sodio parcial en la diferencia en vivo")
     }
 
     @MainActor
