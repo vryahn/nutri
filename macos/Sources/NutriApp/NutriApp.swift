@@ -7,11 +7,11 @@ import UIKit
 @main
 struct NutriApplication {
     @MainActor
-    static func main() {
+    static func main() async {
         #if DEBUG && os(macOS)
         if ProcessInfo.processInfo.arguments.contains("--module-checks") {
             do {
-                try runModuleChecks()
+                try await runModuleChecks()
                 print("Nutri module checks passed.")
                 return
             } catch {
@@ -102,7 +102,7 @@ struct NutriApp: App {
             .preferredColorScheme(colorScheme)
             .environment(\.locale, Locale(identifier: store.lang == "en" ? "en_US" : "es_MX"))
             .task { await store.bootstrap() }
-            .onChange(of: scenePhase) { _, phase in if phase == .active { store.flush(resetBackoff: true) } }
+            .onChange(of: scenePhase) { _, phase in if phase == .active { store.resume() } }
     }
 
     private var colorScheme: ColorScheme? {
@@ -357,7 +357,7 @@ struct RootView: View {
                 .overlayPreferenceValue(NutriPresentedModalKey.self) { modal in
                     if let modal {
                         NutriModal(close: modal.close, maxWidth: modal.maxWidth,
-                                   scrimOpacity: modal.scrimOpacity, fullscreen: modal.fullscreen) {
+                                   scrimOpacity: modal.scrimOpacity, fullscreen: modal.fullscreen, topAligned: modal.topAligned) {
                             modal.content.id(modal.id)
                         }
                     }

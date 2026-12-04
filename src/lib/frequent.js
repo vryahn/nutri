@@ -88,7 +88,7 @@ export function refreshFrequent(userId, date) {
 }
 
 // Rank the closed 30-day history; grams stay an ordinary, editable mode suggestion.
-export function rankFrequent(rows, { date, labelId, waterFoodId, dayEntries, dayEntriesReady = false } = {}) {
+function rankHistory(rows, { date, labelId, waterFoodId, dayEntries, dayEntriesReady = false } = {}) {
   if (!date) return [];
   const start = addCalendarDays(date, -WINDOW_DAYS);
   const selectedDayRows = (dayEntries || []).filter((row) => row.day === date);
@@ -122,7 +122,10 @@ export function rankFrequent(rows, { date, labelId, waterFoodId, dayEntries, day
   return [...byKey.entries()]
     .map(([key, item]) => ({ key, ...item, score: item.score * (repeat.has(key) ? 0.25 : 1) }))
     .sort((a, b) => b.score - a.score || (a.latestDay < b.latestDay ? 1 : a.latestDay > b.latestDay ? -1 : 0) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    .slice(0, MAX_ITEMS)
+}
+
+export function rankFrequent(rows, options) {
+  return rankHistory(rows, options).slice(0, MAX_ITEMS)
     .map(({ food_id, recipe_id, item, brand, counts }) => {
       let grams = null;
       let bestCount = 0;
@@ -131,6 +134,23 @@ export function rankFrequent(rows, { date, labelId, waterFoodId, dayEntries, day
       }
       return { food_id, recipe_id, item, brand, grams };
     });
+}
+
+// Local scores are available in the same event as a keystroke. A later network
+// response will be used on the next keystroke without reordering the active query.
+function cachedHistory(options) {
+  const { userId, date } = options;
+  if (!userId) return [];
+  const stored = cacheGet(`frequent:${userId}`);
+  return loaded.get(historyKey(userId, date)) || (stored?.version === 2 ? stored.rows : []);
+}
+
+export function cachedFrequency(options) {
+  return new Map(rankHistory(cachedHistory(options), options).map(({ key, score }) => [key, score]));
+}
+
+export function cachedFrequent(options) {
+  return rankFrequent(cachedHistory(options), options);
 }
 
 export async function getFrequent({ userId, date, labelId, waterFoodId, dayEntries, dayEntriesReady } = {}) {

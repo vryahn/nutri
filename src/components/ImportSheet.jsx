@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { AlertTriangle, Upload, FileDown } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
+import { FOOD_COLUMNS, catalogChanged, getCatalogSession } from '../lib/catalog.js';
 import { t, getLang } from '../lib/i18n.js';
 import {
   parseCSV, foodsFromCSV, entriesFromCSV, bodyMetricsFromCSV, fetchFoodsForImport,
@@ -133,12 +134,16 @@ export default function ImportSheet({ kind, onClose, onDone }) {
 
     const table = kind === 'foods' ? 'foods' : 'entries';
     const payloads = kind === 'foods' ? importable.map((p) => p.payload) : importable.map((p) => p.insert);
-    const { error: err } = await supabase.from(table).insert(payloads);
+    const started = getCatalogSession();
+    const insert = supabase.from(table).insert(payloads);
+    const { data, error: err } = await (kind === 'foods' ? insert.select(FOOD_COLUMNS) : insert);
+    if (started !== getCatalogSession()) return;
     if (err) {
       setError(err.message || t('Error al importar.'));
       setBusy(false);
       return;
     }
+    if (kind === 'foods') catalogChanged(started, 'food', (data || []).map((row) => ({ id: row.id, row })));
     onDone(payloads.length);
   }
 

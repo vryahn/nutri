@@ -3,6 +3,7 @@ import { ChevronLeft, Trash2, Search, X, Save } from 'lucide-react';
 import { useSectionAdd } from '../lib/sectionMenu.js';
 import { supabase } from '../lib/supabase.js';
 import { cacheGet, cacheSet } from '../lib/cache.js';
+import { FOOD_COLUMNS, RECIPE_NUTRIENTS, catalogChanged, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
 import { computeRecipePer100g, groupRecipeIngredients, MICROS, MICROS_DEFAULT, round, isWaterSentinel, nutritionNumber, recipeWeightFromEstimate } from '../lib/domain.js';
 import { useToast } from '../lib/useToast.js';
 import { AI_AVAILABLE, estimateRecipe, parseAmount, snapDensity } from '../lib/ai.js';
@@ -17,6 +18,19 @@ import { t, useLang, useUnits, fmtG, gToOz, ozToG } from '../lib/i18n.js';
 import { fetchFoodsForImport, parseIngredientLines } from '../lib/importer.js';
 
 const SOURCE_LABELS = { manual: 'Manual', gemini: 'IA', ia_personal: 'IA personal' };
+
+async function updateSearchRecipe(started, recipe) {
+  if (started !== getCatalogSession()) return;
+  let meta;
+  try {
+    const { data } = await supabase.from('recipe_per_100g').select(RECIPE_NUTRIENTS)
+      .eq('recipe_id', recipe.id).maybeSingle();
+    meta = data;
+  } catch {
+    // Keep the recipe searchable even if the nutrients cannot yet be read.
+  }
+  catalogChanged(started, 'recipe', [{ id: recipe.id, row: { ...recipe, ...meta } }]);
+}
 
 // ponytail: matchMedia instead of a custom resize observer; same pattern as Today.jsx.
 function useIsLgUp() {
@@ -33,8 +47,9 @@ function useIsLgUp() {
 export default function Recipes() {
   useLang();
   // SWR: paints the session cache instantly while the background load() refreshes it.
-  const [recipes, setRecipes] = useState(() => cacheGet('recipes') || []);
-  const [loading, setLoading] = useState(() => !cacheGet('recipes'));
+  const [recipes, setRecipes] = useState(() => cacheGet('recipes') || getCatalogSnapshot().recipes
+    .map((recipe) => ({ ...recipe, kcal100: recipe.kcal })));
+  const [loading, setLoading] = useState(() => !cacheGet('recipes') && !getCatalogSnapshot().complete);
   const [query, setQuery] = useState('');
   const [editing, setEditing] = useState(null); // null | {} | recipe
   const [toast, showToast] = useToast();
@@ -82,6 +97,7 @@ export default function Recipes() {
   }
 
   async function load() {
+    const started = getCatalogSession();
     // Only the base list (no search) is cached: it is the view shown when landing
     // on the tab. The skeleton only appears when there is nothing to paint.
     const isBase = !query.trim();
@@ -92,6 +108,7 @@ export default function Recipes() {
       req,
       supabase.from('recipe_per_100g').select('recipe_id, kcal'),
     ]);
+    if (started !== getCatalogSession()) return;
     if (rsError || per100Error) {
       showToast(t('No se pudieron cargar las recetas — revisa tu conexión.'));
       setLoading(false);
@@ -121,6 +138,7 @@ export default function Recipes() {
   }
 
   async function handleSave(form) {
+    const started = getCatalogSession();
     if (!form.name.trim()) return t('Escribe un nombre para la receta.');
     if (form.ingredients.some((i) => !i.food.id || !(nutritionNumber(i.grams) > 0))) {
       return t('Revisa los ingredientes: cada uno necesita una cantidad mayor que cero.');
@@ -137,8 +155,9 @@ export default function Recipes() {
       source: form.source || 'manual',
     };
     let error;
+    let recipeId;
     try {
-      ({ error } = await supabase.rpc('save_recipe_atomic', {
+      ({ data: recipeId, error } = await supabase.rpc('save_recipe_atomic', {
         p_recipe_id: form.id || null,
         p_name: payload.name,
         p_cooked_weight_g: payload.cooked_weight_g,
@@ -153,6 +172,8 @@ export default function Recipes() {
       }
       return t('No se pudo guardar la receta. Revisa los datos y la conexión e inténtalo de nuevo.');
     }
+    await updateSearchRecipe(started, { ...payload, id: recipeId, name: payload.name.trim(), owner: started?.owner });
+    if (started !== getCatalogSession()) return null;
     setEditing(null);
     load();
     return null;
@@ -161,16 +182,20 @@ export default function Recipes() {
   // Deletion without confirmation (swipe and the "Borrar" button): optimistic + 5 s "Undo"
   // that re-inserts the recipe and its ingredients. Consistent with Today.
   async function handleDelete(id) {
+    const started = getCatalogSession();
     const recipe = recipes.find((r) => r.id === id);
     const { data: items } = await supabase.from('recipe_items').select('food_id, grams').eq('recipe_id', id);
+    if (started !== getCatalogSession()) return;
     setEditing(null);
     setRecipes((rs) => rs.filter((r) => r.id !== id));
     const { error } = await supabase.from('recipes').delete().eq('id', id);
+    if (started !== getCatalogSession()) return;
     if (error) {
       load();
       showToast(t('Tiene registros asociados, no se puede borrar.'));
       return;
     }
+    catalogChanged(started, 'recipe', [{ id }]);
     setUndoData((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoData(null), 5000);
@@ -180,6 +205,7 @@ export default function Recipes() {
 
   async function handleUndo() {
     if (!undoData) return;
+    const started = getCatalogSession();
     clearTimeout(undoData.timer);
     const { recipe, items } = undoData;
     setUndoData(null);
@@ -188,10 +214,12 @@ export default function Recipes() {
       .insert({ name: recipe.name, cooked_weight_g: recipe.cooked_weight_g, portions: recipe.portions, source: recipe.source })
       .select()
       .single();
-    if (error) return;
+    if (error || started !== getCatalogSession()) return;
     if (items.length > 0) {
       await supabase.from('recipe_items').insert(items.map((i) => ({ ...i, recipe_id: data.id })));
     }
+    await updateSearchRecipe(started, data);
+    if (started !== getCatalogSession()) return;
     load();
   }
 
@@ -644,6 +672,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
   // Inserts a staged food (no id) and returns the real row. Shared by the individual
   // save and the recipe save. Null if the insert fails.
   async function persistNewFood(food) {
+    const started = getCatalogSession();
     const payload = {
       name: food.name,
       kcal: nutritionNumber(food.kcal),
@@ -653,7 +682,8 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
       micros: food.micros || {},
       source: food.source || 'gemini',
     };
-    const { data, error } = await supabase.from('foods').insert(payload).select().single();
+    const { data, error } = await supabase.from('foods').insert(payload).select(FOOD_COLUMNS).single();
+    if (!error && data) catalogChanged(started, 'food', [{ id: data.id, row: data }]);
     return error ? null : data;
   }
 
@@ -719,6 +749,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
   const newFoods = form.ingredients.filter((i) => i.isNew);
 
   async function handleSaveClick() {
+    const started = getCatalogSession();
     if (needsCookedWeight && !(nutritionNumber(form.cooked_weight_g) > 0)) {
       setSaveError(t('Falta densidad para convertir el volumen. Introduce el peso cocido.'));
       return;
@@ -737,6 +768,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
         continue;
       }
       const saved = await persistNewFood(ing.food);
+      if (started !== getCatalogSession()) return;
       if (!saved) {
         // Keeps the already-created ones as non-new so that a retry does not duplicate them.
         setForm((f) => ({ ...f, ingredients: [...resolved, ...f.ingredients.slice(idx)] }));

@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { cacheGet, cacheSet } from '../lib/cache.js';
-import { FOOD_COLUMNS } from '../lib/catalog.js';
+import { FOOD_COLUMNS, catalogChanged, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
 import {
@@ -62,8 +62,8 @@ const EMPTY_FOOD = {
 export default function Foods() {
   useLang();
   // SWR: paints the session cache instantly while the background load() refreshes it.
-  const [foods, setFoods] = useState(() => cacheGet('foods') || []);
-  const [loading, setLoading] = useState(() => !cacheGet('foods'));
+  const [foods, setFoods] = useState(() => cacheGet('foods') || getCatalogSnapshot().foods);
+  const [loading, setLoading] = useState(() => !cacheGet('foods') && !getCatalogSnapshot().complete);
   const [query, setQuery] = useState('');
   const [importing, setImporting] = useState(false);
   const location = useLocation();
@@ -107,6 +107,7 @@ export default function Foods() {
 
   async function load(silent = false) {
     if (!mounted.current) return;
+    const started = getCatalogSession();
     // Only the base list (no search) is cached: it is the view shown when landing
     // on the tab. The skeleton only appears when there is nothing to paint.
     const term = searchTerm.current;
@@ -119,7 +120,7 @@ export default function Foods() {
       let req = supabase.from('foods').select(FOOD_COLUMNS).order('name');
       if (!isBase) req = req.ilike('name', `%${term}%`);
       const { data, error } = await req.abortSignal(request.signal);
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || started !== getCatalogSession()) return;
       if (error) throw error;
       let hits = data;
       // Reuse the query's embedding so automatic refreshes can recheck matches without calling AI.
@@ -140,7 +141,7 @@ export default function Foods() {
           // The exact matches remain usable if semantic search fails.
         }
       }
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || started !== getCatalogSession()) return;
       const list = hits.filter((f) => !isWaterSentinel(f) && !deleting.current.has(f.id));
       setFoods(isBase ? cacheSet('foods', list) : list);
     } catch {
@@ -215,6 +216,7 @@ export default function Foods() {
   }, []);
 
   async function handleSave(food, alsoLog) {
+    const started = getCatalogSession();
     const payload = {
       name: food.name,
       brand: food.brand || null,
@@ -233,13 +235,15 @@ export default function Foods() {
       reviewed_at: food.reviewed_at || null,
     };
     const { data: saved, error } = food.id
-      ? await supabase.from('foods').update(payload).eq('id', food.id).select().single()
-      : await supabase.from('foods').insert(payload).select().single();
+      ? await supabase.from('foods').update(payload).eq('id', food.id).select(FOOD_COLUMNS).single()
+      : await supabase.from('foods').insert(payload).select(FOOD_COLUMNS).single();
 
+    if (started !== getCatalogSession()) return;
     if (error) {
       showToast(t('Error al guardar.'));
       return;
     }
+    catalogChanged(started, 'food', [{ id: saved.id, row: saved }]);
     showToast(t('Guardado.'));
     if (alsoLog) {
       navigate('/', { state: { logFood: { id: saved.id, name: saved.name }, ...(fromToday.current || {}) } });
@@ -256,12 +260,14 @@ export default function Foods() {
   // Deletion without confirmation (swipe in the list and the form's "Borrar" button):
   // optimistic + 5 s "Undo" toast that re-inserts the food. Consistent with Today.
   async function handleDelete(id) {
+    const started = getCatalogSession();
     const food = foods.find((f) => f.id === id);
     if (deleting.current.has(id)) return;
     deleting.current.add(id);
     setEditing(null);
     setFoods((fs) => fs.filter((f) => f.id !== id));
     const { data, error } = await supabase.from('foods').delete().eq('id', id).select('id');
+    if (started !== getCatalogSession()) return;
     deleting.current.delete(id);
     load(!!data?.length);
     if (error) {
@@ -272,6 +278,7 @@ export default function Foods() {
       showToast(t('Solo puedes borrar tus propios alimentos.'));
       return;
     }
+    catalogChanged(started, 'food', [{ id }]);
     setUndoData((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoData(null), 5000);
@@ -281,11 +288,15 @@ export default function Foods() {
 
   async function handleUndo() {
     if (!undoData) return;
+    const started = getCatalogSession();
     clearTimeout(undoData.timer);
     const { id, ...rest } = undoData.food; // re-insert without the id; nothing references it (it was deletable → no entries)
     setUndoData(null);
-    const { error } = await supabase.from('foods').insert(rest);
-    if (!error) load();
+    const { data, error } = await supabase.from('foods').insert(rest).select(FOOD_COLUMNS).single();
+    if (!error && started === getCatalogSession()) {
+      catalogChanged(started, 'food', [{ id: data.id, row: data }]);
+      load();
+    }
   }
 
   // <lg: full-page replacement, unchanged from the existing behavior.

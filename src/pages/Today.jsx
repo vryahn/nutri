@@ -1,22 +1,24 @@
 import { createPortal } from 'react-dom';
 import { useModalFocus } from '../lib/useModalFocus.js';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Plus, X, GlassWater, Settings, Pencil, Trash2, History, Copy, ClipboardPaste, ArrowLeftRight, Upload, Bookmark, CloudOff, Target, ArrowUpToLine } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { cacheGet, cacheSet } from '../lib/cache.js';
 import { setSectionMenu, useSectionAdd } from '../lib/sectionMenu.js';
 import { openDatePicker } from '../lib/datePicker.js';
-import { outboxOps, onOutbox, setOutboxOwner, queueInsert, queueUpdate, queueDelete, queueDeleteDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
-import { prefetchFrequent, refreshFrequent, getFrequent } from '../lib/frequent.js';
-import { prefetchCatalog, searchCatalog, catalogFood } from '../lib/catalog.js';
+import { outboxOps, onOutbox, queueInsert, queueUpdate, queueDelete, queueDeleteDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
+import { prefetchFrequent, refreshFrequent, getFrequent, cachedFrequent, cachedFrequency } from '../lib/frequent.js';
+import {
+  prefetchCatalog, searchCatalog, normalizeCatalogQuery, catalogItemKey,
+  appendCatalogResults, getCatalogSnapshot, subscribeCatalog, getCatalogSession, RECIPE_NUTRIENTS,
+} from '../lib/catalog.js';
 import { useToast } from '../lib/useToast.js';
 import { t, useLang, locale, useUnits, fmtG, fmtMl, mlToFlOz, flOzToMl, useAdherenceBands } from '../lib/i18n.js';
 import SwipeToDelete from '../components/SwipeToDelete.jsx';
 import ConfirmSheet from '../components/ConfirmSheet.jsx';
 import UndoToast from '../components/UndoToast.jsx';
 import AmountField from '../components/AmountField.jsx';
-import ImportSheet from '../components/ImportSheet.jsx';
 import {
   todayISO,
   addDaysISO,
@@ -37,18 +39,18 @@ import {
   isWaterEntry,
   isWaterSentinel,
   microCoverage,
-  microCoverageForEntries,
   knownMicros,
   MICROS,
   MICROS_DEFAULT,
   microGroups,
-  mergeFoodResults,
   evalRules,
 } from '../lib/domain.js';
-import { AI_AVAILABLE, embedText } from '../lib/ai.js';
 import { goalBounds, goalScale, goalTone } from '../lib/goalDisplay.js';
+import { todayNutrients, TODAY_MACROS } from '../lib/todayNutrients.js';
 import { DndContext, DragOverlay, MouseSensor, TouchSensor, closestCenter, closestCorners, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
+
+const ImportSheet = lazy(() => import('../components/ImportSheet.jsx'));
 
 // ponytail: matchMedia instead of a custom resize observer; it already covers the only
 // breakpoint we care about (lg = 2-zone layout vs. mobile flow).
@@ -75,7 +77,7 @@ const statusColor = { ok: 'text-ok', warn: 'text-warn', danger: 'text-danger' };
 //   assigns the slot: 1st ring, 2nd–4th bars, rest tiles).
 // today_card.sync = true replicates every edit to all three layouts. When
 // everything is absent, the defaults replicate the original layouts.
-const BASE_ITEMS = ['kcal', 'protein_g', 'carbs_g', 'fat_g', 'sodio_mg', 'potasio_mg'];
+const BASE_ITEMS = [...TODAY_MACROS, 'sodio_mg', 'potasio_mg'];
 const CARD_DEFAULTS = {
   estado: { mode: 'meta', items: BASE_ITEMS, showRanges: false },
   objetivos: { mode: 'delta', items: BASE_ITEMS, showRanges: false },
@@ -84,6 +86,7 @@ const CARD_DEFAULTS = {
 const VIEW_CYCLE = ['estado', 'objetivos', 'mini'];
 // Per-100 g of the user's own "Agua" food: grams = ml, no macros. Lets a queued glass
 // render without a round-trip to read the food back.
+const QUEUE_ERROR = 'No se pudo guardar en este dispositivo. Intenta de nuevo.';
 const WATER_META = { kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0, micros: { agua_ml: 100 } };
 const VIEW_NAMES = { estado: 'Estado actual', objetivos: 'Objetivos', mini: 'Mini' };
 
@@ -130,8 +133,8 @@ function itemState(key, totals, target, hasFood) {
   const meta = nutrientMeta(key);
   if (!meta) return null;
   const goal = target?.goal ?? null;
-  const coverage = MACRO_META[key] ? 'complete' : totals.__coverage?.[key] ?? 'unknown';
-  const value = coverage === 'unknown' ? null : Number(totals[key] || 0);
+  const coverage = totals.__coverage[key];
+  const value = coverage === 'unknown' ? null : totals[key];
   const tgt = targetFor(key, target);
   const coupled = target?.rules?.transition?.kind === 'coupled_band' && (key === 'carbs_g' || key === 'fat_g');
   const explicitBound = target?.bounds?.[key];
@@ -350,7 +353,8 @@ function NutrientDetail({ state, mode, showRanges, hasFood, hideCoupled = false 
   const diff = !met && hasFood && mode !== 'meta' ? deviation(state, mode) : null;
   return (
     <span className="text-xs text-text-2">
-      {status && !hideCoupled && (state.coupled
+      {coverage === 'partial' && <span className="block">{t('Parcial')}</span>}
+      {status && coverage !== 'partial' && !hideCoupled && (state.coupled
         ? <span>{status}</span>
         : <span className="sr-only">{status}</span>)}
       {diff && <span className="font-mono tabular-nums">{diff}{mode === 'delta' ? ` ${meta.unit}` : ''}{lowSodium ? ` ${t('al piso')}` : highSodium ? ` ${t('sobre el techo')}` : ''}</span>}
@@ -478,7 +482,8 @@ function MiniStat({ state, mode, showRanges, hasFood, fixed }) {
     const status = statusText(state, hasFood);
     return <span className="text-xs text-text-2 whitespace-nowrap">
       <span className={`font-mono tabular-nums ${state.color}`}>{state.value == null ? t('Sin dato') : round(state.value, state.meta.decimals)}</span> {shortLabel(state.meta.key)}
-      {status && (state.coupled ? <span> · {status}</span> : <span className="sr-only">{status}</span>)}
+      {status && (state.coupled || state.coverage === 'partial'
+        ? <span> · {state.coverage === 'partial' ? t('Parcial') : status}</span> : <span className="sr-only">{status}</span>)}
     </span>;
   }
   return (
@@ -582,7 +587,7 @@ function MealTemplatesSheet({ templates, canSave, onSave, onAdd, onDelete, onClo
   );
 }
 
-export default function Today() {
+export default function Today({ userId }) {
   const lang = useLang();
   const location = useLocation();
   useUnits();
@@ -604,7 +609,6 @@ export default function Today() {
   // would end up if saved. Cleared when the form unmounts (cancel/save/close).
   const [preview, setPreview] = useState(null);
   const [toast, showToast] = useToast();
-  const [userId, setUserId] = useState(null);
   const [prefs, setPrefs] = useState({ water_glass_ml: 1000, water_food_id: null, today_view: 'estado' });
   const [waterSettingsOpen, setWaterSettingsOpen] = useState(false);
   const [cardConfigOpen, setCardConfigOpen] = useState(false);
@@ -683,7 +687,7 @@ export default function Today() {
   // The queue drains on its own (on 'online' and on returning to the app); here we
   // re-render with it, and refetch once something actually lands so the server's
   // numbers replace the locally computed ones.
-  useEffect(() => onOutbox(({ synced, dropped, failedBatches, deletedDays = [] }) => {
+  useEffect(() => onOutbox(({ synced, dropped, failedBatches, storageError, deletedDays = [] }) => {
     setPendingOps(outboxOps());
     for (const batch of deletedDays) {
       const cached = cacheGet(`entries:${batch.day}`);
@@ -696,7 +700,8 @@ export default function Today() {
       showToast(t('%n registros borrados.').replace('%n', ids.size));
     }
     if (synced || deletedDays.length) loadDay(true);
-    if (failedBatches) showToast(t('Error al borrar.'));
+    if (storageError) showToast(t('No se pudo actualizar la cola local. La sincronización se reintentará.'));
+    else if (failedBatches) showToast(t('Error al borrar.'));
     else if (dropped) showToast(t('No se pudo guardar un registro — se descartó.'));
   // Re-subscribes only when the day changes; loadDay/showToast are rebuilt every render and would resubscribe on each one.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -744,12 +749,20 @@ export default function Today() {
     loadTargets();
     loadRuleSignals();
     loadPrefs();
-    // Fills the persisted catalog the first time, so a later cold start with no
-    // connection can still search and log.
-    prefetchCatalog();
+    flushOutbox();
+    function refreshCatalog(event) {
+      if (document.visibilityState === 'visible') void prefetchCatalog({ restart: event?.type === 'online' });
+    }
+    refreshCatalog();
+    document.addEventListener('visibilitychange', refreshCatalog);
+    window.addEventListener('online', refreshCatalog);
     // LabelsModal lives in App.jsx above this page: no remount, it notifies via an event.
     window.addEventListener('labels-changed', loadLabels);
-    return () => window.removeEventListener('labels-changed', loadLabels);
+    return () => {
+      window.removeEventListener('labels-changed', loadLabels);
+      document.removeEventListener('visibilitychange', refreshCatalog);
+      window.removeEventListener('online', refreshCatalog);
+    };
   // Mount-only: the initial load and the labels-changed listener are set up once per session.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -783,11 +796,6 @@ export default function Today() {
   }, [editing, adding]);
 
   async function loadPrefs() {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
-    setUserId(session.user.id);
-    setOutboxOwner(session.user.id); // queued writes are never sent under another account
-    flushOutbox();
     const { data } = await supabase.from('prefs').select('data').maybeSingle();
     if (data?.data) setPrefs((p) => ({ ...p, ...data.data }));
   }
@@ -835,6 +843,7 @@ export default function Today() {
   // grams = ml). Find-or-create filtering by owner: the catalog is shared for
   // reading and the other user's "Agua" would not be editable by this one.
   async function getWaterFood() {
+    const started = getCatalogSession();
     // Validate the cache: a catalog import/cleanup may have deleted the food and
     // left the id dead (inserts would silently fail on the FK).
     if (prefs.water_food_id) {
@@ -844,7 +853,7 @@ export default function Today() {
       if (data && isWaterSentinel(data)) return data;
     }
     const { data: own, error } = await supabase.from('foods').select('id,kcal,protein_g,carbs_g,fat_g,micros').eq('owner', userId).eq('kcal', 0).order('id');
-    if (error) return null;
+    if (error || started !== getCatalogSession()) return null;
     let food = own?.find(isWaterSentinel);
     if (!food) {
       ({ data: food } = await supabase
@@ -853,29 +862,33 @@ export default function Today() {
         .select('id,kcal,protein_g,carbs_g,fat_g,micros')
         .single());
     }
-    if (!food) return null;
+    if (!food || started !== getCatalogSession()) return null;
     await savePrefs({ water_food_id: food.id });
     return food;
   }
 
   async function addWater(ml) {
     if (!userId || !(ml > 0)) return;
+    const started = getCatalogSession();
     const food = await getWaterFood();
+    if (started !== getCatalogSession()) return;
     if (!food) {
       showToast(t('Error al registrar agua.'));
       return;
     }
     const payload = { id: crypto.randomUUID(), day: date, grams: ml, meal_label_id: null, food_id: food.id, recipe_id: null };
-    queueInsert(payload, entryNutrients(payload, { ...WATER_META, ...food }, { item: 'Agua' }));
+    if (!queueInsert(payload, entryNutrients(payload, { ...WATER_META, ...food }, { item: 'Agua' }))) showToast(t(QUEUE_ERROR));
   }
 
   function undoWater() {
     const last = waterEntries[waterEntries.length - 1];
-    if (last) queueDelete(last.id);
+    if (last && !queueDelete(last.id)) showToast(t(QUEUE_ERROR));
   }
 
   async function loadTargets() {
+    const started = getCatalogSession();
     const { data, error } = await supabase.from('targets').select('*');
+    if (started !== getCatalogSession()) return;
     if (error) { showToast(t('No se pudieron cargar los objetivos — revisa tu conexión.')); return; }
     setTargets(cacheSet('targets', data || []));
   }
@@ -895,6 +908,7 @@ export default function Today() {
   // silent: refetch after a mutation without going through the skeleton — unmounting
   // the list collapses the page height and the browser clamps the scroll to the top.
   async function loadDay(silent = false) {
+    const started = getCatalogSession();
     const request = ++dayRequest.current;
     if (!silent && !cacheGet(`entries:${date}`)) setLoading(true);
     const { data, error } = await supabase
@@ -903,7 +917,7 @@ export default function Today() {
       .eq('day', date)
       .order('sort_order')
       .order('created_at');
-    if (request !== dayRequest.current) return;
+    if (request !== dayRequest.current || started !== getCatalogSession()) return;
     if (error) { showToast(t('No se pudo cargar el día — revisa tu conexión.')); setLoading(false); return; }
     setEntries(cacheSet(`entries:${date}`, data || []));
     setEntriesDate(date);
@@ -911,7 +925,9 @@ export default function Today() {
   }
 
   async function loadLabels() {
+    const started = getCatalogSession();
     const { data, error } = await supabase.from('meal_labels').select('*').is('archived_at', null).order('sort_order');
+    if (started !== getCatalogSession()) return;
     if (error) { showToast(t('No se pudieron cargar las etiquetas — revisa tu conexión.')); return; }
     setLabels(cacheSet('labels', data || []));
   }
@@ -1015,22 +1031,29 @@ export default function Today() {
   // Unified delete (swipe/hover icon in Hoy and the editor's "Borrar" button): optimistic
   // UI + toast with "Deshacer" for 5 s that reinserts the entry exactly as it was.
   function deleteEntry(entry) {
-    queueDelete(entry.id);
+    if (!queueDelete(entry.id)) {
+      showToast(t(QUEUE_ERROR));
+      return false;
+    }
     setUndoData((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoData(null), 5000);
       return { entry, timer };
     });
+    return true;
   }
 
   // Reinserts it as a new row (the original id is gone): same payload, fresh uuid.
   function handleUndo() {
     if (!undoData) return;
-    clearTimeout(undoData.timer);
     const { day, grams, meal_label_id, food_id, recipe_id, sort_order } = undoData.entry;
-    setUndoData(null);
     const payload = { id: crypto.randomUUID(), day, grams, meal_label_id, food_id, recipe_id, sort_order };
-    queueInsert(payload, { ...undoData.entry, id: payload.id });
+    if (!queueInsert(payload, { ...undoData.entry, id: payload.id })) {
+      showToast(t(QUEUE_ERROR));
+      return;
+    }
+    clearTimeout(undoData.timer);
+    setUndoData(null);
   }
 
   // Inserts `sourceDay`'s entries into the current date. Reused by "Ayer"
@@ -1153,8 +1176,11 @@ export default function Today() {
 
   function doDeleteDay() {
     setConfirmingDeleteDay(false);
+    if (!queueDeleteDay(date, foodEntries.map((entry) => entry.id))) {
+      showToast(t(QUEUE_ERROR));
+      return;
+    }
     if (editing && foodEntries.some((entry) => entry.id === editing.id)) setEditing(null);
-    queueDeleteDay(date, foodEntries.map((entry) => entry.id));
   }
 
   // Publishes Ayer/Copiar/Pegar in the layout's "Más opciones" button (App.jsx).
@@ -1234,44 +1260,13 @@ export default function Today() {
   const viewCfg = cardCfg(prefs, activeView);
   const miniCfg = cardCfg(prefs, 'mini');
   const totalKeys = [...new Set([...BASE_ITEMS, ...viewCfg.items, ...miniCfg.items])];
-  const totals = foodEntries.reduce((acc, e) => {
-    for (const k of totalKeys) {
-      const v = MACRO_META[k] ? e[k] : e.micros?.[k];
-      if (v != null) acc[k] = (acc[k] || 0) + Number(v);
-    }
-    return acc;
-  }, Object.fromEntries(totalKeys.map((k) => [k, MACRO_META[k] ? 0 : null])));
-  // Plain water is its own card, but any declared micros on that food still
-  // contribute to the observed nutrient sum, just as they do in daily_totals.
-  for (const e of waterEntries) {
-    for (const k of totalKeys.filter((key) => !MACRO_META[key])) {
-      const v = e.micros?.[k];
-      if (v != null) totals[k] = (totals[k] || 0) + Number(v);
-    }
-  }
-  totals.__coverage = Object.fromEntries(totalKeys.filter((k) => !MACRO_META[k]).map((k) => [k, microCoverageForEntries(dayEntries, k)]));
-
-  // Totals the summary sees: the real ones + the delta of the entry being edited
-  // (same per-100g scaling as AportaPanel). Without a preview, they are the real ones.
-  const displayTotals = preview?.meta
-    ? totalKeys.reduce((acc, k) => {
-        const per100 = MACRO_META[k] ? preview.meta[k] : preview.meta.micros?.[k];
-        acc[k] = totals[k] + Number(per100 || 0) * ((Number(preview.grams) || 0) / 100)
-          - (preview.minus ? Number((MACRO_META[k] ? preview.minus[k] : preview.minus.micros?.[k]) || 0) : 0);
-        return acc;
-      }, { ...totals })
-    : totals;
-  if (preview?.meta) {
-    const previewEntry = entryNutrients({ grams: preview.grams }, preview.meta);
-    const previewEntries = [...dayEntries.filter((e) => e.id !== preview.minus?.id), previewEntry];
-    displayTotals.__coverage = Object.fromEntries(totalKeys.filter((k) => !MACRO_META[k]).map((k) => [k, microCoverageForEntries(previewEntries, k)]));
-  }
+  const displayTotals = todayNutrients(totalKeys, foodEntries, waterEntries, preview);
 
   const target = resolveTarget(targets, date);
 
   // The sheet's live difference keeps configured order; the fixed mini-summary
   // and the main card retain their own renderers and semantics.
-  const hasPreviewFood = preview?.meta != null;
+  const hasPreviewFood = preview != null;
   const hasSummaryFood = foodEntries.length > 0 || hasPreviewFood;
   const lowSummarySodium = displayTotals.__coverage?.sodio_mg !== 'unknown' && sodiumIsLow(displayTotals.sodio_mg, hasSummaryFood);
   const summaryKeys = [...miniCfg.items];
@@ -1317,11 +1312,13 @@ export default function Today() {
   return (
     <div className="px-4 pt-4 pb-20 grid grid-cols-1 gap-4 lg:gap-x-6 lg:grid-cols-[1fr_320px] lg:grid-rows-[auto_auto_auto_1fr] lg:items-start">
       {importing && (
-        <ImportSheet
-          kind="entries"
-          onClose={() => setImporting(false)}
-          onDone={(n) => { setImporting(false); showToast(t('%n registros importados.').replace('%n', n)); loadDay(true); }}
-        />
+        <Suspense fallback={null}>
+          <ImportSheet
+            kind="entries"
+            onClose={() => setImporting(false)}
+            onDone={(n) => { setImporting(false); showToast(t('%n registros importados.').replace('%n', n)); loadDay(true); }}
+          />
+        </Suspense>
       )}
       <div className="flex items-center justify-between lg:col-start-1">
         <button onClick={() => setDate(addDaysISO(date, -1))} className="w-11 h-11 grid place-items-center press" aria-label={t('Día anterior')}>
@@ -1443,8 +1440,7 @@ export default function Today() {
               favMicros={prefs.fav_micros || []}
               onPreview={setPreview}
               onDelete={() => {
-                deleteEntry(editing);
-                setEditing(null);
+                if (deleteEntry(editing)) setEditing(null);
               }}
               onSaved={() => setEditing(null)}
             />
@@ -1602,8 +1598,7 @@ export default function Today() {
           onPreview={setPreview}
           onClose={() => setEditing(null)}
           onDelete={() => {
-            deleteEntry(editing);
-            setEditing(null);
+            if (deleteEntry(editing)) setEditing(null);
           }}
           onSaved={() => setEditing(null)}
         />
@@ -1615,7 +1610,7 @@ export default function Today() {
           aria-live="polite"
           className="fixed bottom-24 left-4 right-4 mx-auto max-w-sm rounded-xl bg-surface-3 border border-border px-4 py-3 flex items-center justify-between gap-3 lg:left-auto lg:right-6 lg:bottom-6"
         >
-          <span className="text-sm">{t('Registro borrado')}</span>
+          <span className="text-sm">{toast === t(QUEUE_ERROR) ? toast : t('Registro borrado')}</span>
           <button
             onClick={handleUndo}
             className="min-h-[44px] px-3 text-accent font-medium press"
@@ -1662,16 +1657,21 @@ function groupByLabel(entries, labels, showEmptyNone) {
   return none.items.length > 0 || showEmptyNone ? [...groups, none] : groups;
 }
 
-function sectionTotals(items) {
-  return items.reduce((a, e) => ({
-    kcal: a.kcal + Number(e.kcal),
-    protein_g: a.protein_g + Number(e.protein_g),
-    carbs_g: a.carbs_g + Number(e.carbs_g),
-    fat_g: a.fat_g + Number(e.fat_g),
-    sodio_mg: a.sodio_mg + Number(e.micros?.sodio_mg || 0),
-    potasio_mg: a.potasio_mg + Number(e.micros?.potasio_mg || 0),
-    magnesio_mg: a.magnesio_mg + Number(e.micros?.magnesio_mg || 0),
-  }), { kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0, sodio_mg: 0, potasio_mg: 0, magnesio_mg: 0 });
+const SECTION_TOTALS = [...TODAY_MACROS, 'sodio_mg', 'potasio_mg', 'magnesio_mg'];
+
+function SectionMacro({ amount, coverage, label, color, decimals, unit }) {
+  const partial = coverage === 'partial';
+  const value = amount == null ? null : round(amount, decimals);
+  const spoken = [label, value == null ? t('Sin dato') : String(value), partial && t('Datos parciales')].filter(Boolean).join(', ');
+  return (
+    <span className={coverage === 'complete' ? color : 'text-text-3'} title={spoken}>
+      <span aria-hidden="true">
+        {!unit && `${label} `}{value ?? '—'}{partial && ' ⚠'}
+        {unit && <span className="text-xs font-normal text-text-2 ml-0.5">{unit}</span>}
+      </span>
+      <span className="sr-only">{spoken}</span>
+    </span>
+  );
 }
 
 // Summary bar = level 1 (section total): neutral background; with entries, the
@@ -1680,7 +1680,7 @@ function sectionTotals(items) {
 // Clicking the left zone collapses/expands. `dragProps` = dnd-kit listeners
 // (a 150 ms long-press on the bar drags the section; "+" does stopPropagation).
 function SectionBar({ name, items, isOver, collapsed, onToggle, onAdd, dragProps, dragging }) {
-  const tot = sectionTotals(items);
+  const tot = todayNutrients(SECTION_TOTALS, items);
   const has = items.length > 0;
   const label = (
     <>
@@ -1690,9 +1690,10 @@ function SectionBar({ name, items, isOver, collapsed, onToggle, onAdd, dragProps
       </span>
       {has && (
         <span className="mt-0.5 text-[13px] font-mono tabular-nums font-medium flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-          {tot.protein_g > 0 && <span className="text-d-prot">P {round(tot.protein_g, 1)}</span>}
-          {tot.carbs_g > 0 && <span className="text-d-carb">C {round(tot.carbs_g, 1)}</span>}
-          {tot.fat_g > 0 && <span className="text-d-fat">{t('G')} {round(tot.fat_g, 1)}</span>}
+          {TODAY_MACROS.slice(1).map((key) => (
+            <SectionMacro key={key} amount={tot[key]} coverage={tot.__coverage[key]}
+              label={shortLabel(key)} color={MACRO_META[key].color} decimals={1} />
+          ))}
           {tot.sodio_mg > 0 && <span className="hidden lg:inline text-text-3">Na {round(tot.sodio_mg, 0)}</span>}
           {tot.potasio_mg > 0 && <span className="hidden lg:inline text-text-3">K {round(tot.potasio_mg, 0)}</span>}
           {tot.magnesio_mg > 0 && <span className="hidden lg:inline text-text-3">Mg {round(tot.magnesio_mg, 0)}</span>}
@@ -1730,7 +1731,7 @@ function SectionBar({ name, items, isOver, collapsed, onToggle, onAdd, dragProps
       <div className="flex items-center gap-1 flex-none -mr-1">
         {has && (
           <span className="font-mono tabular-nums text-xl font-semibold text-text leading-none">
-            {round(tot.kcal, 0)}<span className="text-xs font-normal text-text-2 ml-0.5">kcal</span>
+            <SectionMacro amount={tot.kcal} coverage={tot.__coverage.kcal} label={t('Energía')} color="text-text" decimals={0} unit="kcal" />
           </span>
         )}
         {onAdd && (
@@ -2101,76 +2102,123 @@ function RailStat({ state, mode, showRanges, hasFood, hasTarget }) {
   );
 }
 
-// Per-100 g values (kcal, macros, micros) + portions/density (foods only,
-// for chips and the g/ml toggle) of the selected food or recipe.
-function useFoodMeta(foodId, recipeId) {
-  const key = foodId ? `foodmeta:${foodId}` : recipeId ? `recipemeta:${recipeId}` : null;
-  // SWR cache seed: reopening a card for the same food renders instantly
-  // (portion chips included); the background refetch corrects it if it changed.
-  // Seed: what this food's card showed last, else its row in the cached catalog (the
-  // offline path — without it a food picked with no connection would log with no values).
-  const seed = () => {
-    const value = (key && cacheGet(key)) || (foodId ? catalogFood(foodId) : null);
-    if (foodId && value) return { ...value, micros_complete: knownMicros(value.micros) };
-    return recipeId && value ? { ...value, micros_complete: value.micros_complete || {} } : value;
+function subscribeConnection(listener) {
+  window.addEventListener('online', listener);
+  window.addEventListener('offline', listener);
+  return () => {
+    window.removeEventListener('online', listener);
+    window.removeEventListener('offline', listener);
   };
-  const [meta, setMeta] = useState(seed);
-  // Re-seed during render when the card switches food/recipe: from an effect the
-  // previous food's values would paint for one frame.
-  const [prevKey, setPrevKey] = useState(key);
-  if (prevKey !== key) {
-    setPrevKey(key);
-    setMeta(seed());
-  }
+}
+
+const isOnline = () => navigator.onLine;
+
+// The full catalog supplies per-100 g values and portions even on first use offline.
+function useFoodMeta(foodId, recipeId, selected) {
+  const catalog = useSyncExternalStore(subscribeCatalog, getCatalogSnapshot);
+  const online = useSyncExternalStore(subscribeConnection, isOnline);
+  const session = getCatalogSession();
+  const key = foodId ? `foodmeta:${session?.owner}:${foodId}` : recipeId ? `recipemeta:${session?.owner}:${recipeId}` : null;
+  const local = foodId ? catalog.foods.find((food) => food.id === foodId)
+    : recipeId ? catalog.recipes.find((recipe) => recipe.id === recipeId) : null;
+  const usable = (item) => item && Object.hasOwn(item, 'micros');
+  const cached = key && cacheGet(key);
+  const [remote, setRemote] = useState(null);
+  const current = remote?.key === key ? remote : null;
+  const fromCatalog = usable(local) ? local : usable(selected) ? selected : cached;
+  const remoteValue = current?.value;
+  const meta = useMemo(() => {
+    if (!fromCatalog && !remoteValue) return null;
+    const value = { ...fromCatalog, ...remoteValue };
+    return foodId ? { ...value, micros_complete: knownMicros(value.micros) } : value;
+  }, [foodId, fromCatalog, remoteValue]);
+
   useEffect(() => {
-    if (!key) return;
-    let alive = true;
-    const query = foodId
-      ? supabase.from('foods').select('kcal, protein_g, carbs_g, fat_g, micros, portions, density_g_ml').eq('id', foodId).maybeSingle()
-      : Promise.all([
-          supabase.from('recipe_per_100g').select('kcal, protein_g, carbs_g, fat_g, micros, micros_complete').eq('recipe_id', recipeId).maybeSingle(),
-          supabase.from('recipes').select('portions').eq('id', recipeId).maybeSingle(),
-        ]).then(([n, r]) => ({ data: n.data ? { ...n.data, portions: r.data?.portions || [] } : null }));
-    query.then(({ data }) => {
-      const value = foodId && data ? { ...data, micros_complete: knownMicros(data.micros) } : data;
-      if (value) cacheSet(key, value);
-      if (alive && value) setMeta(value);
-    });
-    return () => { alive = false; };
-  }, [foodId, recipeId, key]);
-  return meta;
+    if (!key || !session || !online) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      try {
+        let data;
+        if (foodId) {
+          const response = await supabase.from('foods')
+            .select('kcal,protein_g,carbs_g,fat_g,micros,portions,density_g_ml')
+            .eq('id', foodId).abortSignal(signal).maybeSingle();
+          if (response.error) throw response.error;
+          data = response.data;
+        } else {
+          const [nutrition, recipe] = await Promise.all([
+            supabase.from('recipe_per_100g').select(RECIPE_NUTRIENTS).eq('recipe_id', recipeId).abortSignal(signal).maybeSingle(),
+            supabase.from('recipes').select('portions').eq('id', recipeId).abortSignal(signal).maybeSingle(),
+          ]);
+          if (nutrition.error || recipe.error) throw nutrition.error || recipe.error;
+          if (recipe.data) data = { ...nutrition.data, portions: recipe.data.portions };
+        }
+        if (signal.aborted || session !== getCatalogSession()) return;
+        if (data) cacheSet(key, data);
+        setRemote({ key, value: data });
+      } catch {
+        if (!signal.aborted && session === getCatalogSession()) setRemote({ key, value: null });
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [foodId, recipeId, key, session, online]);
+
+  return { meta, loading: online && !current, hasNutrition: usable(meta) };
 }
 
 // Core of "add entry": search box with recents, amount and label.
 // Reused by AddEntrySheet (sheet, <lg) and the inline quick-add (rail, lg+).
 // Keyboard navigation over results: ↓/↑ moves the selection, Enter confirms it.
+const SEARCH_PAGE_SIZE = 16;
+const frequentKey = (row) => row.food_id ? `food:${row.food_id}` : `recipe:${row.recipe_id}`;
+
 function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, waterFoodId, initialLabelId, initialItem, onAdded, inputRef, autoFocus, onPreview }) {
   const navigate = useNavigate();
   const labelSelectorId = useId();
+  const searchId = useId();
+  const catalog = useSyncExternalStore(subscribeCatalog, getCatalogSnapshot);
+  const online = useSyncExternalStore(subscribeConnection, isOnline);
   const [query, setQuery] = useState(initialItem?.name ?? '');
-  const [results, setResults] = useState([]);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const [selected, setSelected] = useState(initialItem ?? null); // { id, name, type }
+  const [search, setSearch] = useState(null);
+  const [activeKey, setActiveKey] = useState(null);
+  const [selected, setSelected] = useState(initialItem ?? null);
   const [grams, setGrams] = useState('');
   const [presetGrams, setPresetGrams] = useState(null);
   const [labelId, setLabelId] = useState(initialLabelId || '');
-  const [frequent, setFrequent] = useState([]);
-  const foodMeta = useFoodMeta(selected?.type === 'food' ? selected.id : null, selected?.type === 'recipe' ? selected.id : null);
-
-  // A new result list invalidates the highlighted row. Adjusted during render, so the
-  // keyboard never sees an index pointing into the previous list.
-  const [prevResults, setPrevResults] = useState(results);
-  if (prevResults !== results) {
-    setPrevResults(results);
-    setActiveIndex(-1);
+  const historyScope = `${date}:${labelId}`;
+  const history = { userId, date, labelId, waterFoodId, dayEntries, dayEntriesReady };
+  const [suggestions, setSuggestions] = useState(() => ({ scope: historyScope, items: cachedFrequent(history) }));
+  if (suggestions.scope !== historyScope) {
+    setSuggestions({ scope: historyScope, items: cachedFrequent(history) });
   }
+  const [extensionStatus, setExtensionStatus] = useState(null);
+  const extension = useRef(null);
+  const [saveError, setSaveError] = useState(false);
+  const { meta: foodMeta, loading: loadingMeta, hasNutrition } = useFoodMeta(
+    selected?.type === 'food' ? selected.id : null, selected?.type === 'recipe' ? selected.id : null, selected,
+  );
+  const visibleFrequent = search?.frequent || suggestions.items;
+
+  if (search && search.catalog !== catalog) {
+    // Fill an empty query from incoming pages. Once a match is visible, use
+    // further catalog updates on the next edit to the query.
+    const matches = search.catalog.complete || search.matches.length ? search.matches
+      : searchCatalog(search.needle, catalog, search.frequency, waterFoodId);
+    const visible = appendCatalogResults(search.visible, matches)
+      .slice(0, Math.max(search.visible.length, search.localLimit));
+    setSearch({ ...search, catalog, matches, visible });
+  }
+  const results = search?.visible || [];
+  const rowId = (item) => `${searchId}-${catalogItemKey(item)}`;
 
   // "Calculator" preview: reports the chosen food's contribution at the amount
-  // in progress. No selection/grams/meta → null (the summary reverts to the real totals).
+  // in progress, carrying unknown coverage when the metadata has not arrived.
   useEffect(() => {
     if (!onPreview) return;
     const g = Number(grams === '' ? presetGrams : grams);
-    if (!selected || !foodMeta || !(g > 0)) onPreview(null);
+    if (!selected || !(g > 0)) onPreview(null);
     else onPreview({ meta: foodMeta, grams: g, minus: null });
   // onPreview is rebuilt by the parent every render: as a dependency it would re-fire the preview on every render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2184,95 +2232,107 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
   useEffect(() => {
     let alive = true;
     getFrequent({ userId, date, labelId, waterFoodId, dayEntries, dayEntriesReady })
-      .then((list) => { if (alive) setFrequent(list); })
-      .catch(() => { if (alive) setFrequent([]); });
+      .then((list) => {
+        if (alive) setSuggestions((previous) => {
+          if (previous.scope !== historyScope) return previous;
+          const seen = new Set(previous.items.map(frequentKey));
+          const more = list.filter((row) => !seen.has(frequentKey(row))).slice(0, 8 - previous.items.length);
+          return more.length ? { ...previous, items: [...previous.items, ...more] } : previous;
+        });
+      })
+      .catch(() => {});
     return () => { alive = false; };
-  }, [userId, date, labelId, waterFoodId, dayEntries, dayEntriesReady]);
+  }, [userId, date, labelId, waterFoodId, dayEntries, dayEntriesReady, historyScope]);
 
-  useEffect(() => {
-    if (!query.trim() || selected) {
-      // Emptying the box clears the hits immediately; deferring it to the debounced search would leave the previous ones on screen for 250 ms.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setResults([]);
-      return;
+  useEffect(() => () => extension.current?.abort(), []);
+
+  function clearSearch() {
+    extension.current?.abort();
+    extension.current = null;
+    setExtensionStatus(null);
+    setActiveKey(null);
+    setSearch(null);
+  }
+
+  function changeQuery(value) {
+    setQuery(value);
+    setSelected(null);
+    const needle = normalizeCatalogQuery(value);
+    if (needle && needle === search?.needle) return;
+    clearSearch();
+    if (needle) {
+      const frequency = cachedFrequency(history);
+      const matches = searchCatalog(needle, catalog, frequency, waterFoodId);
+      setSearch({ needle, catalog, frequency, matches, frequent: suggestions.items,
+        visible: matches.slice(0, SEARCH_PAGE_SIZE), localLimit: SEARCH_PAGE_SIZE });
     }
-    const timer = setTimeout(async () => {
-      const trimmed = query.trim();
-      const q = trimmed.replace(/[,()]/g, ' ');
-      // Offline (or any failed query): search the persisted catalog instead of showing an
-      // empty result — being able to log without a connection is the point of caching it.
-      // Same fields, so the rest of the flow cannot tell the difference. A dropped
-      // connection surfaces as a rejected fetch, not as { error }, hence the try.
-      let foods = null;
-      let recipes = null;
-      let offline;
-      try {
-        const [f, r] = await Promise.all([
-          supabase.from('foods').select('id,name,brand,source,kcal,micros').or(`name.ilike.%${q}%,brand.ilike.%${q}%`).limit(8),
-          supabase.from('recipes').select('id,name').ilike('name', `%${q}%`).limit(8),
-        ]);
-        offline = !!(f.error || r.error);
-        foods = f.data;
-        recipes = r.data;
-      } catch {
-        offline = true;
-      }
-      const local = offline ? searchCatalog(q) : null;
-      let foodHits = offline ? local.foods : foods || [];
-      // Semantic fallback search: only when ilike yields few hits. It must never
-      // break the normal search — embedText already returns null on any failure.
-      if (!offline && AI_AVAILABLE && trimmed.length >= 3 && foodHits.length < 8) {
-        try {
-          const vec = await embedText(trimmed);
-          if (vec) {
-            const { data: semantic } = await supabase.rpc('match_foods', { q: JSON.stringify(vec), n: 8 });
-            foodHits = mergeFoodResults(foodHits, semantic, 8);
-          }
-        } catch {
-          // ignored: keeps the ilike hits
-        }
-      }
-      const combined = [
-        // Agua is logged from its own card, not as food
-        ...foodHits.filter((f) => f.id !== waterFoodId && !isWaterSentinel(f)).map((f) => ({ ...f, type: 'food' })),
-        ...(offline ? local.recipes : recipes || []).map((r) => ({ ...r, type: 'recipe' })),
-      ];
-      // base catalog (usda) last; stable, preserves the order within each group
-      combined.sort((a, b) => (a.source === 'usda') - (b.source === 'usda'));
-      setResults(combined);
-    }, 250);
-    return () => clearTimeout(timer);
-  // selected/waterFoodId are read inside the guard: re-running on them would relaunch the search right after picking an item.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query]);
+  }
+
+  async function searchMore() {
+    const session = getCatalogSession();
+    if (!search || !session || !online || extension.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    extension.current = controller;
+    setExtensionStatus('loading');
+    const current = () => !signal.aborted && session === getCatalogSession();
+    try {
+      const { getMoreCatalogResults } = await import('../lib/catalogExtension.js');
+      if (!current()) return;
+      const { matches: all, failed } = await getMoreCatalogResults(query, search.frequency, waterFoodId, signal);
+      if (!current()) return;
+      setSearch((previous) => {
+        if (!current() || previous?.needle !== search.needle) return previous;
+        const matches = appendCatalogResults(previous.matches, all);
+        const more = matches.slice(previous.matches.length, previous.matches.length + SEARCH_PAGE_SIZE);
+        return { ...previous, matches, visible: appendCatalogResults(previous.visible, more) };
+      });
+      setExtensionStatus(failed ? 'error' : 'done');
+    } catch {
+      if (current()) setExtensionStatus('error');
+    } finally {
+      if (extension.current === controller) extension.current = null;
+    }
+  }
+
+  function showMoreMatches() {
+    setSearch((previous) => {
+      const localLimit = previous.visible.length + SEARCH_PAGE_SIZE;
+      const visible = appendCatalogResults(previous.visible, previous.matches).slice(0, localLimit);
+      return { ...previous, localLimit, visible };
+    });
+  }
 
   function pick(item, preset) {
+    clearSearch();
+    setSaveError(false);
     setSelected(item);
     setQuery(item.name);
-    setResults([]);
     setGrams('');
     setPresetGrams(preset != null ? String(preset) : null);
   }
 
   function reset() {
+    clearSearch();
+    setSaveError(false);
     setSelected(null);
     setQuery('');
-    setResults([]);
     setGrams('');
     setPresetGrams(null);
   }
 
   function handleQueryKeyDown(e) {
-    if (results.length === 0) return;
-    if (e.key === 'ArrowDown') {
+    if (e.nativeEvent.isComposing || results.length === 0) return;
+    const active = results.findIndex((item) => catalogItemKey(item) === activeKey);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveIndex((i) => Math.min(i + 1, results.length - 1));
-    } else if (e.key === 'ArrowUp') {
+      const index = e.key === 'ArrowDown' ? Math.min(active + 1, results.length - 1) : Math.max(active - 1, 0);
+      const item = results[index];
+      setActiveKey(catalogItemKey(item));
+      document.getElementById(rowId(item))?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter' && active >= 0) {
       e.preventDefault();
-      setActiveIndex((i) => Math.max(i - 1, 0));
-    } else if (e.key === 'Enter' && activeIndex >= 0) {
-      e.preventDefault();
-      pick(results[activeIndex]);
+      pick(results[active]);
     }
   }
 
@@ -2291,7 +2351,10 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
       food_id: selected.type === 'food' ? selected.id : null,
       recipe_id: selected.type === 'recipe' ? selected.id : null,
     };
-    queueInsert(payload, entryNutrients(payload, foodMeta, { item: selected.name, brand: selected.brand }));
+    if (!queueInsert(payload, entryNutrients(payload, foodMeta, { item: selected.name, brand: selected.brand }))) {
+      setSaveError(true);
+      return;
+    }
     onAdded(labelId || null);
     // Reloads in the background; updates the list if the form is still mounted (lg+ rail).
     refreshFrequent(userId, date).catch(() => {});
@@ -2314,14 +2377,14 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
         </select>
       </div>
 
-      {!selected && frequent.length > 0 && (
+      {!selected && visibleFrequent.length > 0 && (
         <div className="flex flex-col gap-2">
           <p className="text-sm text-text-3">{t('Elementos frecuentes')}</p>
           <div className="flex flex-wrap gap-2">
-            {frequent.map((r) => (
+            {visibleFrequent.map((r) => (
               <button
-                key={`${r.food_id ? 'food' : 'recipe'}:${r.food_id || r.recipe_id}`}
-                onClick={() => pick({ id: r.food_id || r.recipe_id, name: r.item, type: r.food_id ? 'food' : 'recipe' }, r.grams)}
+                key={frequentKey(r)}
+                onClick={() => pick({ id: r.food_id || r.recipe_id, name: r.item, brand: r.brand, type: r.food_id ? 'food' : 'recipe' }, r.grams)}
                 className="min-h-[44px] px-3 py-2 rounded-full bg-surface-2 border border-border text-sm press"
               >
                 {r.item}{r.brand && <span className="text-text-3 text-xs font-normal ml-1">{r.brand}</span>}
@@ -2332,32 +2395,59 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
       )}
 
       <div className="flex flex-col gap-1">
-        <label className="text-sm text-text-2">{t('Alimento o receta')}</label>
+        <label htmlFor={searchId} className="text-sm text-text-2">{t('Alimento o receta')}</label>
         <input
+          id={searchId}
           ref={inputRef}
           autoFocus={autoFocus}
           value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setSelected(null);
-          }}
+          onChange={(e) => changeQuery(e.target.value)}
           onKeyDown={handleQueryKeyDown}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={results.length > 0}
+          aria-controls={results.length ? `${searchId}-results` : undefined}
+          aria-activedescendant={activeKey ? `${searchId}-${activeKey}` : undefined}
           placeholder={t('Buscar…')}
           className="input"
         />
         {results.length > 0 && (
-          <div className="rounded-xl bg-surface-2 border border-border overflow-hidden">
-            {results.map((r, i) => (
+          <div id={`${searchId}-results`} role="listbox" aria-label={t('Alimento o receta')} className="max-h-60 overflow-auto rounded-xl bg-surface-2 border border-border">
+            {results.map((r) => (
               <button
-                key={r.type + r.id}
+                key={catalogItemKey(r)}
+                id={rowId(r)}
+                type="button"
+                role="option"
+                aria-selected={catalogItemKey(r) === activeKey}
                 onClick={() => pick(r)}
-                className={`w-full text-left px-3 py-2 flex justify-between ${i === activeIndex ? 'bg-surface-3' : 'active:bg-surface-3'}`}
+                className={`min-h-[44px] w-full text-left px-3 py-2 flex items-center justify-between gap-2 ${catalogItemKey(r) === activeKey ? 'bg-surface-3' : 'active:bg-surface-3'}`}
               >
-                <span>{r.name}{r.brand && <span className="text-text-3 text-sm font-normal ml-1.5">{r.brand}</span>}</span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{r.name}{r.brand && <span className="text-text-3 text-sm font-normal ml-1.5">{r.brand}</span>}</span>
                 {r.type === 'recipe' && <span className="text-xs text-text-3">{t('receta')}</span>}
               </button>
             ))}
           </div>
+        )}
+        {search && (
+          <>
+            {search.matches.length > results.length && (
+              <button type="button" onClick={showMoreMatches} className="min-h-[44px] self-start text-sm text-accent press">
+                {t('Ver más coincidencias')}
+              </button>
+            )}
+            {!catalog.complete && <p className="text-xs text-text-3" role="status">{t(catalog.status === 'loading'
+              ? 'Cargando catálogo…' : 'El catálogo aún no está disponible en este dispositivo.')}</p>}
+            {catalog.complete && catalog.status === 'storage-error' && <p className="text-xs text-warn" role="status">{t('No se pudo guardar el catálogo en este dispositivo.')}</p>}
+            {catalog.complete && !results.length && extensionStatus !== 'loading' && <p className="text-xs text-text-3" role="status">{t('Sin coincidencias.')}</p>}
+            {extensionStatus === 'error' && <p className="text-xs text-warn" role="status">{t('No se pudo buscar. Revisa tu conexión.')}</p>}
+            {online && (
+              <button type="button" onClick={searchMore} disabled={extensionStatus === 'loading'}
+                className="min-h-[44px] self-start text-sm text-accent press">
+                {t(extensionStatus === 'loading' ? 'Buscando…' : 'Buscar más opciones')}
+              </button>
+            )}
+          </>
         )}
       </div>
 
@@ -2374,6 +2464,15 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
       {selected && (
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <AmountField grams={grams} onGrams={setGrams} meta={foodMeta} placeholder={presetGrams ?? undefined} required={presetGrams == null} />
+          {selected.type === 'recipe' && !hasNutrition && (
+            <p className="text-sm text-text-2" role="status">{t(loadingMeta || catalog.status === 'loading'
+              ? 'Cargando nutrientes de la receta…' : 'Los nutrientes de esta receta aún no están disponibles.')}</p>
+          )}
+          {selected.type === 'food' && !hasNutrition && (
+            <p className="text-sm text-text-2" role="status">{t(loadingMeta
+              ? 'Cargando…' : 'Los datos del alimento aún no están disponibles.')}</p>
+          )}
+          {saveError && <p className="text-sm text-danger" role="alert">{t(QUEUE_ERROR)}</p>}
 
           <div className="flex gap-2">
             <button type="button" onClick={reset} className="min-h-[44px] flex-1 rounded-xl border border-border text-text-2 press">{t('Cancelar')}</button>
@@ -2387,7 +2486,7 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
 
 function AddEntrySheet({ date, userId, dayEntries, dayEntriesReady, labels, waterFoodId, initialLabelId, initialItem, subheader, onClose, onAdded, onPreview }) {
   return (
-    <Sheet title={t('Añadir registro')} onClose={onClose} subheader={subheader}>
+    <Sheet title={t('Añadir registro')} onClose={onClose} subheader={subheader} keepHeight>
       <AddEntryForm
         date={date}
         userId={userId}
@@ -2409,14 +2508,15 @@ function AddEntrySheet({ date, userId, dayEntries, dayEntriesReady, labels, wate
 function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview }) {
   const [grams, setGrams] = useState('');
   const [labelId, setLabelId] = useState(entry.meal_label_id || '');
-  const foodMeta = useFoodMeta(entry.food_id, entry.recipe_id);
+  const { meta: foodMeta } = useFoodMeta(entry.food_id, entry.recipe_id);
+  const [saveError, setSaveError] = useState(false);
 
-  // "Calculator" preview: replaces the entry's saved contribution (minus) with
-  // that of the amount being edited. With no meta yet, leaves the real totals.
+  // A changed amount with unknown metadata must not reuse the old nutrients.
   useEffect(() => {
-    if (!onPreview || !foodMeta) return;
+    if (!onPreview) return;
     const g = Number(grams === '' ? entry.grams : grams);
-    if (g >= 0) onPreview({ meta: foodMeta, grams: g, minus: entry });
+    if (g >= 0 && (foodMeta || g !== Number(entry.grams))) onPreview({ meta: foodMeta, grams: g, minus: entry });
+    else onPreview(null);
   // onPreview is rebuilt by the parent every render: as a dependency it would re-fire the preview on every render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foodMeta, grams, entry]);
@@ -2428,7 +2528,12 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview 
     e.preventDefault();
     const finalGrams = grams === '' ? entry.grams : Number(grams);
     const patch = { grams: finalGrams, meal_label_id: labelId || null };
-    queueUpdate(entry.id, patch, entryNutrients({ ...entry, ...patch }, foodMeta, { item: entry.item, brand: entry.brand, meal: entry.meal }));
+    const saved = { ...entry, ...patch };
+    const row = Number(finalGrams) === Number(entry.grams) ? saved : entryNutrients(saved, foodMeta, entry);
+    if (!queueUpdate(entry.id, patch, row)) {
+      setSaveError(true);
+      return;
+    }
     onSaved();
   }
 
@@ -2453,6 +2558,7 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview 
           </select>
         </div>
 
+        {saveError && <p className="text-sm text-danger" role="alert">{t(QUEUE_ERROR)}</p>}
         <button type="submit" className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press">
           {t('Guardar')}
         </button>
@@ -2490,7 +2596,7 @@ function AportaPanel({ grams, meta, favMicros, fallback }) {
   if (!src) return null;
   const stale = !meta && Number(grams) !== Number(fallback?.grams);
   const factor = meta ? (Number(grams) || 0) / 100 : 1;
-  const scale = (v, decimals) => round(Number(v || 0) * factor, decimals);
+  const scale = (v, decimals) => stale || v == null ? null : round(Number(v) * factor, decimals);
 
   const visible = MICROS.filter((m, i) => (i < MICROS_DEFAULT || favMicros.includes(m.key)) && m.key !== 'agua_ml');
   const hidden = MICROS.filter((m, i) => i >= MICROS_DEFAULT && !favMicros.includes(m.key) && m.key !== 'agua_ml');
@@ -2534,12 +2640,10 @@ function AportaPanel({ grams, meta, favMicros, fallback }) {
 }
 
 function AportaStat({ label, value, color, unit }) {
-  const isZero = value === 0;
   return (
     <div>
-      <p className={`font-mono tabular-nums text-lg ${isZero ? 'text-text-3' : color}`}>
-        {value}
-        {unit ? ` ${unit}` : ''}
+      <p className={`font-mono tabular-nums text-lg ${!value ? 'text-text-3' : color}`}>
+        {value == null ? t('Sin dato') : `${value}${unit ? ` ${unit}` : ''}`}
       </p>
       <p className="text-xs text-text-3">{label}</p>
     </div>
@@ -2669,7 +2773,7 @@ function CfgToggle({ label, checked, onChange }) {
   );
 }
 
-function Sheet({ title, onClose, children, subheader }) {
+function Sheet({ title, onClose, children, subheader, keepHeight = false }) {
   // The backdrop closes on outside tap (the Objetivos Sheet's pattern); the ✕ would
   // be redundant here, so it is omitted — the inline editor's one (lg+ rail, no
   // backdrop) is kept because there is no tap-outside there.
@@ -2677,7 +2781,7 @@ function Sheet({ title, onClose, children, subheader }) {
   const titleId = useId();
   return createPortal(
     <div onClick={(e) => { e.stopPropagation(); onClose(); }} className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center z-50 backdrop-in">
-      <div ref={cardRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} onClick={(e) => e.stopPropagation()} className="w-full sm:max-w-sm bg-surface-3 rounded-t-2xl sm:rounded-2xl p-4 flex flex-col gap-4 max-h-[85dvh] overflow-y-auto sheet-in">
+      <div ref={cardRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} onClick={(e) => e.stopPropagation()} className={`w-full sm:max-w-sm bg-surface-3 rounded-t-2xl sm:rounded-2xl p-4 flex flex-col gap-4 max-h-[85dvh] overflow-y-auto sheet-in ${keepHeight ? 'h-[85dvh]' : ''}`}>
         <h2 id={titleId} className="font-display text-lg">{title}</h2>
         {subheader && <div className="-mt-1 pb-3 border-b border-border">{subheader}</div>}
         {children}

@@ -13,6 +13,8 @@ final class Store: ObservableObject {
     @Published private(set) var prefs: Record = [:]
     @Published private(set) var pending = 0
     @Published private(set) var entryVersion = 0
+    @Published private(set) var journalCatalog = JournalCatalog()
+    @Published private(set) var journalCatalogLoading = false
     @Published private(set) var copiedDay: String?
     @Published private(set) var signingOut = false
     @Published var errorMessage: String?
@@ -55,14 +57,17 @@ final class Store: ObservableObject {
 
     static let dayOrder = "sort_order.asc.nullslast,created_at.asc"
     static let catalogQuery = ["select": "id,owner,name,brand,kcal,protein_g,carbs_g,fat_g,micros,portions,density_g_ml,source,reviewed_at,created_at", "order": "name.asc,id.asc"]
+    static let journalRecipesQuery = ["select": "id,owner,name,portions,cooked_weight_g,source,created_at"]
+    private static let journalCatalogKey = "today.catalog.v1"
     private let api: Supabase?
     private let root: URL
     private var cache: AccountCache?
-    private var identity = UUID()
+    private(set) var identity = UUID()
     private var dayCacheVersion: [String: Int] = [:]
     private var outbox: EntryOutbox?
     private let network = NWPathMonitor()
     private var drainTask: Task<Void, Never>?
+    private var catalogTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var drainFailures = 0
     private var undoAction: (() async throws -> Void)?
@@ -105,9 +110,10 @@ final class Store: ObservableObject {
             let online = path.status == .satisfied
             Task { @MainActor [weak self] in
                 guard let self, !demoActive else { return }
+                let reconnected = online && !networkAvailable
                 if networkAvailable != online { networkAvailable = online }
                 offline = !online
-                if online { flush(resetBackoff: true) }
+                if online { resume(reconnected: reconnected) }
             }
         }
         network.start(queue: DispatchQueue(label: "com.vryahn.nutri.network"))
@@ -132,6 +138,9 @@ final class Store: ObservableObject {
         prefs = demo.prefs
         offline = false
         outbox = try? EntryOutbox(directory: nil, owner: demo.owner)
+        journalCatalog = JournalCatalog(foods: demo.read("foods", ["limit": String(Int.max)]),
+                                        recipes: demo.read("recipes", ["limit": String(Int.max)]),
+                                        nutrients: demo.read("recipe_per_100g", ["limit": String(Int.max)]))
     }
     #endif
 
@@ -187,7 +196,12 @@ final class Store: ObservableObject {
         anonymous = auth.user.is_anonymous ?? false
         if anonymous { theme = "dark" }
         do {
-            cache = try AccountCache(root: root, owner: auth.user.id)
+            cache = try AccountCache(root: root, owner: auth.user.id, retainedKeys: [Self.journalCatalogKey])
+            if let snapshot = cache?.read(Self.journalCatalogKey)?.first {
+                journalCatalog = JournalCatalog(snapshot: snapshot)
+            } else {
+                journalCatalog = legacyJournalCatalog()
+            }
             prefs = cached("prefs", ["select": "data"])?.first?.object("data") ?? [:]
             copiedDay = cache?.read("today.copiedDay")?.first?["day"]?.string
             outbox = try EntryOutbox(directory: root, owner: auth.user.id)
@@ -196,6 +210,10 @@ final class Store: ObservableObject {
     }
 
     private func reset() {
+        catalogTask?.cancel()
+        catalogTask = nil
+        journalCatalog = JournalCatalog()
+        journalCatalogLoading = false
         drainTask?.cancel()
         drainTask = nil
         retryTask?.cancel()
@@ -224,6 +242,7 @@ final class Store: ObservableObject {
 
     func bootstrap() async {
         guard let uid = owner else { return }
+        refreshJournalCatalog()
         do {
             let rows = try await read("prefs", ["select": "data"])
             if owner == uid {
@@ -237,11 +256,6 @@ final class Store: ObservableObject {
         flush()
         guard !demoActive, !offline, owner == uid else { return }
         await checkContract()
-        // Prime the same catalog queries used by the entry editor for later offline use.
-        async let foods: [Record]? = try? catalog()
-        async let recipes: [Record]? = try? read("recipes", ["order": "name.asc"])
-        async let nutrients: [Record]? = try? read("recipe_per_100g")
-        _ = await (foods, recipes, nutrients)
     }
 
     // Compares the contract baked into this build with the one the deployed web serves.
@@ -318,7 +332,15 @@ final class Store: ObservableObject {
     }
 
     func cached(_ table: String, _ query: [String: String] = [:]) -> [Record]? {
-        cache?.read(AccountCache.key(table, query))
+        if journalCatalog.isComplete {
+            if table == "recipes", query == ["order": "name.asc"] {
+                return journalCatalog.recipes?.sorted { $0.text("name") < $1.text("name") }
+            }
+            if table == "recipe_per_100g", query.isEmpty || query == ["select": "recipe_id,kcal"] {
+                return journalCatalog.nutrients
+            }
+        }
+        return cache?.read(AccountCache.key(table, query))
     }
 
     func rememberBodyDay(_ day: String, row: Record?) throws {
@@ -339,7 +361,7 @@ final class Store: ObservableObject {
         let current = identity
         let key = AccountCache.key(table, query)
         let cachedVersion = dayCacheVersion[key, default: 0]
-        if allowCached, offline, network.currentPath.status != .satisfied, let rows = cache?.read(key) { return rows }
+        if allowCached, offline, network.currentPath.status != .satisfied, let rows = cached(table, query) { return rows }
         do {
             let rows = try await api.rows("GET", table, query: query, owner: owner)
             try Task.checkCancellation()
@@ -351,7 +373,7 @@ final class Store: ObservableObject {
         } catch {
             let code = (error as? NutriError)?.status ?? 0
             let transport = error is URLError && (error as? URLError)?.code != .cancelled
-            if allowCached, identity == current, transport || code >= 500, let rows = cache?.read(key) {
+            if allowCached, identity == current, transport || code >= 500, let rows = cached(table, query) {
                 offline = true
                 return rows
             }
@@ -401,23 +423,33 @@ final class Store: ObservableObject {
         if demo != nil {
             let result = demo?.mutate(method, table, query: query, body: body) ?? []
             guard !result.isEmpty else { throw NutriError("Ningún registro cambió.", code: "PGRST116") }
+            journalMutation(method, table, body: body, rows: result)
             return result
         }
         #endif
         guard let owner, let api else { throw NutriError("Inicia sesión para continuar.") }
+        let current = identity
         let prefer = (upsert ? "resolution=merge-duplicates," : "") + "return=representation,missing=default"
         let rows = try await api.rows(method, table, query: query, body: body, prefer: prefer, owner: owner)
-        guard owner == self.owner else { throw CancellationError() }
+        guard current == identity else { throw CancellationError() }
         guard !rows.isEmpty else { throw NutriError("Ningún registro cambió. Revisa que existe y que tienes acceso.", code: "PGRST116") }
+        journalMutation(method, table, body: body, rows: rows)
         return rows
     }
 
     func rpc(_ name: String, _ body: Record = [:]) async throws -> JSONValue {
         #if DEBUG
-        if demo != nil, let value = try demo?.rpc(name, body) { return value }
+        if demo != nil, let value = try demo?.rpc(name, body) {
+            journalRecipeMutation(name, body: body, result: value)
+            return value
+        }
         #endif
         guard let owner, let api else { throw NutriError("Inicia sesión para continuar.") }
-        return try await api.rpc(name, body, owner: owner)
+        let current = identity
+        let value = try await api.rpc(name, body, owner: owner)
+        guard current == identity else { throw CancellationError() }
+        journalRecipeMutation(name, body: body, result: value)
+        return value
     }
 
     func setRegion(_ key: String, _ value: String) async throws {
@@ -452,15 +484,123 @@ final class Store: ObservableObject {
     }
 
     func catalog(allowCached: Bool = true) async throws -> [Record] {
+        if allowCached, offline, let foods = journalCatalog.foods { return foods }
         let limit = 1000
+        let current = identity
         var all: [Record] = []
         while true {
             var query = Self.catalogQuery
             query["limit"] = String(limit)
             query["offset"] = String(all.count)
-            let page = try await read("foods", query, allowCached: allowCached)
+            let page: [Record]
+            do { page = try await read("foods", query, allowCached: allowCached) }
+            catch {
+                let transport = error is URLError && (error as? URLError)?.code != .cancelled
+                if allowCached, identity == current, transport || ((error as? NutriError)?.status ?? 0) >= 500,
+                   let foods = journalCatalog.foods {
+                    offline = true
+                    return foods
+                }
+                throw error
+            }
             all += page
             if page.count < limit { return all }
+        }
+    }
+
+    func resume(reconnected: Bool = false) {
+        flush(resetBackoff: true)
+        refreshJournalCatalog(restart: reconnected)
+    }
+
+    private func legacyJournalCatalog() -> JournalCatalog {
+        var foodRows: [Record]?
+        while true {
+            let query = Self.catalogQuery.merging(["offset": String(foodRows?.count ?? 0), "limit": "1000"]) { _, page in page }
+            guard let page = cached("foods", query) else { break }
+            foodRows = (foodRows ?? []) + page
+            if page.count < 1000 { break }
+        }
+        return JournalCatalog(foods: foodRows, recipes: cached("recipes", ["order": "name.asc"]),
+                              nutrients: cached("recipe_per_100g"), complete: false)
+    }
+
+    private func journalMutation(_ method: String, _ table: String, body: JSONValue?, rows: [Record]) {
+        guard table == "recipes" || (table == "foods" && body?.object?.keys.sorted() != ["embedding"]) else { return }
+        let columns = table == "recipes" ? Self.journalRecipesQuery["select"] : Self.catalogQuery["select"]
+        let keys = Set(columns?.components(separatedBy: ",") ?? [])
+        let data = rows.map { $0.filter { keys.contains($0.key) } }
+        rememberJournalCatalog(journalCatalog.applying(data, toRecipes: table == "recipes", deleting: method == "DELETE"))
+        refreshJournalCatalog(restart: true)
+    }
+
+    private func journalRecipeMutation(_ name: String, body: Record, result: JSONValue) {
+        guard name == "save_recipe_atomic", let id = result.string else { return }
+        let row: Record = ["id": .string(id), "name": .string(cleanText(body.text("p_name"))),
+                           "portions": body["p_portions"] ?? .array([])]
+        rememberJournalCatalog(journalCatalog.applying([row], toRecipes: true, deleting: false))
+        refreshJournalCatalog(restart: true)
+    }
+
+    func refreshJournalCatalog(restart: Bool = false) {
+        guard let owner, networkAvailable else { return }
+        #if DEBUG
+        if let demo {
+            if restart {
+                journalCatalog = JournalCatalog(foods: demo.read("foods", ["limit": String(Int.max)]),
+                                                recipes: demo.read("recipes", ["limit": String(Int.max)]),
+                                                nutrients: demo.read("recipe_per_100g", ["limit": String(Int.max)]))
+            }
+            return
+        }
+        #endif
+        guard let api, catalogTask == nil || restart else { return }
+        catalogTask?.cancel()
+        let current = identity
+        journalCatalogLoading = true
+        catalogTask = Task {
+            defer {
+                if current == identity, !Task.isCancelled {
+                    catalogTask = nil
+                    journalCatalogLoading = false
+                }
+            }
+            do {
+                async let foods = Self.catalogPages("foods", Self.catalogQuery, key: "id", api: api, owner: owner)
+                async let recipes = Self.catalogPages("recipes", Self.journalRecipesQuery, key: "id", api: api, owner: owner)
+                async let nutrients = Self.catalogPages("recipe_per_100g", [:], key: "recipe_id", api: api, owner: owner)
+                let foodRows = try await foods
+                guard current == identity, !Task.isCancelled else { return }
+                if !journalCatalog.isComplete {
+                    rememberJournalCatalog(.init(foods: foodRows, recipes: journalCatalog.recipes,
+                                                 nutrients: journalCatalog.nutrients, complete: false))
+                }
+                let recipeRows = try await recipes
+                guard current == identity, !Task.isCancelled else { return }
+                if !journalCatalog.isComplete {
+                    rememberJournalCatalog(.init(foods: foodRows, recipes: recipeRows,
+                                                 nutrients: journalCatalog.nutrients, complete: false))
+                }
+                let nutrientRows = try await nutrients
+                guard current == identity, !Task.isCancelled else { return }
+                rememberJournalCatalog(.init(foods: foodRows, recipes: recipeRows, nutrients: nutrientRows))
+            } catch {
+                guard current == identity, !Task.isCancelled else { return }
+                if (error as? NutriError)?.code == Supabase.sessionExpiredCode { report(error) }
+            }
+        }
+    }
+
+    private func rememberJournalCatalog(_ snapshot: JournalCatalog) {
+        do { try cache?.write(Self.journalCatalogKey, [snapshot.snapshot]) }
+        catch { toast(tr("No se pudo guardar el catálogo en este dispositivo.")) }
+        journalCatalog = snapshot
+    }
+
+    private nonisolated static func catalogPages(_ table: String, _ query: [String: String], key: String,
+                                                  api: Supabase, owner: String) async throws -> [Record] {
+        try await loadJournalPages(query, key: key) { page in
+            try await api.rows("GET", table, query: page, owner: owner)
         }
     }
 
@@ -613,5 +753,126 @@ final class Store: ObservableObject {
                 return
             }
         }
+    }
+}
+
+// Keep one durable snapshot so a failed refresh cannot mix pages or replace a complete catalog.
+struct JournalCatalog {
+    let revision = UUID()
+    let foods: [Record]?
+    let recipes: [Record]?
+    let nutrients: [Record]?
+    private let items: [String: JournalChoice]
+    private let recipeNutrients: [String: Record]
+
+    let isComplete: Bool
+
+    init(foods: [Record]? = nil, recipes: [Record]? = nil, nutrients: [Record]? = nil, complete: Bool = true) {
+        self.foods = foods
+        self.recipes = recipes
+        self.nutrients = nutrients
+        isComplete = complete && foods != nil && recipes != nil && nutrients != nil
+        let choices = (foods ?? []).map { JournalChoice($0, isRecipe: false) }
+            + (recipes ?? []).map { JournalChoice($0, isRecipe: true) }
+        items = Dictionary(choices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        recipeNutrients = Dictionary((nutrients ?? []).map { ($0.text("recipe_id"), $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    init(snapshot: Record) {
+        self.init(foods: snapshot["foods"]?.array?.compactMap(\.object),
+                  recipes: snapshot["recipes"]?.array?.compactMap(\.object),
+                  nutrients: snapshot["recipe_per_100g"]?.array?.compactMap(\.object),
+                  complete: snapshot["complete"]?.bool == true)
+    }
+
+    var snapshot: Record {
+        let data: Record = ["foods": foods, "recipes": recipes, "recipe_per_100g": nutrients].compactMapValues {
+            $0.map { .array($0.map(JSONValue.object)) }
+        }
+        return data.merging(["complete": .bool(isComplete)]) { _, value in value }
+    }
+
+    func item(_ id: String) -> JournalChoice? { items[id] }
+    func recipeMeta(_ id: String) -> Record? { recipeNutrients[id] }
+
+    func applying(_ rows: [Record], toRecipes: Bool, deleting: Bool) -> JournalCatalog {
+        let changed = Set(rows.map { $0.text("id") })
+        let previous = toRecipes ? recipes : foods
+        let remaining = (previous ?? []).filter { !changed.contains($0.text("id")) }
+        let next = remaining + (deleting ? [] : rows)
+        if toRecipes {
+            return .init(foods: foods, recipes: next,
+                         nutrients: nutrients?.filter { !changed.contains($0.text("recipe_id")) }, complete: isComplete)
+        }
+        return .init(foods: next, recipes: recipes, nutrients: nutrients, complete: isComplete)
+    }
+
+    func search(_ query: String, frequent: [JournalChoice], water: String) -> [JournalChoice] {
+        let term = JournalChoice.normalize(query)
+        guard !term.isEmpty else { return [] }
+        let uses = Dictionary(frequent.map { ($0.id, $0.row.number("_frequency") ?? 0) }, uniquingKeysWith: max)
+        let matches = items.values.compactMap { item -> (JournalChoice, Bool)? in
+            guard item.isRecipe || item.key != water, !item.isWater, let rank = item.match(term) else { return nil }
+            return (item, rank)
+        }
+        return matches.sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 }
+            let left = uses[lhs.0.id] ?? 0
+            let right = uses[rhs.0.id] ?? 0
+            if left != right { return left > right }
+            if lhs.0.name != rhs.0.name { return lhs.0.name < rhs.0.name }
+            if lhs.0.brand != rhs.0.brand { return lhs.0.brand < rhs.0.brand }
+            return lhs.0.id < rhs.0.id
+        }.map(\.0)
+    }
+}
+
+struct JournalChoice: Identifiable {
+    let row: Record
+    let key: String
+    let isRecipe: Bool
+    let name: String
+    let brand: String
+    let title: String
+    let isWater: Bool
+    var id: String { (isRecipe ? "r:" : "f:") + key }
+
+    init(_ row: Record, isRecipe: Bool = false) {
+        let recipe = row.text("recipe_id")
+        let food = row.text("food_id")
+        self.row = row
+        self.isRecipe = isRecipe || !recipe.isEmpty
+        key = recipe.isEmpty ? (food.isEmpty ? row.text("id") : food) : recipe
+        name = Self.normalize(row.text("name").isEmpty ? row.text("item") : row.text("name"))
+        brand = Self.normalize(row.text("brand"))
+        title = cleanText(name + " " + brand)
+        isWater = !self.isRecipe && Domain.water(row)
+    }
+
+    static func normalize(_ text: String) -> String {
+        cleanText(text).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    func match(_ term: String) -> Bool? {
+        if name == term || brand == term || title == term { return true }
+        if title.contains(term) { return false }
+        return nil
+    }
+}
+
+func loadJournalPages(_ query: [String: String], key: String,
+                      fetch: ([String: String]) async throws -> [Record]) async throws -> [Record] {
+    let limit = 500
+    var query = query.merging(["order": "\(key).asc", "limit": String(limit)]) { _, page in page }
+    var result: [Record] = []
+    while true {
+        try Task.checkCancellation()
+        let page = try await fetch(query)
+        guard !page.isEmpty else { return result }
+        guard let cursor = page.last?[key]?.string, query[key] != "gt.\(cursor)" else {
+            throw NutriError("No se pudo cargar el catálogo completo.")
+        }
+        result += page
+        query[key] = "gt.\(cursor)"
     }
 }

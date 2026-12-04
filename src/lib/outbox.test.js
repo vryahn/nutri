@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // The queue is module state: each test re-imports it fresh with its own fake client.
 const calls = [];
@@ -28,11 +28,23 @@ vi.mock('./supabase.js', () => {
   };
 });
 
+beforeEach(() => {
+  const storage = new Map();
+  vi.stubGlobal('localStorage', {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  });
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
 async function fresh() {
   calls.length = 0;
   responder = () => ({ error: null });
   vi.resetModules();
-  return import('./outbox.js');
+  const outbox = await import('./outbox.js');
+  outbox.setOutboxOwner('fixture-user');
+  return outbox;
 }
 
 const row = (id, day = '2026-09-05') => ({ id, day, grams: 100, kcal: 50 });
@@ -149,12 +161,13 @@ describe('outbox flush', () => {
         if (op === 'delete') server.delete(payload.id);
         return { error: null };
       };
-      if (action === 'update') reloaded.queueUpdate('a', { grams: 300 }, { ...row('a'), grams: 300 });
-      else reloaded.queueDelete('a');
       await reloaded.flushOutbox(); // owner has not been restored: must not send
-      expect(reloaded.outboxOps().map((o) => o.op)).toEqual(['insert', action]);
+      expect(calls).toEqual([]);
       expect(reloaded.outboxOps()[0].payload.grams).toBe(100);
       reloaded.setOutboxOwner('user-1');
+      if (action === 'update') reloaded.queueUpdate('a', { grams: 300 }, { ...row('a'), grams: 300 });
+      else reloaded.queueDelete('a');
+      expect(reloaded.outboxOps().map((o) => o.op)).toEqual(['insert', action]);
       await reloaded.flushOutbox();
       expect(calls.map((c) => c.op)).toEqual(['insert', action]);
       expect(server.get('a')?.grams).toBe(action === 'update' ? 300 : undefined);
@@ -180,12 +193,14 @@ describe('outbox flush', () => {
       ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
       vi.resetModules();
       const reloaded = await import('./outbox.js');
-      reloaded.queueUpdate('a', { meal_label_id: 'label-1' }, { ...row('a'), grams: 250 });
+      const before = calls.length;
       await reloaded.flushOutbox(); // signed-in owner is not restored yet
-      expect(reloaded.outboxOps()).toHaveLength(1);
-      expect(reloaded.outboxOps()[0].payload).toEqual({ food_id: 'food-1', grams: 250, meal_label_id: 'label-1' });
+      expect(calls).toHaveLength(before);
       reloaded.setOutboxOwner('user-1');
       responder = () => ({ error: null });
+      reloaded.queueUpdate('a', { meal_label_id: 'label-1' }, { ...row('a'), grams: 250 });
+      expect(reloaded.outboxOps()).toHaveLength(1);
+      expect(reloaded.outboxOps()[0].payload).toEqual({ food_id: 'food-1', grams: 250, meal_label_id: 'label-1' });
       await reloaded.flushOutbox();
       expect(reloaded.outboxOps()).toEqual([]);
     } finally {
@@ -420,5 +435,52 @@ describe('whole-day deletion', () => {
     await ob.flushOutbox();
     expect(ob.outboxOps()).toEqual([]);
     expect(server).toEqual(new Set(['synced', 'water', 'local']));
+  });
+});
+
+describe('durable outbox writes', () => {
+  it('rejects a new operation on quota failure without projecting a row or sending it', async () => {
+    const ob = await fresh();
+    localStorage.setItem = () => { throw new Error('QuotaExceededError'); };
+    expect(ob.queueInsert(row('a'), row('a'))).toBe(false);
+    expect(ob.outboxOps()).toEqual([]);
+    expect(ob.applyOutbox([], row('a').day)).toEqual([]);
+    await ob.flushOutbox();
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the same attempted id if storage fails as the server confirms the insert', async () => {
+    const ob = await fresh();
+    const persist = localStorage.setItem;
+    responder = () => {
+      localStorage.setItem = () => { throw new Error('Storage unavailable'); };
+      return { error: null };
+    };
+    const seen = [];
+    ob.onOutbox((notice) => seen.push(notice));
+    expect(ob.queueInsert(row('a'), row('a'))).toBe(true);
+    await ob.flushOutbox();
+    expect(ob.outboxOps()).toMatchObject([{ id: 'a', attempted: true }]);
+    expect(seen.at(-1)).toMatchObject({ storageError: true, synced: 0 });
+    expect(ob.queueUpdate('a', { grams: 200 }, row('a'))).toBe(false);
+    localStorage.setItem = persist;
+    responder = () => ({ error: { code: '23505' } });
+    await ob.flushOutbox();
+    expect(calls.map(({ payload }) => payload.id)).toEqual(['a', 'a']);
+    expect(ob.outboxOps()).toEqual([]);
+  });
+
+  it('lets the current account sync while another account has offline entries queued', async () => {
+    const ob = await fresh();
+    responder = () => ({ error: new TypeError('offline') });
+    ob.queueInsert(row('a'), row('a'));
+    await ob.flushOutbox();
+    calls.length = 0;
+    responder = () => ({ error: null });
+    ob.setOutboxOwner('account-b');
+    ob.queueInsert(row('b'), row('b'));
+    await ob.flushOutbox();
+    expect(calls.map(({ payload }) => [payload.id, payload.owner])).toEqual([['b', 'account-b']]);
+    expect(ob.outboxOps()).toMatchObject([{ id: 'a', owner: 'fixture-user' }]);
   });
 });

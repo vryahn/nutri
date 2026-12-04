@@ -131,10 +131,12 @@ public struct EntryOutbox {
 
 public struct AccountCache {
     private let directory: URL
+    private let retainedKeys: [String]
 
-    public init(root: URL, owner: String) throws {
+    public init(root: URL, owner: String, retainedKeys: [String] = []) throws {
         guard UUID(uuidString: owner) != nil else { throw NutriError("Identidad de cuenta inválida.") }
         directory = root.appendingPathComponent(owner, isDirectory: true).appendingPathComponent("cache", isDirectory: true)
+        self.retainedKeys = retainedKeys
     }
 
     private struct Item: Codable { let key: String; let rows: [Record] }
@@ -169,7 +171,8 @@ public struct AccountCache {
                 let right = (try? b.resourceValues(forKeys: fields).contentModificationDate) ?? .distantPast
                 return left > right
             }
-            for old in sorted.dropFirst(150) { try? manager.removeItem(at: old) }
+            let retained = Set(retainedKeys.map(file))
+            for old in sorted.dropFirst(150) where !retained.contains(old) { try? manager.removeItem(at: old) }
         }
     }
 

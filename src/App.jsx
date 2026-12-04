@@ -3,6 +3,8 @@ import { Routes, Route, Navigate, NavLink, useLocation } from 'react-router-dom'
 import { CalendarDays, Apple, ChefHat, Target, BarChart3, Ruler, MoreHorizontal, Plus } from 'lucide-react';
 import { supabase, isDemo, isSeedingDemo } from './lib/supabase.js';
 import { cacheClear } from './lib/cache.js';
+import { setCatalogOwner } from './lib/catalog.js';
+import { setOutboxOwner } from './lib/outbox.js';
 import { SectionAddContext, subscribeSectionMenu } from './lib/sectionMenu.js';
 import { useOutsideClose } from './lib/useOutsideClose.js';
 import { watchSystem } from './lib/theme.js';
@@ -37,10 +39,14 @@ function useSession() {
   const [session, setSession] = useState(undefined);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    let owner;
     const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => {
+      const nextOwner = s?.user?.id ?? null;
+      if (!nextOwner || (owner && owner !== nextOwner)) cacheClear();
+      owner = nextOwner;
+      setCatalogOwner(owner);
+      setOutboxOwner(owner);
       setSession(s);
-      if (!s) cacheClear(); // the session cache must not survive a signout
     });
     return () => sub.subscription.unsubscribe();
   }, []);
@@ -267,7 +273,7 @@ function RequireAuth({ session, children, withLayout = true }) {
   const location = useLocation();
   if (session === undefined) return null;
   if (session === null) return <Navigate to="/login" state={{ from: `${location.pathname}${location.search}` }} replace />;
-  return withLayout ? <Layout>{children}</Layout> : children;
+  return withLayout ? <Layout key={session.user.id}>{children}</Layout> : children;
 }
 
 export default function App() {
@@ -312,7 +318,7 @@ export default function App() {
         element={
           demoRequested ? <Navigate to={demoLogin} replace /> : (
             <RequireAuth session={session}>
-              <Today />
+              <Today userId={session?.user?.id} />
             </RequireAuth>
           )
         }

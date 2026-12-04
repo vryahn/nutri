@@ -28,9 +28,13 @@ function read() {
 let ops = read();
 
 function write(next) {
-  ops = next;
-  try { localStorage.setItem(KEY, JSON.stringify(next)); }
-  catch { /* quota/private mode: the queue still works for this session */ }
+  try {
+    localStorage.setItem(KEY, JSON.stringify(next));
+    ops = next;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function emit(summary = {}) {
@@ -52,37 +56,38 @@ export function setOutboxOwner(uid) {
   owner = uid;
 }
 
-export function queueInsert(payload, row) {
-  write([...ops, { id: payload.id, op: 'insert', owner, payload, row }]);
+function enqueue(next) {
+  if (!owner || !write(next)) return false;
   emit();
   flushOutbox();
+  return true;
+}
+
+export function queueInsert(payload, row) {
+  return enqueue([...ops, { id: payload.id, op: 'insert', owner, payload, row }]);
 }
 
 /** Patches a row. Only an insert never attempted on the network can be rewritten. */
 export function queueUpdate(id, patch, row) {
-  const at = ops.findIndex((o) => o.id === id);
+  const same = (o) => o.owner === owner && o.id === id;
+  const at = ops.findIndex(same);
   if (at >= 0 && ops[at].op === 'insert' && !ops[at].attempted && ops[at] !== sending) {
     const next = [...ops];
     next[at] = { ...next[at], payload: { ...next[at].payload, ...patch }, row };
-    write(next);
-  } else {
-    const patches = ops.filter((o) => o.id === id && o !== sending && o.op === 'update').map((o) => o.payload);
-    const keep = ops.filter((o) => o.id !== id || o === sending || (o.op === 'insert' && o.attempted));
-    write([...keep, { id, op: 'update', owner: ops[at]?.owner ?? owner,
-      payload: Object.assign({}, ...patches, patch), row }]);
+    return enqueue(next);
   }
-  emit();
-  flushOutbox();
+  const patches = ops.filter((o) => same(o) && o !== sending && o.op === 'update').map((o) => o.payload);
+  const keep = ops.filter((o) => !same(o) || o === sending || (o.op === 'insert' && o.attempted));
+  return enqueue([...keep, { id, op: 'update', owner, payload: Object.assign({}, ...patches, patch), row }]);
 }
 
 /** Deletes a row. Only an insert never attempted on the network can be dropped. */
 export function queueDelete(id) {
-  const first = ops.find((o) => o.id === id);
-  const rest = ops.filter((o) => o.id !== id || o === sending || (o.op === 'insert' && o.attempted));
-  write(first?.op === 'insert' && !first.attempted && first !== sending ? rest
-    : [...rest, { id, op: 'delete', owner: first?.owner ?? owner, payload: null, row: null }]);
-  emit();
-  flushOutbox();
+  const same = (o) => o.owner === owner && o.id === id;
+  const first = ops.find(same);
+  const rest = ops.filter((o) => !same(o) || o === sending || (o.op === 'insert' && o.attempted));
+  return enqueue(first?.op === 'insert' && !first.attempted && first !== sending ? rest
+    : [...rest, { id, op: 'delete', owner, payload: null, row: null }]);
 }
 
 // Keep attempted writes ahead of the batch so an insert cannot arrive after
@@ -90,13 +95,11 @@ export function queueDelete(id) {
 export function queueDeleteDay(day, ids) {
   const pendingIds = new Set(ops.filter((o) => o.op === 'delete-many' && o.owner === owner && o.day === day).flatMap((o) => o.ids));
   const idsToDelete = [...new Set(ids)].filter((id) => !pendingIds.has(id));
-  if (!idsToDelete.length) return;
-  const at = ops.findIndex((o) => o !== sending && !o.attempted && o.op !== 'delete-many');
+  if (!idsToDelete.length) return true;
+  const at = ops.findIndex((o) => o.owner === owner && o !== sending && !o.attempted && o.op !== 'delete-many');
   const index = at === -1 ? ops.length : at;
   const batch = { op: 'delete-many', owner, day, ids: idsToDelete };
-  write([...ops.slice(0, index), batch, ...ops.slice(index)]);
-  emit();
-  flushOutbox();
+  return enqueue([...ops.slice(0, index), batch, ...ops.slice(index)]);
 }
 
 /**
@@ -106,7 +109,7 @@ export function queueDeleteDay(day, ids) {
  * With `uid`, ops stamped by another account are ignored (left intact in the queue).
  */
 export function applyOutbox(serverRows, day, queue = ops, uid) {
-  if (uid !== undefined) queue = queue.filter((o) => !o.owner || o.owner === uid);
+  if (uid !== undefined) queue = queue.filter((o) => o.owner === uid);
   if (!queue.length) return serverRows;
   const serverIds = new Set(serverRows.map((r) => r.id));
   const deleting = new Set(queue.filter((o) => o.op === 'delete-many' && o.day === day).flatMap((o) => o.ids));
@@ -136,13 +139,13 @@ const PERMANENT_CODE = /^(?:[0-9A-Z]{5}|PGRST\d{3})$/;
 const isPermanent = (error) => PERMANENT_CODE.test(error.code || '') && !TRANSIENT_CODES.has(error.code);
 
 async function send(op) {
-  if (op.op === 'insert') return supabase.from('entries').insert(op.payload);
-  if (op.op === 'update') return supabase.from('entries').update(op.payload).eq('id', op.id);
+  if (op.op === 'insert') return supabase.from('entries').insert({ ...op.payload, owner: op.owner });
+  if (op.op === 'update') return supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner);
   if (op.op === 'delete-many') {
     const request = supabase.from('entries').delete().in('id', op.ids).eq('day', op.day);
-    return op.owner ? request.eq('owner', op.owner) : request;
+    return request.eq('owner', op.owner);
   }
-  return supabase.from('entries').delete().eq('id', op.id);
+  return supabase.from('entries').delete().eq('id', op.id).eq('owner', op.owner);
 }
 
 // Drains the queue in order, stopping at the first transient failure (whatever is
@@ -151,56 +154,53 @@ async function drain() {
   let synced = 0;
   let dropped = 0;
   let stopped = false;
+  let storageError = false;
   let failedBatches = 0;
   const deletedDays = [];
-  while (ops.length) {
-    const op = ops[0];
-    // Not this user's queue: leave it untouched rather than writing it under the wrong
-    // owner. Nothing behind it can be sent either (order is preserved).
-    if (op.owner && op.owner !== owner) { stopped = true; break; }
+  const started = owner;
+  while (started && owner === started) {
+    const at = ops.findIndex((op) => op.owner === started);
+    if (at === -1) break;
+    let op = ops[at];
+    // Persist the attempted flag before sending. A timeout may follow a commit.
+    if (!op.attempted) {
+      op = { ...op, attempted: true };
+      if (!write(ops.map((queued, i) => i === at ? op : queued))) {
+        storageError = true;
+        break;
+      }
+    }
     let error;
     sending = op;
-    op.attempted = true; // a timeout may happen after the server committed this insert
-    write([...ops]);
     try {
       ({ error } = await send(op));
     } catch (e) {
       error = e; // network failure: no SQLSTATE, therefore transient
     }
     sending = null;
-    if (op.op === 'delete-many') {
-      if (error && !isPermanent(error)) { stopped = true; break; }
-      if (error) {
-        failedBatches++;
-        write(ops.filter((o) => o !== op));
-      } else {
-        deletedDays.push({ day: op.day, ids: op.ids });
-        const ids = new Set(op.ids);
-        write(ops.filter((o) => {
-          const sameDay = !o.row?.day || o.row.day === op.day;
-          return o !== op && !((!o.owner || o.owner === op.owner) && ids.has(o.id) && sameDay);
-        }));
-      }
-      continue;
+    const failed = error && !(op.op === 'insert' && error.code === DONE);
+    if (failed && !isPermanent(error)) { stopped = true; break; }
+    let remaining = ops.filter((queued) => queued !== op);
+    const batch = op.op === 'delete-many';
+    if (batch && !failed) {
+      const ids = new Set(op.ids);
+      remaining = remaining.filter((queued) => queued.owner !== started || !ids.has(queued.id)
+        || (queued.row?.day && queued.row.day !== op.day));
     }
-    if (error && !(op.op === 'insert' && error.code === DONE)) {
-      if (!isPermanent(error)) { stopped = true; break; }
-      dropped += 1;
-      if (op.op === 'insert') {
-        const rest = ops.filter((o) => o.id !== op.id);
-        dropped += ops.length - rest.length - 1; // dependent edits cannot succeed
-        write(rest);
-        continue;
-      }
-    } else {
-      synced += 1;
+    if (failed && op.op === 'insert') {
+      remaining = remaining.filter((queued) => queued.owner !== started || queued.id !== op.id);
     }
-    write(ops.filter((o) => o !== op));
+    const removed = ops.length - remaining.length;
+    if (!write(remaining)) { storageError = true; break; }
+    if (batch && failed) failedBatches++;
+    else if (batch) deletedDays.push({ day: op.day, ids: op.ids });
+    else if (failed) dropped += removed;
+    else synced++;
   }
-  if (synced || dropped || failedBatches || deletedDays.length) {
-    emit({ synced, dropped, ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}) });
+  if (started === owner && (synced || dropped || failedBatches || deletedDays.length || storageError)) {
+    emit({ synced, dropped, ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}), ...(storageError ? { storageError } : {}) });
   }
-  return stopped;
+  return started === owner && (stopped || storageError);
 }
 
 /** Sends the queue. Concurrent calls share the in-flight drain. Never throws. */
@@ -209,7 +209,7 @@ export function flushOutbox() {
     inflight = drain().then((stopped) => {
       inflight = null;
       // Queued while draining, right after the loop saw an empty queue.
-      if (!stopped && ops.length) flushOutbox();
+      if (!stopped && owner && ops.some((op) => op.owner === owner)) flushOutbox();
     });
   }
   return inflight;

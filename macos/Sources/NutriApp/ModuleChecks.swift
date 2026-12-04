@@ -2,7 +2,7 @@
 import Foundation
 import NutriCore
 
-func runModuleChecks() throws {
+func runModuleChecks() async throws {
     func check(_ result: @autoclosure () -> Bool, _ name: String) throws {
         guard result() else { throw FeatureError("Module check failed · " + name) }
     }
@@ -82,6 +82,7 @@ func runModuleChecks() throws {
     try checkDashboardCoverage(today: today)
     try checkBodyDraftRecovery()
     try checkJournalFidelity()
+    try await checkJournalCatalog()
     print("Nutri module checks passed")
 }
 #endif

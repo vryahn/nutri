@@ -172,7 +172,10 @@ func foodEmbedding(store: Store, text: String) async throws -> JSONValue {
 
 @MainActor
 func searchSemanticFoods(store: Store, query: String) async throws -> [Record] {
+    let account = store.identity
     let vector = try await foodEmbedding(store: store, text: query)
+    try Task.checkCancellation()
+    guard account == store.identity else { throw CancellationError() }
     let result = try await store.rpc("match_foods", ["q": vector, "n": .number(8), "max_dist": .number(0.65)])
     return result.array?.compactMap(\.object) ?? []
 }

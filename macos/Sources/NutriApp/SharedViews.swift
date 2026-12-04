@@ -201,12 +201,13 @@ struct NutriModal<Content: View>: View {
     var maxWidth: CGFloat = 448
     var scrimOpacity: Double = 0.4
     var fullscreen = false
+    var topAligned = false
     @ViewBuilder var content: Content
 
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 640
-            ZStack(alignment: compact ? .bottom : .center) {
+            ZStack(alignment: topAligned ? .top : compact ? .bottom : .center) {
                 Color.black.opacity(scrimOpacity)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: close)
@@ -214,7 +215,9 @@ struct NutriModal<Content: View>: View {
                 content
                     .frame(width: fullscreen ? geometry.size.width : min(geometry.size.width, maxWidth),
                            height: fullscreen ? geometry.size.height : nil)
-                    .frame(maxHeight: fullscreen ? geometry.size.height : geometry.size.height * 0.88)
+                    .frame(maxHeight: fullscreen ? geometry.size.height : geometry.size.height * 0.88,
+                           alignment: topAligned ? .top : .center)
+                    .padding(.top, topAligned ? min(24, geometry.size.height * 0.06) : 0)
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 16)))
                     .accessibilityAddTraits(.isModal)
             }
@@ -268,15 +271,18 @@ struct NutriPresentedModal {
     let maxWidth: CGFloat
     let scrimOpacity: Double
     let fullscreen: Bool
+    let topAligned: Bool
     let content: AnyView
 
     init<Content: View>(_ id: String, close: @escaping () -> Void, maxWidth: CGFloat = 448,
-                        scrimOpacity: Double = 0.4, fullscreen: Bool = false, @ViewBuilder content: () -> Content) {
+                        scrimOpacity: Double = 0.4, fullscreen: Bool = false, topAligned: Bool = false,
+                        @ViewBuilder content: () -> Content) {
         self.id = id
         self.close = close
         self.maxWidth = maxWidth
         self.scrimOpacity = scrimOpacity
         self.fullscreen = fullscreen
+        self.topAligned = topAligned
         self.content = AnyView(content())
     }
 }

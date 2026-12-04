@@ -25,7 +25,7 @@ struct TodayView: View {
     @State private var labels: [Record] = []
     @State private var targets: [Record] = []
     @State private var history: [Record] = []
-    @State private var catalog = JournalCatalog()
+    @State private var historyVersion = 0
     @State private var focusQuickAdd = 0
     @State private var proposal: PhaseProposal?
     @State private var editor: Sheet?
@@ -104,11 +104,7 @@ struct TodayView: View {
     private var currentTarget: Record? { Domain.resolveTarget(targets, day) }
     private var totals: Record {
         let dayRows = rows.filter { $0.text("id") != previewedID } + (preview.map { [$0] } ?? [])
-        var result = Domain.totals(dayRows)
-        for key in Domain.macroKeys {
-            result[key] = .number(dayRows.compactMap { $0.number(key) }.reduce(0, +))
-        }
-        return result
+        return journalTotals(dayRows, foodRows: journalFoods(dayRows, waterID: waterID))
     }
     private var hasFood: Bool { !foodRows.isEmpty || preview != nil }
     private var desktop: Bool { !nutriPhoneLayout && width >= 1024 }
@@ -176,7 +172,6 @@ struct TodayView: View {
             _ = await (entries, reference)
         }
         .task { await loadLabels() }
-        .task { await loadCatalog() }
         #if os(macOS)
         .background {
             JournalKeys { command in
@@ -362,7 +357,8 @@ struct TodayView: View {
         }
         guard let editor, !editingInline, !(nutriPhoneLayout && editor.usesPhoneSheet) else { return nil }
         let modalWidth: CGFloat = editor.id == "import" ? 512 : 384
-        return NutriPresentedModal(editor.id, close: dismissEditor, maxWidth: modalWidth) { editorContent(editor) }
+        let adding: Bool = if case .entry(nil, _, _, _) = editor { true } else { false }
+        return NutriPresentedModal(editor.id, close: dismissEditor, maxWidth: modalWidth, topAligned: adding) { editorContent(editor) }
     }
 
     private var journal: some View {
@@ -581,7 +577,7 @@ struct TodayView: View {
     private func editorContent(_ sheet: Sheet) -> some View {
         switch sheet {
         case let .entry(row, label, food, amount):
-            JournalSheet(row?.text("item") ?? store.tr("Añadir registro"), close: dismissEditor) {
+            JournalSheet(row?.text("item") ?? store.tr("Añadir registro"), keepMounted: row == nil, close: dismissEditor) {
                 VStack(alignment: .leading, spacing: 12) {
                     JournalSummary(mode: "mini", totals: totals, target: currentTarget, hasFood: hasFood,
                                    energy: $energy, desktop: false, presentation: .live, customize: {}, cycle: {})
@@ -603,7 +599,7 @@ struct TodayView: View {
 
     private func editorForm(_ row: Record?, label: String, food: Record?, amount: Double?, placement: EntryEditor.Placement) -> some View {
         EntryEditor(row: row, day: day, initialLabel: label, initialFood: food, initialAmount: amount,
-                    labels: labels, frequent: frequent, catalog: catalog, placement: placement,
+                    labels: labels, frequent: frequent, historyVersion: historyVersion, placement: placement,
                     focusToken: placement == .inline ? focusQuickAdd : 0,
                     autoFocus: placement == .inline && quickKey > 0, close: dismissEditor,
                     liveSummary: JournalSummary(mode: "mini", totals: totals, target: currentTarget, hasFood: hasFood,
@@ -848,7 +844,8 @@ struct TodayView: View {
                 .modifier(SectionDraggable(id: id, day: day, owner: store.owner, enabled: !busy))
                 if !entries.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
-                        Text(journalNumber(totals.number("kcal") ?? 0, digits: 0)).font(.nutriMono(20, weight: .semibold))
+                        Text(totals.number("kcal").map { journalNumber($0, digits: 0) } ?? store.tr("Sin dato"))
+                            .font(.nutriMono(20, weight: .semibold))
                         Text("kcal").font(.nutriSans(12)).foregroundStyle(palette.text2)
                     }
                 }
@@ -1205,30 +1202,23 @@ struct TodayView: View {
         do { labels = try await store.read("meal_labels", journalLabelsQuery) } catch { store.report(error, as: "No se pudieron cargar las etiquetas — revisa tu conexión.") }
     }
 
-    private func loadCatalog() async {
-        do {
-            async let foodRows = store.catalog()
-            async let recipeRows = store.read("recipes", ["order": "name.asc"])
-            async let nutrientRows = store.read("recipe_per_100g")
-            let (foods, recipes, nutrients) = try await (foodRows, recipeRows, nutrientRows)
-            guard !Task.isCancelled else { return }
-            catalog = JournalCatalog(foods: foods, recipes: recipes, recipeMeta: nutrients, loaded: true)
-        } catch { store.report(error) }
-    }
-
     private func loadReference() async {
         let key = day
         let start = Day.key(Day.add(date, -30))
         let targetQuery = ["order": "valid_from.desc.nullslast,dow.asc"]
+        let historyQuery = dateFilter(start, key)
         if let cached = store.cached("targets", targetQuery) { targets = cached }
+        history = store.cached("entry_nutrients", historyQuery) ?? []
+        historyVersion += 1
         do {
-            async let recent = store.read("entry_nutrients", dateFilter(start, key))
+            async let recent = store.read("entry_nutrients", historyQuery)
             let loadedTargets = try await store.read("targets", targetQuery)
             guard day == key, !Task.isCancelled else { return }
             targets = loadedTargets
             let loadedHistory = try await recent
             guard day == key, !Task.isCancelled else { return }
             history = loadedHistory
+            historyVersion += 1
             let now = Date()
             let today = Day.key(now)
             let active = Domain.activePhase(targets, day: today)
@@ -1243,7 +1233,8 @@ struct TodayView: View {
     }
 
     private func frequent(_ label: String) -> [Record] {
-        journalFrequent(history, date: date, label: label, waterID: waterID, currentRows: rows, dayReady: loadedDay == day)
+        journalFrequent(history, date: date, label: label, waterID: waterID, currentRows: rows, dayReady: loadedDay == day,
+                        limit: .max)
     }
 
     private func openFromFood() {
@@ -1354,7 +1345,7 @@ private struct EntryEditor: View {
     let initialAmount: Double?
     let labels: [Record]
     let frequent: (String) -> [Record]
-    let catalog: JournalCatalog
+    let historyVersion: Int
     let placement: Placement
     let focusToken: Int
     let autoFocus: Bool
@@ -1362,56 +1353,43 @@ private struct EntryEditor: View {
     let liveSummary: JournalSummary
     let onPreview: (Record?) -> Void
     let onSave: (String) -> Void
-    @State private var remoteChoices: [Record]?
+    @State private var suggestions = JournalSuggestions()
+    @State private var chips: [JournalChoice] = []
+    @State private var usage: [JournalChoice] = []
+    @State private var moreTask: Task<Void, Never>?
+    @State private var selectionTask: Task<Void, Never>?
+    @State private var moreError = false
+    @State private var moreDone = false
+    @State private var selectedRecipeMeta: Record?
     @State private var search = ""
-    @State private var selected: Record?
+    @State private var selected: JournalChoice?
     @State private var unit = "g"
     @State private var amount = ""
     @State private var suggested: Double?
     @State private var label = ""
-    @State private var activeIndex = -1
     @State private var hasInitialized = false
 
-    private var density: Double? { selected?.number("density_g_ml") }
+    private var density: Double? { selected?.row.number("density_g_ml") }
     private var grams: Double? {
         if amount.isEmpty { return suggested }
         guard let value = decimal(amount), let g = Domain.grams(value, unit: unit, density: density) else { return nil }
         return unit == "g" ? g : Domain.round(g, 1)
     }
-    private var isRecipe: Bool { selected?["_recipe"]?.bool == true }
+    private var isRecipe: Bool { selected?.isRecipe == true }
     private var isAdding: Bool { row == nil }
     private var meta: Record {
         guard let selected else { return [:] }
-        if isRecipe { return catalog.recipeMeta.first { $0.text("recipe_id") == selected.text("id") } ?? [:] }
-        return selected["item"] != nil ? [:] : selected
+        if isRecipe { return store.journalCatalog.recipeMeta(selected.key) ?? selectedRecipeMeta ?? [:] }
+        return selected.row["kcal"] == nil || selected.row["item"] != nil ? [:] : selected.row
     }
     private var livePreview: Record? {
-        guard selected != nil, let grams, !meta.isEmpty else { return nil }
-        return Domain.scaled(meta, grams: grams)
+        guard selected != nil, let grams else { return nil }
+        return journalEntryContribution(meta: meta, grams: grams, existing: row)
     }
 
-    private var choices: [Record] {
-        guard selected == nil else { return [] }
-        return remoteChoices ?? localChoices(cleanText(search))
-    }
+    private var choices: [JournalChoice] { selected == nil ? suggestions.choices : [] }
 
-    private func localChoices(_ query: String) -> [Record] {
-        let needle = query.lowercased()
-        guard !needle.isEmpty else { return [] }
-        func matches(_ value: Record) -> Bool {
-            value.text("name").lowercased().contains(needle) || value.text("brand").lowercased().contains(needle)
-        }
-        let foods = Array(catalog.foods.lazy.filter(matches).prefix(8))
-        let recipes = Array(catalog.recipes.lazy.filter(matches).prefix(8))
-        return mergedChoices(foods: foods, recipes: recipes)
-    }
-
-    private func mergedChoices(foods: [Record], recipes: [Record]) -> [Record] {
-        let water = store.prefs.text("water_food_id")
-        let foodChoices = foods.filter { $0.text("id") != water && !Domain.water($0) }
-        let all = foodChoices + recipes.map { $0.merging(["_recipe": .bool(true)]) { _, new in new } }
-        return all.filter { $0.text("source") != "usda" } + all.filter { $0.text("source") == "usda" }
-    }
+    private var canSave: Bool { grams != nil && selected != nil }
 
     private var fields: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1433,6 +1411,7 @@ private struct EntryEditor: View {
             }
             if selected != nil {
                 quantityField
+                if meta.isEmpty { missingNutrition }
                 if !isAdding { labelPicker }
                 if !usesPhoneSheet {
                     buttons
@@ -1491,20 +1470,38 @@ private struct EntryEditor: View {
                 hasInitialized = true
                 label = row?.text("meal_label_id") ?? initialLabel
                 unit = store.units == "us" ? "oz" : "g"
-                if let row { pick(row, suggested: row.number("grams")) }
-                else if let initialFood { pick(initialFood, suggested: initialAmount) }
+                updateChips()
+                if let row { pick(JournalChoice(row), suggested: row.number("grams")) }
+                else if let initialFood { pick(JournalChoice(initialFood), suggested: initialAmount) }
                 if autoFocus { queryFocused = true }
             }
         }
-        .task(id: search) { await searchCatalog() }
-        .onChange(of: catalog.loaded) { _, loaded in
-            if loaded, let selected, let full = catalogItem(selected.text("id")) { self.selected = full }
+        .onChange(of: store.journalCatalog.revision) { _, _ in
+            updateLocalChoices()
+            if let selected, selected.row["item"] != nil, let full = store.journalCatalog.item(selected.id) {
+                self.selected = full
+            }
         }
+        .onChange(of: store.journalCatalogLoading) { _, loading in
+            if !loading { updateLocalChoices() }
+        }
+        .onChange(of: historyVersion) { _, _ in
+            updateUsage()
+        }
+        .onChange(of: store.entryVersion) { _, _ in
+            updateUsage()
+        }
+        .onChange(of: label) { _, _ in updateChips() }
+        .onChange(of: day) { _, _ in updateChips() }
         .onChange(of: focusToken) { _, _ in queryFocused = true }
-        .onChange(of: choices.map { $0.text("id") }) { _, _ in activeIndex = -1 }
         .onChange(of: livePreview) { _, value in onPreview(value) }
         .onChange(of: store.units) { _, units in changeUnit(units == "us" ? "oz" : "g") }
-        .onDisappear { if livePreview != nil { onPreview(nil) } }
+        .onDisappear {
+            resetMoreSearch()
+            selectionTask?.cancel()
+            selectionTask = nil
+            if livePreview != nil { onPreview(nil) }
+        }
     }
 
     private var labelPicker: some View {
@@ -1519,15 +1516,14 @@ private struct EntryEditor: View {
 
     @ViewBuilder
     private var frequentChips: some View {
-        let list = frequent(label)
-        if !list.isEmpty {
+        if !chips.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text(store.tr("Elementos frecuentes")).font(.nutriSans(14)).foregroundStyle(palette.text3)
                 NutriFlow {
-                    ForEach(list, id: \.self) { item in
-                        Button { pick(item, suggested: item.number("grams")) } label: {
-                            (Text(item.text("item")).font(.nutriSans(14)).foregroundColor(palette.text)
-                             + Text(item.text("brand").isEmpty ? "" : " " + item.text("brand")).font(.nutriSans(12)).foregroundColor(palette.text3))
+                    ForEach(chips) { item in
+                        Button { pick(item, suggested: item.row.number("grams")) } label: {
+                            (Text(item.row.text("item")).font(.nutriSans(14)).foregroundColor(palette.text)
+                             + Text(item.row.text("brand").isEmpty ? "" : " " + item.row.text("brand")).font(.nutriSans(12)).foregroundColor(palette.text3))
                                 .lineLimit(1)
                         }.buttonStyle(NutriButtonStyle(.secondary, radius: 22))
                     }
@@ -1541,10 +1537,17 @@ private struct EntryEditor: View {
             fieldLabel("Alimento o receta")
             TextField(store.tr("Alimento o receta"), text: Binding(get: { search }, set: { value in
                 guard search != value else { return }
+                let sameQuery = selected == nil && JournalChoice.normalize(search) == JournalChoice.normalize(value)
                 search = value
+                guard !sameQuery else { return }
                 selected = nil
                 suggested = nil
-                remoteChoices = nil
+                selectionTask?.cancel()
+                selectionTask = nil
+                resetMoreSearch()
+                suggestions = JournalSuggestions()
+                updateLocalChoices()
+                if search.isEmpty { updateChips() }
             }), prompt: Text(store.tr("Buscar…")).foregroundColor(palette.text3))
             .font(usesPhoneSheet ? .body : .nutriSans(16))
             #if os(iOS)
@@ -1556,39 +1559,83 @@ private struct EntryEditor: View {
             .onKeyPress(.downArrow) { highlight(1) }
             .onKeyPress(.upArrow) { highlight(-1) }
             .onSubmit {
-                if choices.indices.contains(activeIndex) { pick(choices[activeIndex], suggested: nil) }
+                if let active = choices.first(where: { $0.id == suggestions.activeID }) { pick(active, suggested: nil) }
                 else if selected != nil { save() }
             }
             if !choices.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(choices.enumerated()), id: \.element) { index, choice in
-                        Button {
-                            pick(choice, suggested: nil)
-                        } label: {
-                            HStack {
-                                (Text(choice.text("name")) +
-                                 Text(choice.text("brand").isEmpty ? "" : "  " + choice.text("brand"))
-                                    .font(.nutriSans(14)).foregroundColor(palette.text3))
-                                Spacer()
-                                if choice["_recipe"]?.bool == true {
-                                    Text(store.tr("receta")).font(.nutriSans(12)).foregroundStyle(palette.text3)
-                                }
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .frame(minHeight: nutriTouchSize(0))
-                            .background(activeIndex == index ? palette.surface3 : .clear)
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                }.nutriCard(radius: 12, fill: palette.surface2)
+                resultList
             }
+            if selected == nil, !cleanText(search).isEmpty { searchOptions }
         }
     }
 
     private func highlight(_ delta: Int) -> KeyPress.Result {
-        guard !choices.isEmpty else { return .ignored }
-        activeIndex = min(choices.count - 1, max(0, activeIndex + delta))
-        return .handled
+        suggestions.highlight(delta) ? .handled : .ignored
+    }
+
+    private var resultList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(choices) { choice in
+                        Button { pick(choice, suggested: nil) } label: {
+                            HStack {
+                                (Text(choice.row.text("name")) +
+                                 Text(choice.row.text("brand").isEmpty ? "" : "  " + choice.row.text("brand"))
+                                    .font(.nutriSans(14)).foregroundColor(palette.text3))
+                                Spacer()
+                                if choice.isRecipe {
+                                    Text(store.tr("receta")).font(.nutriSans(12)).foregroundStyle(palette.text3)
+                                }
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .frame(minHeight: 44)
+                            .background(suggestions.activeID == choice.id ? palette.surface3 : .clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("entryEditor.choice.\(choice.id)")
+                        .id(choice.id)
+                    }
+                }
+            }
+            .onChange(of: suggestions.activeID) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
+        }
+        .frame(height: min(240, CGFloat(choices.count) * 44))
+        .nutriCard(radius: 12, fill: palette.surface2)
+    }
+
+    @ViewBuilder
+    private var searchOptions: some View {
+        let catalog = store.journalCatalog
+        if !catalog.isComplete {
+            fieldLabel(store.journalCatalogLoading ? "Cargando catálogo…" : "El catálogo aún no está disponible en este dispositivo.")
+        } else if choices.isEmpty, moreTask == nil {
+            fieldLabel("Sin coincidencias.")
+        }
+        if suggestions.hasHidden {
+            Button(store.tr("Ver más coincidencias")) { suggestions.showMore() }
+                .buttonStyle(NutriButtonStyle(.quiet))
+                .accessibilityIdentifier("entryEditor.showMore")
+        }
+        if !store.demoActive, store.networkAvailable, !store.offline, !moreDone {
+            Button { searchMore() } label: {
+                Text(store.tr(moreTask == nil ? "Buscar más opciones" : "Buscando…"))
+                    .foregroundStyle(palette.accent).frame(minHeight: 44, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("entryEditor.searchMore")
+            .disabled(moreTask != nil)
+            if moreError { fieldLabel("No se pudo buscar. Revisa tu conexión.") }
+        }
+    }
+
+    private var missingNutrition: some View {
+        let loading = selectionTask != nil || (isRecipe && store.journalCatalogLoading)
+        return fieldLabel(isRecipe ? (loading ? "Cargando nutrientes de la receta…" : "Los nutrientes de esta receta aún no están disponibles.")
+                          : "Los datos del alimento aún no están disponibles.")
     }
 
     private var newFoodButton: some View {
@@ -1605,7 +1652,7 @@ private struct EntryEditor: View {
 
     private var quantityField: some View {
         let title = unit == "ml" ? store.tr("Mililitros") : unit == "fl oz" ? "Fl oz" : unit == "oz" ? "Oz" : store.tr("Gramos")
-        let portions = selected?.array("portions").compactMap(\.object) ?? []
+        let portions = selected?.row.array("portions").compactMap(\.object) ?? []
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 fieldLabel(title)
@@ -1681,10 +1728,14 @@ private struct EntryEditor: View {
 
     private var clearSelection: some View {
         Button {
+            selectionTask?.cancel()
+            selectionTask = nil
             selected = nil
             search = ""
             amount = ""
             suggested = nil
+            suggestions = JournalSuggestions()
+            updateChips()
             queryFocused = true
         } label: { Text(store.tr("Cancelar")).frame(maxWidth: .infinity) }
             .buttonStyle(NutriButtonStyle())
@@ -1704,7 +1755,7 @@ private struct EntryEditor: View {
                 .font(usesPhoneSheet ? .body.weight(.semibold) : .nutriSans(14, weight: .medium))
                 .frame(maxWidth: .infinity)
         }
-        .buttonStyle(NutriButtonStyle(.primary)).disabled(grams == nil)
+        .buttonStyle(NutriButtonStyle(.primary)).disabled(!canSave)
             .accessibilityIdentifier("entryEditor.save")
     }
 
@@ -1719,9 +1770,10 @@ private struct EntryEditor: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 ForEach(Domain.macroKeys, id: \.self) { key in
                     VStack(spacing: 2) {
-                        let value = data.number(key) ?? 0
-                        Text(journalNumber(value) + (key == "kcal" ? "" : " g")).font(.nutriMono(18))
-                            .foregroundStyle(value == 0 ? palette.text3 : palette.nutrient(key))
+                        let value = data.number(key)
+                        Text(value.map { journalNumber($0) + (key == "kcal" ? "" : " g") } ?? store.tr("Sin dato"))
+                            .font(.nutriMono(18))
+                            .foregroundStyle(value == nil || value == 0 ? palette.text3 : palette.nutrient(key))
                             .lineLimit(1).minimumScaleFactor(0.60)
                         let label = ["kcal":"Kcal","protein_g":"Prot","carbs_g":"Carbs","fat_g":"Grasa"][key] ?? key
                         Text(store.tr(label)).font(.nutriSans(12)).foregroundStyle(palette.text3)
@@ -1767,55 +1819,107 @@ private struct EntryEditor: View {
         Text(store.tr(label)).font(.nutriSans(14)).foregroundStyle(palette.text2)
     }
 
-    private func searchCatalog() async {
-        let query = cleanText(search)
-        guard selected == nil, !query.isEmpty, !store.offline, !store.demoActive else { return }
-        do {
-            try await Task.sleep(for: .milliseconds(250))
-            let sanitized = query.replacingOccurrences(of: "[,()]", with: " ", options: .regularExpression)
-            async let foods = store.read("foods", ["select":"id,name,brand,source,kcal,micros", "or":"(name.ilike.%\(sanitized)%,brand.ilike.%\(sanitized)%)", "limit":"8"])
-            async let recipes = store.read("recipes", ["select":"id,name", "name":"ilike.%\(sanitized)%", "limit":"8"])
-            let (lexical, recipeHits) = try await (foods, recipes)
-            var hits = lexical
-            if query.count >= 3, hits.count < 8, !store.anonymous {
-                let semantic = (try? await searchSemanticFoods(store: store, query: query)) ?? []
-                var ids = Set(hits.map { $0.text("id") })
-                hits += semantic.filter { ids.insert($0.text("id")).inserted }.prefix(8 - hits.count)
-            }
-            guard !Task.isCancelled, cleanText(search) == query, selected == nil else { return }
-            remoteChoices = mergedChoices(foods: hits, recipes: recipeHits)
-        } catch { }
+    private func updateUsage() {
+        usage = frequent(label).map { JournalChoice($0) }
+        if chips.isEmpty && search.isEmpty { chips = Array(usage.prefix(8)) }
     }
 
-    private func catalogItem(_ id: String) -> Record? {
-        if let food = catalog.foods.first(where: { $0.text("id") == id }) { return food }
-        return catalog.recipes.first(where: { $0.text("id") == id }).map {
-            $0.merging(["_recipe": .bool(true)]) { _, new in new }
+    private func updateChips() {
+        updateUsage()
+        chips = Array(usage.prefix(8))
+    }
+
+    private func updateLocalChoices() {
+        guard selected == nil, suggestions.local == nil, !cleanText(search).isEmpty else { return }
+        let catalog = store.journalCatalog
+        let hits = catalog.search(search, frequent: usage, water: store.prefs.text("water_food_id"))
+        if !hits.isEmpty || catalog.isComplete { suggestions.seed(hits) }
+    }
+
+    private func resetMoreSearch() {
+        moreTask?.cancel()
+        moreTask = nil
+        moreDone = false
+        moreError = false
+    }
+
+    private func searchMore() {
+        let query = cleanText(search)
+        guard moreTask == nil, selected == nil, !query.isEmpty, !store.offline, !store.demoActive else { return }
+        let account = store.identity
+        let needle = JournalChoice.normalize(query)
+        moreError = false
+        moreTask = Task {
+            defer { if !Task.isCancelled { moreTask = nil } }
+            do {
+                let literal = query.map { "\\%*_".contains($0) ? "\\" + String($0) : String($0) }.joined()
+                let filter = "ilike.%\(literal)%"
+                func searchQuery(_ columns: [String: String], field: String) -> [String: String] {
+                    columns.merging([field: filter, "order": "id.asc", "limit": "16"]) { _, next in next }
+                }
+                let foodNames = searchQuery(Store.catalogQuery, field: "name")
+                let foodBrands = searchQuery(Store.catalogQuery, field: "brand")
+                let recipeNames = searchQuery(Store.journalRecipesQuery, field: "name")
+                async let names = store.read("foods", foodNames, allowCached: false)
+                async let brands = store.read("foods", foodBrands, allowCached: false)
+                async let recipes = store.read("recipes", recipeNames, allowCached: false)
+                let (nameRows, brandRows, recipeRows) = try await (names, brands, recipes)
+                guard !Task.isCancelled, account == store.identity, JournalChoice.normalize(search) == needle, selected == nil else { return }
+                let water = store.prefs.text("water_food_id")
+                let remote = JournalCatalog(foods: nameRows + brandRows, recipes: recipeRows)
+                suggestions.append(remote.search(needle, frequent: usage, water: water))
+                if query.count >= 3, !store.anonymous,
+                   let semantic = try? await searchSemanticFoods(store: store, query: query) {
+                    guard !Task.isCancelled, account == store.identity, JournalChoice.normalize(search) == needle, selected == nil else { return }
+                    suggestions.append(semantic.map { JournalChoice($0) }.filter { !$0.isWater && $0.key != water })
+                }
+                if !Task.isCancelled { moreDone = true }
+            } catch {
+                guard !Task.isCancelled, account == store.identity, JournalChoice.normalize(search) == needle, selected == nil else { return }
+                if (error as? NutriError)?.code == Supabase.sessionExpiredCode { store.report(error) }
+                else { moreError = true }
+            }
         }
     }
 
-    private func pick(_ item: Record, suggested: Double?) {
-        let recipe = item.text("recipe_id")
-        let food = item.text("food_id")
-        let id = recipe.isEmpty ? food.isEmpty ? item.text("id") : food : recipe
-        var value = catalogItem(id) ?? item
-        value["id"] = .string(id)
-        if !recipe.isEmpty { value["_recipe"] = .bool(true) }
-        if value.text("name").isEmpty { value["name"] = item["item"] ?? .null }
-        selected = value
-        search = value.text("name")
+    private func pick(_ item: JournalChoice, suggested: Double?) {
+        let cached = store.journalCatalog.item(item.id)
+        if cached == nil, store.journalCatalog.isComplete, suggestions.local?.contains(where: { $0.id == item.id }) == true {
+            store.toast(store.tr("Los datos del alimento aún no están disponibles."))
+            return
+        }
+        selectionTask?.cancel()
+        selectionTask = nil
+        resetMoreSearch()
+        selected = cached ?? item
+        selectedRecipeMeta = nil
+        let row = selected?.row ?? item.row
+        search = row.text("name").isEmpty ? row.text("item") : row.text("name")
         if usesPhoneSheet { queryFocused = false }
         amount = ""
         self.suggested = suggested
-        activeIndex = -1
-        if catalogItem(id) == nil || !store.offline && !store.demoActive {
-            let recipe = value["_recipe"]?.bool == true
-            Task {
-                do {
-                    let full = try await store.read(recipe ? "recipes" : "foods", ["id": "eq." + id]).first
-                    guard selected?.text("id") == id, let full else { return }
-                    selected = recipe ? full.merging(["_recipe": .bool(true)]) { _, new in new } : full
-                } catch { if catalogItem(id) == nil { store.report(error) } }
+        suggestions = JournalSuggestions()
+        let needsItem = cached == nil && item.row["item"] != nil
+        let needsMeta = item.isRecipe && cached == nil
+        guard needsItem || needsMeta, !store.offline, !store.demoActive else { return }
+        let account = store.identity
+        selectionTask = Task {
+            defer { if !Task.isCancelled { selectionTask = nil } }
+            let query = ["id": "eq." + item.key]
+            do {
+                if needsItem {
+                    let full = try await store.read(item.isRecipe ? "recipes" : "foods", query).first
+                    guard !Task.isCancelled, account == store.identity, selected?.id == item.id else { return }
+                    if let full { selected = JournalChoice(full, isRecipe: item.isRecipe) }
+                }
+                if needsMeta {
+                    let data = try await store.read("recipe_per_100g", ["recipe_id": "eq." + item.key]).first
+                    guard !Task.isCancelled, account == store.identity, selected?.id == item.id else { return }
+                    selectedRecipeMeta = data
+                }
+            } catch {
+                guard !Task.isCancelled, account == store.identity else { return }
+                if (error as? NutriError)?.code == Supabase.sessionExpiredCode { store.report(error) }
             }
         }
     }
@@ -1837,11 +1941,8 @@ private struct EntryEditor: View {
     private func save() {
         guard let grams, let selected else { return }
         do {
-            let id = selected.text("id")
+            let id = selected.key
             guard UUID(uuidString: id) != nil else { throw NutriError("Elige un alimento o una receta.") }
-            guard !meta.isEmpty || (row != nil && row?.number("grams") == grams) else {
-                throw NutriError("Los datos del alimento aún no están disponibles.")
-            }
             let patch: Record = ["grams": .number(grams), "meal_label_id": label.isEmpty ? .null : .string(label)]
             var payload = patch
             payload["day"] = .string(day)
@@ -1849,11 +1950,9 @@ private struct EntryEditor: View {
             payload["food_id"] = isRecipe ? .null : .string(id)
             payload["recipe_id"] = isRecipe ? .string(id) : .null
             if let row, row.text("meal_label_id") == label { payload["sort_order"] = row["sort_order"] }
-            let nutrients = livePreview ?? row?.filter {
-                Domain.macroKeys.contains($0.key) || ["micros", "micros_complete"].contains($0.key)
-            } ?? [:]
+            let nutrients = journalEntryContribution(meta: meta, grams: grams, existing: row)
             let preview = payload.merging(nutrients) { _, new in new }.merging([
-                "item": .string(selected.text("name")), "brand": selected["brand"] ?? .null,
+                "item": .string(search), "brand": selected.row["brand"] ?? .null,
                 "created_at": row?["created_at"] ?? .string(Date.now.ISO8601Format()),
                 "meal": labels.first(where: { $0.text("id") == label })?["name"] ?? .null
             ]) { _, new in new }
@@ -2397,7 +2496,10 @@ private struct JournalNutrient: Identifiable {
         decimals = unit == "g" ? 1 : 0
         short = ["kcal":"kcal", "protein_g":"P", "carbs_g":"C", "fat_g":"G", "sodio_mg":"Na", "potasio_mg":"K",
                  "magnesio_mg":"Mg", "calcio_mg":"Ca", "hierro_mg":"Fe", "zinc_mg":"Zn"][key] ?? label
-        coverage = macro ? .complete : Domain.coverage(totals, key)
+        if !macro { coverage = Domain.coverage(totals, key) }
+        else if !hasFood { coverage = .complete }
+        else if totals.number(key) == nil { coverage = .unknown }
+        else { coverage = totals.object("macros_complete")[key]?.bool == false ? .partial : .complete }
         value = coverage == .unknown ? nil : (Domain.value(totals, key) ?? 0)
         let point = row.flatMap { Domain.value($0, key) }
         target = point.flatMap { $0 > 0 ? $0 : nil }
@@ -2633,6 +2735,9 @@ private struct JournalSummary: View {
             Text(amount + " " + nutrient.unit).font(prominent ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(nutrient.color(palette))
+            if nutrient.coverage == .partial {
+                Text(store.tr("Datos parciales")).font(.caption2).foregroundStyle(palette.text2)
+            }
             if nutrient.coupled && !nutrient.hasExplicit {
                 Text(store.tr("Según energía")).font(.caption2).foregroundStyle(palette.text2)
             } else if let comparison {
@@ -2777,12 +2882,16 @@ private struct JournalSummary: View {
     }
 
     private func accessibleStatus(_ s: JournalNutrient) -> String {
+        if s.coverage == .partial && Domain.macroKeys.contains(s.id) { return store.tr("Datos parciales") }
         guard s.coverage == .complete, !s.coupled, let status = s.statusLabel else { return "" }
         return store.tr(status)
     }
 
     @ViewBuilder
     private func nutrientDetail(_ s: JournalNutrient, showRanges: Bool, hideCoupled: Bool = false) -> some View {
+        if s.coverage == .partial && Domain.macroKeys.contains(s.id) {
+            Text(store.tr("Datos parciales")).font(.nutriSans(12)).foregroundStyle(palette.text2)
+        }
         if s.coupled && hasFood && !hideCoupled {
             Text(store.tr("Según energía")).font(.nutriSans(12)).foregroundStyle(palette.text2)
         }
@@ -3288,11 +3397,59 @@ private struct JournalUndoInline: View {
     }
 }
 
-private struct JournalCatalog {
-    var foods: [Record] = []
-    var recipes: [Record] = []
-    var recipeMeta: [Record] = []
-    var loaded = false
+private struct JournalSuggestions {
+    private(set) var local: [JournalChoice]?
+    private(set) var choices: [JournalChoice] = []
+    private(set) var activeID: String?
+    private var pageEnd = 0
+    private static let pageSize = 16
+    var hasHidden: Bool { pageEnd < (local?.count ?? 0) }
+
+    mutating func seed(_ hits: [JournalChoice]) {
+        guard local == nil else { return }
+        local = hits
+        showMore()
+    }
+
+    mutating func showMore() {
+        guard let local else { return }
+        let next = min(local.count, pageEnd + Self.pageSize)
+        choices += local[pageEnd..<next]
+        pageEnd = next
+    }
+
+    mutating func append(_ hits: [JournalChoice]) {
+        if !hits.isEmpty { seed([]) }
+        var seen = Set(((local ?? []) + choices).map(\.id))
+        choices += hits.filter { seen.insert($0.id).inserted }.prefix(Self.pageSize)
+    }
+
+    mutating func highlight(_ delta: Int) -> Bool {
+        let rows = choices
+        guard !rows.isEmpty else { return false }
+        let index = rows.firstIndex { $0.id == activeID } ?? -1
+        activeID = rows[min(rows.count - 1, max(0, index + delta))].id
+        return true
+    }
+}
+
+private func journalEntryContribution(meta: Record, grams: Double, existing: Record?) -> Record {
+    if meta.isEmpty, let existing, existing.number("grams") == grams {
+        return existing.filter { Domain.macroKeys.contains($0.key) || ["micros", "micros_complete"].contains($0.key) }
+    }
+    return Domain.scaled(meta, grams: grams)
+}
+
+private func journalTotals(_ rows: [Record], foodRows: [Record]) -> Record {
+    var result = Domain.totals(rows)
+    var complete: Record = [:]
+    for key in Domain.macroKeys {
+        let values = foodRows.compactMap { $0.number(key) }
+        result[key] = values.isEmpty ? .null : .number(values.reduce(0, +))
+        complete[key] = .bool(values.count == foodRows.count)
+    }
+    result["macros_complete"] = .object(complete)
+    return result
 }
 
 #if os(macOS)
@@ -3356,7 +3513,7 @@ private func journalFoods(_ rows: [Record], waterID: String) -> [Record] {
 
 /// Day-keyed counterpart to rankFrequent in src/lib/frequent.js.
 private func journalFrequent(_ rows: [Record], date: Date, label: String, waterID: String,
-                             currentRows: [Record], dayReady: Bool) -> [Record] {
+                             currentRows: [Record], dayReady: Bool, limit: Int = 8) -> [Record] {
     struct Item {
         let row: Record
         var score = 0.0
@@ -3391,9 +3548,10 @@ private func journalFrequent(_ rows: [Record], date: Date, label: String, waterI
         if a.value.score != b.value.score { return a.value.score > b.value.score }
         if a.value.latest != b.value.latest { return a.value.latest > b.value.latest }
         return a.key < b.key
-    }.prefix(8).map { _, item in
+    }.prefix(limit).map { _, item in
         let counts = Dictionary(grouping: item.amounts, by: { $0 }).mapValues(\.count)
         var row = item.row
+        row["_frequency"] = .number(item.score)
         var best = 0
         for grams in item.amounts {
             guard let weight = counts[grams], weight > best else { continue }
@@ -3409,6 +3567,108 @@ private enum JournalGoalTone: Equatable {
 }
 
 #if DEBUG
+func checkJournalCatalog() async throws {
+    func check(_ result: @autoclosure () -> Bool, _ name: String) throws {
+        guard result() else { throw NutriError("Catálogo de Hoy · " + name) }
+    }
+
+    let owner = UUID().uuidString
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(owner, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let key = "today.catalog.v1"
+    let cache = try AccountCache(root: directory, owner: owner, retainedKeys: [key])
+    let other = try AccountCache(root: directory, owner: UUID().uuidString, retainedKeys: [key])
+    let food: Record = ["id": .string("banana"), "name": .string("Plátano"), "brand": .string("México"), "kcal": .number(200)]
+    let prefix: Record = ["id": .string("bread"), "name": .string("Pan de plátano"), "kcal": .number(215), "_frequency": .number(10)]
+    let recipe: Record = ["id": .string("banana"), "name": .string("Plátano"), "portions": .array([
+        .object(["name": .string("Taza"), "grams": .number(150)])
+    ])]
+    let recipeNutrients: Record = ["recipe_id": .string("banana"), "kcal": .number(200), "protein_g": .number(12),
+                                    "micros": .object(["sodio_mg": .number(12), "potasio_mg": .number(0)]),
+                                    "micros_complete": .object(["potasio_mg": .bool(true)])]
+    let partial = JournalCatalog(foods: [food, prefix], recipes: [recipe])
+    try check(!partial.isComplete && partial.recipeMeta("banana") == nil && partial.search("plátano mexico", frequent: [], water: "").first?.id == "f:banana",
+              "first fill can find food while recipe data is pending")
+    let full = JournalCatalog(foods: [food, prefix], recipes: [recipe], nutrients: [recipeNutrients])
+    try cache.write(key, [full.snapshot])
+    let restored = JournalCatalog(snapshot: cache.read(key)?.first ?? [:])
+    try check(restored.isComplete && other.read(key) == nil, "account-specific completed catalog survives reopening")
+    let usage = [JournalChoice(prefix), JournalChoice(recipe.merging(["_frequency": .number(4)]) { _, score in score }, isRecipe: true)]
+    let exact = restored.search(" PLATÁNO ", frequent: usage, water: "").map(\.id)
+    try check(exact == ["r:banana", "f:banana", "f:bread"], "normalized exact match before frequency, stable recipe and food IDs")
+    try check(restored.search("MÉXICO", frequent: [], water: "banana").isEmpty, "configured water excluded")
+    try check(restored.item("r:banana")?.row.array("portions").first?.object?.number("grams") == 150,
+              "offline recipe portions")
+    let scaled = journalEntryContribution(meta: restored.recipeMeta("banana") ?? [:], grams: 150, existing: nil)
+    try check(scaled.number("kcal") == 300 && scaled.number("protein_g") == 18
+              && Domain.value(scaled, "sodio_mg") == 18 && Domain.coverage(scaled, "sodio_mg") == .partial
+              && Domain.value(scaled, "potasio_mg") == 0 && Domain.coverage(scaled, "potasio_mg") == .complete,
+              "recipe macros, declared zeros and partial micros scale together offline")
+    let unknown = journalEntryContribution(meta: [:], grams: 150, existing: scaled.merging(["grams": .number(100)]) { _, value in value })
+    let unknownTotals = journalTotals([unknown], foodRows: [unknown])
+    let mixed = journalTotals([scaled, unknown], foodRows: [scaled, unknown])
+    let unknownEnergy = JournalNutrient("kcal", totals: unknownTotals, target: ["kcal": .number(200)], hasFood: true, bands: [:])
+    let partialEnergy = JournalNutrient("kcal", totals: mixed, target: ["kcal": .number(200)], hasFood: true, bands: [:])
+    try check(unknown.number("kcal") == nil && Domain.coverage(unknown, "potasio_mg") == .unknown
+              && unknownEnergy?.value == nil && unknownEnergy?.coverage == .unknown && unknownEnergy?.status == nil,
+              "changing grams on a historical row without meta cannot reuse the old contribution")
+    try check(partialEnergy?.value == 300 && partialEnergy?.coverage == .partial && partialEnergy?.status == nil,
+              "partial day total sums observed energy without classifying adherence")
+
+    let entryID = UUID().uuidString
+    let day = "2026-12-04"
+    let payload: Record = ["id": .string(entryID), "day": .string(day), "recipe_id": .string("banana"), "grams": .number(150)]
+    var outbox = try EntryOutbox(directory: directory, owner: owner)
+    try outbox.insert(payload, row: payload.merging(unknown) { _, value in value })
+    guard let firstAttempt = try outbox.begin() else { throw NutriError("Falta el registro pendiente.") }
+    outbox = try EntryOutbox(directory: directory, owner: owner)
+    let pending = outbox.overlay([], day: day)
+    try check(pending.count == 1 && pending.first?.number("kcal") == nil && pending.first?["_pending"] == .bool(true),
+              "offline recipe entry reopens with unknown contributions")
+    let replay = try outbox.begin()
+    try check(replay?.entryID == firstAttempt.entryID && replay?.payload == firstAttempt.payload, "retry reuses the exact UUID and payload")
+    let server = [payload.merging(scaled) { _, value in value }]
+    try outbox.finish(firstAttempt)
+    try check(outbox.overlay(server, day: day) == server, "acknowledgement exposes one server-confirmed row")
+
+    let updated = restored.applying([food.merging(["name": .string("Nuevo plátano")]) { _, value in value }], toRecipes: false, deleting: false)
+    try check(updated.item("f:banana")?.row.text("name") == "Nuevo plátano" && updated.item("r:banana") != nil,
+              "confirmed catalog mutation updates only its stable ID")
+    let deleted = updated.applying([recipe], toRecipes: true, deleting: true)
+    try check(deleted.item("r:banana") == nil && deleted.recipeMeta("banana") == nil && deleted.item("f:banana") != nil,
+              "confirmed deletion removes recipe and its aggregate")
+
+    let bulk = (0..<2_600).map { index -> Record in
+        ["id": .string(String(format: "%05d", index)), "name": .string("Alimento \(index)"), "brand": .string("Prueba Méxicana")]
+    }
+    var calls = 0
+    let paged = try await loadJournalPages([:], key: "id") { query in
+        calls += 1
+        let last = query["id"].flatMap { Int($0.dropFirst(3)) } ?? -1
+        return Array(bulk.dropFirst(last + 1).prefix(213)) // Simulates a lower server-side page cap.
+    }
+    try check(paged == bulk && calls == 14, "keyset pagination follows server-capped pages without skipping or repeating rows")
+    let catalog = JournalCatalog(foods: paged, recipes: [], nutrients: [])
+    let clock = ContinuousClock()
+    let start = clock.now
+    let matches = catalog.search("MEXICANA", frequent: [], water: "")
+    let elapsed = start.duration(to: clock.now)
+    try check(matches.count == bulk.count && catalog.search("ALIMENTO 2599", frequent: [], water: "").first?.key == "02599",
+              "a later-page exact match and all broad matches are reachable")
+    var suggestions = JournalSuggestions()
+    suggestions.seed(matches)
+    _ = suggestions.highlight(1)
+    let original = suggestions.choices.map(\.id)
+    let active = suggestions.activeID
+    suggestions.seed([])
+    suggestions.append([JournalChoice(food), matches[0]])
+    suggestions.showMore()
+    try check(suggestions.choices.prefix(original.count).map(\.id) == original && suggestions.activeID == active
+              && suggestions.choices.count == 33 && suggestions.hasHidden && Set(suggestions.choices.map(\.id)).count == 33,
+              "remote, catalog and pagination arrivals preserve existing rows and keyboard highlight")
+    print("Native catalog lookup across \(bulk.count) rows: \(elapsed)")
+}
+
 func checkJournalFidelity() throws {
     func check(_ value: @autoclosure () -> Bool, _ name: String) throws {
         guard value() else { throw NutriError("Hoy · " + name) }
@@ -3531,12 +3791,15 @@ private struct JournalSheet<Content: View>: View {
     @Environment(\.nutriPalette) private var palette
     let title: String
     let closeID: String
+    let keepMounted: Bool
     let close: () -> Void
     @ViewBuilder var content: Content
 
-    init(_ title: String, closeID: String = "sheet.close", close: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+    init(_ title: String, closeID: String = "sheet.close", keepMounted: Bool = false,
+         close: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.title = title
         self.closeID = closeID
+        self.keepMounted = keepMounted
         self.close = close
         self.content = content()
     }
@@ -3564,9 +3827,13 @@ private struct JournalSheet<Content: View>: View {
             #if os(iOS)
             NutriFittingScroll { panel }
             #else
-            ViewThatFits(in: .vertical) {
-                panel.fixedSize(horizontal: false, vertical: true)
-                ScrollView { panel }.scrollDismissesKeyboard(.interactively)
+            if keepMounted {
+                NutriFittingScroll { panel }
+            } else {
+                ViewThatFits(in: .vertical) {
+                    panel.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { panel }.scrollDismissesKeyboard(.interactively)
+                }
             }
             #endif
         }
