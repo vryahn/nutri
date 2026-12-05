@@ -435,6 +435,84 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
+    func testLocalDemoJournalSearchRegistersRecipeFromCatalog() {
+        let fixture = "--ios-ui-catalog"
+        let warm = launch(demo: true, arguments: [fixture, "--ios-ui-catalog-reset"])
+        let searchOnline = openJournalSearch(in: warm)
+        searchOnline.typeText("AVENA INTEGRAL")
+        let foodID = "entryEditor.choice.f:00000000-0000-4000-8000-000000000011"
+        XCTAssertTrue(warm.buttons[foodID].waitForExistence(timeout: 5), warm.debugDescription)
+        XCTAssertTrue(warm.buttons["entryEditor.searchMore"].exists, warm.debugDescription)
+        XCTAssertTrue(warm.staticTexts["Cargando catálogo…"].waitForNonExistence(timeout: 5), warm.debugDescription)
+        warm.terminate()
+
+        let offline = "--ios-ui-catalog-offline"
+        let app = launch(demo: true, arguments: [fixture, offline])
+        let search = openJournalSearch(in: app)
+        search.typeText("AVENA")
+        let recipe = app.buttons["entryEditor.choice.r:00000000-0000-4000-8000-000000000021"]
+        XCTAssertTrue(recipe.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons[foodID].exists, app.debugDescription)
+        XCTAssertFalse(app.buttons["entryEditor.searchMore"].exists)
+        catalogReveal(recipe, in: app, aboveKeyboard: true)
+        XCTAssertTrue(recipe.isHittable, app.debugDescription)
+        recipe.tap()
+
+        let amount = app.textFields["entryEditor.amount"]
+        XCTAssertTrue(amount.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(search.value as? String, "Avena con yogur")
+        XCTAssertFalse(app.staticTexts["Los nutrientes de esta receta aún no están disponibles."].exists)
+        amount.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        for digit in ["1", "0", "0"] { keyboard.keys[digit].tap() }
+        app.buttons["entryEditor.save"].tap()
+        XCTAssertTrue(amount.waitForNonExistence(timeout: 5), app.debugDescription)
+
+        let match = NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@ AND label CONTAINS %@",
+                                "today.intake.", "Avena con yogur", "100 g")
+        let logged = app.buttons.matching(match).firstMatch
+        XCTAssertTrue(logged.waitForExistence(timeout: 5), app.debugDescription)
+        // 55 g oats at 389 kcal and 160 g yogurt at 70 kcal yield 151.6 kcal per 100 g.
+        XCTAssertTrue(logged.label.contains("151.6 kcal"), logged.label)
+        XCTAssertEqual(logged.value as? String, "Pendiente de sincronizar")
+        let entryID = logged.identifier
+        app.terminate()
+
+        let reopened = launch(demo: true, arguments: [fixture, offline])
+        let pending = reopened.buttons[entryID]
+        XCTAssertTrue(pending.waitForExistence(timeout: 5), reopened.debugDescription)
+        XCTAssertEqual(pending.value as? String, "Pendiente de sincronizar")
+        XCTAssertTrue(pending.label.contains("151.6 kcal"), pending.label)
+        capture("Registro pendiente después de reabrir")
+        reopened.terminate()
+
+        let reconnected = launch(demo: true, arguments: [fixture])
+        let synced = reconnected.buttons[entryID]
+        XCTAssertTrue(synced.waitForExistence(timeout: 5), reconnected.debugDescription)
+        let acknowledged = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", "Pendiente de sincronizar"), object: synced)
+        XCTAssertEqual(XCTWaiter.wait(for: [acknowledged], timeout: 10), .completed, reconnected.debugDescription)
+        reconnected.buttons["Día anterior"].tap()
+        XCTAssertTrue(synced.waitForNonExistence(timeout: 5), reconnected.debugDescription)
+        reconnected.buttons["Día siguiente"].tap()
+        XCTAssertTrue(synced.waitForExistence(timeout: 5), reconnected.debugDescription)
+        XCTAssertEqual(reconnected.buttons.matching(match).count, 1, reconnected.debugDescription)
+        XCTAssertTrue(synced.label.contains("151.6 kcal"), synced.label)
+        capture("Registro único después de sincronizar")
+    }
+
+    @MainActor
+    private func openJournalSearch(in app: XCUIApplication) -> XCUIElement {
+        let add = app.buttons["today.add"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.tap()
+        let search = app.textFields["entryEditor.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        return search
+    }
+
+    @MainActor
     func testLocalDemoLiveDifferenceShowsPartialSodiumAsGramsChange() {
         let app = launch(demo: true)
         let add = app.buttons["today.add"]

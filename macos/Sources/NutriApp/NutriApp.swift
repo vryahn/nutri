@@ -40,6 +40,10 @@ struct NutriApp: App {
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--ios-ui-demo") {
             UserDefaults(suiteName: Self.fixtureDefaultsName)?.removePersistentDomain(forName: Self.fixtureDefaultsName)
+            if arguments.contains("--ios-ui-catalog") {
+                _store = StateObject(wrappedValue: Store(catalogFixture: arguments))
+                return
+            }
             _store = StateObject(wrappedValue: Store(snapshot: DemoData(longJournal: arguments.contains("--ios-ui-long-journal"))))
             return
         }

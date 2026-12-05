@@ -128,6 +128,23 @@ final class Store: ObservableObject {
         if let snapshot { activateDemo(snapshot) }
     }
 
+    #if os(iOS)
+    init(catalogFixture arguments: [String]) {
+        let root = URL.temporaryDirectory.appendingPathComponent("nutri.ios-ui-catalog", isDirectory: true)
+        self.root = root
+        if arguments.contains("--ios-ui-catalog-reset") { try? FileManager.default.removeItem(at: root) }
+        let url = URL(string: "https://nutri-ui-catalog.invalid")!
+        let options = URLSessionConfiguration.ephemeral
+        options.protocolClasses = [DemoCatalogHTTP.self]
+        let auth = DemoCatalogHTTP.auth
+        api = Supabase(configuration: NutriConfiguration(database: url, publishableKey: "fixture", ai: url),
+                       session: StoredSession(auth), http: URLSession(configuration: options))
+        offline = arguments.contains("--ios-ui-catalog-offline")
+        networkAvailable = !offline
+        activate(auth)
+    }
+    #endif
+
     func activateDemo(_ fixture: DemoData = DemoData()) {
         guard owner == nil else { return }
         let demo = fixture
@@ -247,14 +264,14 @@ final class Store: ObservableObject {
             let rows = try await read("prefs", ["select": "data"])
             if owner == uid {
                 prefs = rows.first?.object("data") ?? [:]
-                if !demoActive {
+                if !demoActive, !usesUITestFixture {
                     if let language = prefs["lang"]?.string, ["es", "en"].contains(language) { loginLanguage = language }
                     if let unit = prefs["units"]?.string, ["metric", "us"].contains(unit) { UserDefaults.standard.set(unit, forKey: "nutri.units") }
                 }
             }
         } catch { report(error) }
         flush()
-        guard !demoActive, !offline, owner == uid else { return }
+        guard !demoActive, !usesUITestFixture, !offline, owner == uid else { return }
         await checkContract()
     }
 

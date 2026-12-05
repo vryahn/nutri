@@ -175,6 +175,7 @@ struct DemoData {
                     guard (try? JSONDecoder().decode(JSONValue.self, from: Data(parts[1].utf8))) == row[key] else { return false }
                 } else if text != parts[1] { return false }
             case "gte": if text < parts[1] { return false }
+            case "gt": if text <= parts[1] { return false }
             case "lte": if text > parts[1] { return false }
             case "lt": if text >= parts[1] { return false }
             case "is": if row[key] != nil && row[key] != .null { return false }
@@ -318,4 +319,62 @@ struct DemoData {
         }
     }
 }
+
+#if os(iOS)
+final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var fixture = DemoData()
+    static let auth = try! JSONDecoder().decode(AuthSession.self, from: Data("""
+    {"access_token":"fixture","refresh_token":"fixture","expires_in":3600,
+     "user":{"id":"00000000-0000-4000-8000-000000000001","email":"demo@nutri.invalid"}}
+    """.utf8))
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "nutri-ui-catalog.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        do {
+            if ProcessInfo.processInfo.arguments.contains("--ios-ui-catalog-offline") { throw URLError(.notConnectedToInternet) }
+            guard let url = request.url, let method = request.httpMethod,
+                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                 headerFields: ["Content-Type": "application/json"]) else {
+                throw URLError(.badURL)
+            }
+            let table = url.lastPathComponent
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let query = Dictionary(items.compactMap { item in item.value.map { (item.name, $0) } }, uniquingKeysWith: { _, last in last })
+            let rows = try Self.lock.withLock {
+                switch (method, table) {
+                case ("GET", _): return Self.fixture.read(table, query)
+                case ("POST", "entries"):
+                    let body = try JSONDecoder().decode(JSONValue.self, from: requestBody())
+                    return Self.fixture.mutate(method, table, query: query, body: body)
+                default: throw URLError(.unsupportedURL)
+                }
+            }
+            let data = try JSONEncoder().encode(rows)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+
+    private func requestBody() throws -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { throw URLError(.cannotDecodeContentData) }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeContentData) }
+            if count == 0 { return data }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+    }
+
+    override func stopLoading() {}
+}
+#endif
 #endif

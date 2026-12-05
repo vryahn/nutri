@@ -84,7 +84,9 @@ CI de macOS comprueba el contrato generado, oráculos, núcleo, módulos y compi
 
 **Catálogo de Hoy.** iPhone y macOS comparten la implementación Swift. Al activar una cuenta, Hoy lee su copia en disco con los alimentos, las recetas y sus nutrientes por 100 g. El catálogo se actualiza en segundo plano. Si se interrumpe una actualización, la última copia completa sigue disponible. Para verificarlo, abre la app con sesión y conexión, espera la descarga, vuelve a abrirla sin señal y selecciona una receta que nunca hayas consultado. Comprueba la porción, el aporte y el registro pendiente. Al reconectar debe aparecer una sola entrada con el mismo UUID. [Store](../macos/Sources/NutriApp/Store.swift) · [Editor de Hoy](../macos/Sources/NutriApp/TodayView.swift)
 
-El 4 de diciembre de 2026 se verificó en una ventana de demostración de macOS la búsqueda sin acentos, la selección por teclado y el registro de 150 g. Las pruebas de módulos cubren la paginación, el aislamiento por cuenta y la reapertura de la cola sin datos nutricionales. Para este cambio quedaron diferidas las pruebas en simulador, en iPhone físico y la distribución de iOS.
+El 4 de diciembre de 2026 se verificó en una ventana de demostración de macOS la búsqueda sin acentos, la selección por teclado y el registro de 150 g. Las pruebas de módulos cubren la paginación, el aislamiento por cuenta y la reapertura de la cola sin datos nutricionales.
+
+En iPhone, la prueba de catálogo de Hoy usa una cuenta sintética y la caché y la cola en disco de la app. Primero descarga el catálogo. Después cierra Nutri, simula la pérdida de conexión y registra una receta. Al volver a abrir Nutri comprueba el aporte y el estado pendiente. Al restablecer la conexión al servidor de prueba, exige que el registro conserve su identificador y aparezca una sola vez. [Prueba de interfaz](../ios/NutriUITests/NutriUITests.swift)
 
 | Síntoma | Dónde mirar |
 | --- | --- |

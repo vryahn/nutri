@@ -24,6 +24,8 @@ La firma gratuita caduca a los **siete días**. Para renovarla conecta el mismo 
 | Mantener la jerarquía visual de la web y el indicador de sincronización estable. Adaptar archivos, fotos y exportación al teléfono. | Arranque y navegación en iPhone SE de 375 puntos, con capturas de una sesión sintética. |
 | Instalar la beta por firma personal. | Compilación Release para dispositivo en CI. La instalación firmada, los permisos del sistema, la red móvil y la interacción con fotos personales se comprueban en el iPhone físico. |
 
+Para preparar el iPhone para un día sin señal, abre **Hoy** con conexión y deja que termine la primera descarga del catálogo. Después podrás buscar tus alimentos y recetas por nombre o marca y registrar los gramos aunque cierres y vuelvas a abrir Nutri sin conexión. Cada registro muestra **Pendiente de sincronizar** hasta que el servidor confirma la escritura. Si quieres ampliar una búsqueda, toca **Buscar más opciones** cuando tengas conexión.
+
 Para comprobar la sincronización durante la beta, registra en tu cuenta un vaso de agua que realmente hayas tomado. Verifica que se muestre según tu ajuste de agua y que aparezca una sola vez al volver a abrir Hoy en el Mac o la web. Para explorar pantallas sin afectar esa cuenta, usa la demo local de Debug.
 
 ## Gestos y acciones en iPhone
