@@ -2400,6 +2400,7 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
           id={searchId}
           ref={inputRef}
           autoFocus={autoFocus}
+          data-initial-focus
           value={query}
           onChange={(e) => changeQuery(e.target.value)}
           onKeyDown={handleQueryKeyDown}
