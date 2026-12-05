@@ -1,5 +1,5 @@
 import { useEffect, useState, lazy, Suspense } from 'react';
-import { Routes, Route, Navigate, NavLink, useLocation } from 'react-router-dom';
+import { Routes, Route, Navigate, NavLink, useLocation, useMatch } from 'react-router-dom';
 import { CalendarDays, Apple, ChefHat, Target, BarChart3, Ruler, MoreHorizontal, Plus } from 'lucide-react';
 import { supabase, isDemo, isSeedingDemo } from './lib/supabase.js';
 import { cacheClear } from './lib/cache.js';
@@ -279,6 +279,7 @@ function RequireAuth({ session, children, withLayout = true }) {
 export default function App() {
   const session = useSession();
   const location = useLocation();
+  const onLogin = !!useMatch('/login');
   const loginRedirect = location.state?.from || '/';
   const demoRequested = new URLSearchParams(location.search).has('demo');
   const demoLogin = demoLoginPath(location.search);
@@ -288,13 +289,16 @@ export default function App() {
   // Preloads the lazy chunks of the other tabs at idle: the first section switch
   // does not wait for the bundle download (only for the fetch of its data).
   useEffect(() => {
-    if (!session) return;
+    if (!session || onLogin) return;
     const warm = () => {
-      import('./pages/Foods.jsx');
-      import('./pages/Recipes.jsx');
-      import('./pages/Targets.jsx');
-      import('./pages/Dashboard.jsx');
-      import('./pages/Body.jsx');
+      // Speculative downloads can fail during navigation. Lazy routes still report their own errors.
+      Promise.allSettled([
+        import('./pages/Foods.jsx'),
+        import('./pages/Recipes.jsx'),
+        import('./pages/Targets.jsx'),
+        import('./pages/Dashboard.jsx'),
+        import('./pages/Body.jsx'),
+      ]);
     };
     if ('requestIdleCallback' in window) {
       const id = requestIdleCallback(warm);
@@ -302,7 +306,7 @@ export default function App() {
     }
     const id = setTimeout(warm, 1500);
     return () => clearTimeout(id);
-  }, [session]);
+  }, [session, onLogin]);
 
   return (
     <Routes>
