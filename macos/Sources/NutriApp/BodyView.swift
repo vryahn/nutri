@@ -256,7 +256,7 @@ struct BodyView: View {
     @FocusState private var focus: String?
     @State private var dateOpen = false
     @State private var photoDrag = false
-    @State private var uploading = false
+    @State private var preparingPhotos = false
     @State private var trendHover: String?
     @State private var savedFlash = false
     @State private var importText = ""
@@ -269,6 +269,8 @@ struct BodyView: View {
     @State private var values: [String: String] = [:]
     @State private var note = ""
     @State private var photos: [String] = []
+    @State private var photosDay = ""
+    @State private var photoLoadFailed = false
     @State private var edits = BodyDraft()
     @State private var history: [Record] = []
     @AppStorage("nutri.body.trendKey") private var trendKey = "peso_kg"
@@ -321,11 +323,9 @@ struct BodyView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     dateNavigation
-                    Group {
-                        capture(columns: windowWidth < 640 ? 2 : 3).id("measurements")
-                        photoPanel
-                    }
-                    .disabled(!ready || loadingDay)
+                    capture(columns: windowWidth < 640 ? 2 : 3).id("measurements")
+                        .disabled(!ready || loadingDay)
+                    photoPanel
                     trendPanel
                 }
                 .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 32)
@@ -341,6 +341,9 @@ struct BodyView: View {
         }
         .font(.nutriSans(14)).foregroundStyle(palette.text)
         .task(id: (store.owner ?? "") + ":" + requestedKey) { await loadDay() }
+        .task(id: "\(store.identity):\(requestedKey):\(store.bodyPhotoVersion):\(store.networkAvailable)") {
+            await loadPhotoPaths(day: requestedKey)
+        }
         .task {
             await refreshHistory()
             #if DEBUG
@@ -387,6 +390,8 @@ struct BodyView: View {
         }
         if confirmDelete, let path = photoToDelete {
             let close = { confirmDelete = false; photoToDelete = nil }
+            let key = requestedKey
+            let current = store.identity
             return NutriPresentedModal("body-delete-photo", close: close, maxWidth: 384) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(store.tr("¿Eliminar la foto?")).font(.nutriDisplay(19))
@@ -395,8 +400,11 @@ struct BodyView: View {
                         Button(store.tr("Cancelar"), action: close)
                             .buttonStyle(NutriButtonStyle(.secondary, height: 44)).keyboardShortcut(.cancelAction)
                         Spacer()
-                        Button(store.tr("Eliminar foto")) { close(); Task { await deletePhoto(path) } }
-                            .buttonStyle(NutriButtonStyle(.danger, height: 44))
+                        Button(store.tr("Eliminar foto")) {
+                            close()
+                            do { try store.queueBodyPhotoDeletion(path, day: key, current: current) }
+                            catch { store.report(error) }
+                        }.buttonStyle(NutriButtonStyle(.danger, height: 44))
                     }
                 }.padding(16).nutriGlass(modal: true)
             }
@@ -579,15 +587,43 @@ struct BodyView: View {
     }
 
     private var photoPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let key = requestedKey
+        let current = store.identity
+        let operations = store.bodyPhotoOperations
+        let pendingPaths = Set(operations.filter { $0.day == key }.map(\.path))
+        let confirmed = photosDay == key ? photos.filter { !pendingPaths.contains($0) } : []
+        let uploads = operations.filter { $0.kind == .upload }.count
+        let deletes = operations.count - uploads
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(store.tr("Fotos de progreso")).foregroundStyle(palette.text3)
                 Spacer()
-                if uploading { Text(store.tr("Subiendo…")).font(.nutriSans(12)).foregroundStyle(palette.accent) }
+                if preparingPhotos { Text(store.tr("Preparando fotos…")).font(.nutriSans(12)).foregroundStyle(palette.accent) }
             }
-            if !photos.isEmpty {
+            if !operations.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if uploads > 0 { Text(store.tr("Subidas de fotos pendientes (%n)").replacingOccurrences(of: "%n", with: String(uploads))) }
+                    if deletes > 0 { Text(store.tr("Borrados de fotos pendientes (%n)").replacingOccurrences(of: "%n", with: String(deletes))) }
+                    if !store.networkAvailable {
+                        Text(store.tr("Las fotos se sincronizarán al recuperar la conexión."))
+                    } else if store.bodyPhotosSyncing {
+                        ProgressView(store.tr("Sincronizando fotos…")).controlSize(.small)
+                    } else {
+                        Button(store.tr("Reintentar")) { store.flushBodyPhotos() }
+                            .buttonStyle(NutriButtonStyle(.secondary, height: 44))
+                    }
+                }.font(.nutriSans(12)).foregroundStyle(palette.text2)
+            }
+            if photoLoadFailed {
+                Button {
+                    Task { await loadPhotoPaths(day: key) }
+                } label: {
+                    Label(store.tr("No se pudieron cargar las fotos. Reintentar"), systemImage: "exclamationmark.triangle")
+                }.buttonStyle(NutriButtonStyle(.secondary, height: 44))
+            }
+            if !confirmed.isEmpty {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-                    ForEach(photos, id: \.self) { path in
+                    ForEach(confirmed, id: \.self) { path in
                         Color.clear.aspectRatio(1, contentMode: .fit).overlay {
                             GeometryReader { region in
                                 Button { selectedPhoto = path } label: {
@@ -610,18 +646,20 @@ struct BodyView: View {
             if store.anonymous || store.demoActive {
                 Text(store.tr("En la demo no se pueden subir fotos de progreso.")).font(.nutriSans(12)).foregroundStyle(palette.text3)
             } else {
-                FeaturePhotoPicker(onPick: { result in Task { await uploadPhotos(result) } }) {
+                FeaturePhotoPicker(onPick: { result in
+                    Task { await uploadPhotos(result, day: key, current: current) }
+                }) {
                     HStack(spacing: 8) { NutriIcon("camera", size: 18); Text(store.tr("Añadir fotos")) }.frame(minHeight: 44)
-                }.buttonStyle(.plain).foregroundStyle(palette.accent)
+                }.buttonStyle(.plain).foregroundStyle(palette.accent).disabled(preparingPhotos)
             }
         }.padding(16).nutriCard()
             .overlay { if photoDrag { RoundedRectangle(cornerRadius: 16).strokeBorder(palette.accentDeep, lineWidth: 2).allowsHitTesting(false) } }
             .dropDestination(for: URL.self) { urls, _ in
                 let supported = FeatureImage.files(urls)
-                guard !store.anonymous, !store.demoActive, !supported.isEmpty else { return false }
-                Task { await uploadPhotos(.success(supported)) }; return true
-            } isTargeted: { photoDrag = $0 && !store.anonymous && !store.demoActive }
-            .disabled(busy)
+                guard !store.anonymous, !store.demoActive, !preparingPhotos, !supported.isEmpty else { return false }
+                Task { await uploadPhotos(.success(supported), day: key, current: current) }
+                return true
+            } isTargeted: { photoDrag = $0 && !store.anonymous && !store.demoActive && !preparingPhotos }
     }
 
     private var trendPanel: some View {
@@ -785,7 +823,25 @@ struct BodyView: View {
         values = (row?.object("metrics") ?? [:]).compactMapValues { $0.number.map(draftNumber) }
         values.merge(edits.metrics) { _, changed in changed }
         note = edits.note ?? row?.text("note") ?? ""
-        photos = row?.array("photo_paths").compactMap(\.string) ?? []
+    }
+
+    private func loadPhotoPaths(day key: String) async {
+        guard store.owner != nil, key == requestedKey else { return }
+        let current = store.identity
+        let query = Store.bodyPhotosQuery(key)
+        let cached = store.cached("body_metrics", query) ?? store.cached("body_metrics", ["day": "eq.\(key)"])
+        if photosDay != key || cached != nil { photos = cached?.first?.array("photo_paths").compactMap(\.string) ?? [] }
+        photosDay = key
+        photoLoadFailed = false
+        do {
+            let rows = try await store.read("body_metrics", query)
+            guard !Task.isCancelled, store.identity == current, key == requestedKey else { return }
+            photos = rows.first?.array("photo_paths").compactMap(\.string) ?? []
+        } catch {
+            guard !Task.isCancelled, store.identity == current, key == requestedKey else { return }
+            photoLoadFailed = true
+            if (error as? NutriError)?.code == Supabase.sessionExpiredCode { store.report(error) }
+        }
     }
 
     private func loadDay() async {
@@ -936,95 +992,24 @@ struct BodyView: View {
         }
     }
 
-    private func uploadPhotos(_ result: Result<[FeatureImage], Error>) async {
-        await flushEdits()
-        guard ready, !loadingDay, !busy, !pending, !store.anonymous, !store.demoActive, let owner = store.owner else { return }
-        let key = dayKey
-        busy = true; uploading = true
-        defer { busy = false; uploading = false }
+    private func uploadPhotos(_ result: Result<[FeatureImage], Error>, day key: String, current: UUID) async {
+        guard store.identity == current, !store.signingOut, !preparingPhotos, !store.anonymous, !store.demoActive else { return }
+        preparingPhotos = true
+        defer { preparingPhotos = false }
         do {
             var failure: Error?
             for image in try result.get() {
-                try Task.checkCancellation()
-                guard store.owner == owner else { return }
+                guard store.identity == current, !store.signingOut else { return }
                 do {
-                    let path = "\(owner)/\(UUID().uuidString.lowercased()).jpg"
                     let bytes = try await image.jpeg(quality: 0.8)
-                    try Task.checkCancellation()
-                    guard store.owner == owner else { return }
-                    // Keep the unique path through an ambiguous upload result; do not repeat the write blindly.
-                    let registered = try await setPhotoReference(path, present: true, day: key, owner: owner)
-                    do {
-                        _ = try await store.storage("POST", "object/body-photos/\(path)", body: bytes, contentType: "image/jpeg")
-                        apply(registered)
-                    } catch {
-                        if store.owner == owner { apply(registered) }
-                        if let status = (error as? NutriError)?.status, (400..<500).contains(status),
-                           ![408, 409, 429].contains(status) {
-                            apply(try await setPhotoReference(path, present: false, day: key, owner: owner))
-                        }
-                        throw error
-                    }
-                } catch { if failure == nil { failure = error } }
+                    try store.queueBodyPhoto(bytes, day: key, current: current)
+                } catch is CancellationError { return }
+                catch { if failure == nil { failure = error } }
             }
-            if let failure { store.report(failure) }
-        } catch { store.report(error) }
-    }
-
-    private func deletePhoto(_ path: String) async {
-        await flushEdits()
-        guard ready, !loadingDay, !busy, !pending, let owner = store.owner,
-              path.hasPrefix("\(owner)/"), !path.contains("..") else { return }
-        let key = dayKey
-        busy = true
-        defer { busy = false }
-        do {
-            let body = try JSONEncoder().encode(["prefixes": [path]])
-            let data = try await store.storage("DELETE", "object/body-photos", body: body, contentType: "application/json")
-            let removed = (try? JSONDecoder().decode([Record].self, from: data)) ?? []
-            if removed.isEmpty && !store.demoActive {
-                // A replay after a successful deletion can return no records.
-                do {
-                    _ = try await store.storage("GET", "object/authenticated/body-photos/\(path)")
-                    throw FeatureError("El almacenamiento todavía contiene la foto.")
-                } catch let error as NutriError where error.status == 404 ||
-                    ["not_found", "nosuchkey"].contains(error.code?.lowercased() ?? "") {
-                    // The object is already absent. Metadata can be retried safely.
-                }
-            }
-            apply(try await setPhotoReference(path, present: false, day: key, owner: owner))
-        } catch { store.report(error) }
-    }
-
-    private func setPhotoReference(_ path: String, present: Bool, day key: String, owner: String) async throws -> Record? {
-        for attempt in 0...1 {
-            let latest = try await latestRecord(day: key, owner: owner)
-            do {
-                if let latest {
-                    let previous = latest.array("photo_paths")
-                    let value = JSONValue.string(path)
-                    let next = present ? (previous.contains(value) ? previous : previous + [value]) : previous.filter { $0 != value }
-                    guard next != previous else { return latest }
-                    if next.isEmpty, latest.object("metrics").isEmpty, cleanText(latest.text("note")).isEmpty {
-                        let deleted = try await store.delete("body_metrics", recordFilter(latest, matching: ["metrics", "note", "photo_paths"]))
-                        if !deleted.isEmpty { return nil }
-                    } else {
-                        let updated = try await store.update("body_metrics", recordFilter(latest, matching: ["photo_paths"]), [
-                            "photo_paths": .array(next)
-                        ]).first
-                        if let updated { return updated }
-                    }
-                    continue
-                }
-                guard present else { return nil }
-                return try await store.insert("body_metrics", [
-                    "owner": .string(owner), "day": .string(key), "photo_paths": .array([.string(path)])
-                ])
-            } catch let error as NutriError where attempt == 0 && ["PGRST116", "23505"].contains(error.code ?? "") {
-                // Another client changed the row. Reapply this one path to its latest version.
-            }
+            if let failure, store.identity == current { store.report(failure, as: "Alguna foto no se pudo preparar.") }
+        } catch {
+            if store.identity == current { store.report(error) }
         }
-        throw FeatureError("No se pudo actualizar la referencia de la foto.")
     }
 
     private func exportTemplate() {
@@ -1111,7 +1096,7 @@ private struct PrivateBodyPhoto: View {
             } else {
                 ProgressView().controlSize(.small)
             }
-        }.task(id: path) {
+        }.task(id: "\(store.identity):\(path):\(store.networkAvailable)") {
             image = nil
             error = false
             guard let owner = store.owner, path.hasPrefix("\(owner)/"), !path.contains("..") else { error = true; return }

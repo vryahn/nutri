@@ -320,7 +320,10 @@ public actor Supabase {
             let detail = (try? decoder.decode(Record.self, from: data)) ?? [:]
             let message = [detail.text("message"), detail.text("msg"), detail.text("error_description"), detail.text("error")]
                 .first(where: { !$0.isEmpty }) ?? "HTTP \(response.statusCode)"
-            let code = detail["code"]?.string ?? detail["error_code"]?.string
+            let legacyObjectNotFound = request.url?.path.contains("/storage/v1/object/") == true &&
+                (detail["statusCode"]?.string == "404" || detail["statusCode"]?.number == 404) &&
+                detail.text("message").lowercased() == "object not found"
+            let code = legacyObjectNotFound ? "not_found" : detail["code"]?.string ?? detail["error_code"]?.string
             throw NutriError(message, status: response.statusCode, code: code)
         }
         return data

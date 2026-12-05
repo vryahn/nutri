@@ -11,10 +11,11 @@ import { searchFDC, fetchFDC, translateEnEs, FDC_AVAILABLE } from '../lib/source
 import SwipeToDelete from '../components/SwipeToDelete.jsx';
 import UndoToast from '../components/UndoToast.jsx';
 import AmountField from '../components/AmountField.jsx';
+import RecipeAmountInput from '../components/RecipeAmountInput.jsx';
 import SortTh from '../components/SortTh.jsx';
 import AiDataCard from '../components/AiDataCard.jsx';
 import PortionsEditor from '../components/PortionsEditor.jsx';
-import { t, useLang, useUnits, fmtG, gToOz, ozToG } from '../lib/i18n.js';
+import { t, useLang, useUnits, fmtG } from '../lib/i18n.js';
 import { fetchFoodsForImport, parseIngredientLines } from '../lib/importer.js';
 
 const SOURCE_LABELS = { manual: 'Manual', gemini: 'IA', ia_personal: 'IA personal' };
@@ -125,33 +126,37 @@ export default function Recipes() {
       setEditing({ name: '', cooked_weight_g: '', portions: [], ingredients: [], source: 'manual' });
       return;
     }
-    const { data: items } = await supabase
-      .from('recipe_items')
-      .select('grams, food_id, foods(id, name, kcal, protein_g, carbs_g, fat_g, micros, density_g_ml, portions)')
-      .eq('recipe_id', recipe.id);
+    const started = getCatalogSession();
+    // The list can paint a cached row before it revalidates, including after a reload.
+    const [{ data: current, error: recipeError }, { data: items, error: itemsError }] = await Promise.all([
+      supabase.from('recipes').select('*').eq('id', recipe.id).maybeSingle(),
+      supabase.from('recipe_items')
+        .select('grams, food_id, foods(id, name, kcal, protein_g, carbs_g, fat_g, micros, density_g_ml, portions)')
+        .eq('recipe_id', recipe.id),
+    ]);
+    if (started !== getCatalogSession()) return;
+    if (recipeError || itemsError || !current) {
+      showToast(t('No se pudieron cargar las recetas — revisa tu conexión.'));
+      return;
+    }
     setEditing({
       ...recipe,
-      cooked_weight_g: recipe.cooked_weight_g ?? '',
-      portions: recipe.portions || [],
+      ...current,
+      cooked_weight_g: current.cooked_weight_g ?? '',
+      portions: current.portions || [],
       ingredients: (items || []).map((i) => ({ food: i.foods, grams: i.grams })),
     });
   }
 
   async function handleSave(form) {
     const started = getCatalogSession();
-    if (!form.name.trim()) return t('Escribe un nombre para la receta.');
-    if (form.ingredients.some((i) => !i.food.id || !(nutritionNumber(i.grams) > 0))) {
+    if (form.ingredients.some((i) => !i.food.id)) {
       return t('Revisa los ingredientes: cada uno necesita una cantidad mayor que cero.');
     }
-    const rawWeight = form.cooked_weight_g ?? '';
-    const cookedWeight = rawWeight === '' ? null : nutritionNumber(rawWeight);
-    if (rawWeight !== '' && !(cookedWeight > 0)) return t('Introduce un peso cocido mayor que cero.');
     const payload = {
       name: form.name,
-      cooked_weight_g: cookedWeight,
-      portions: (form.portions || [])
-        .filter((p) => p.name.trim() && Number(p.grams) > 0)
-        .map((p) => ({ name: p.name.trim(), grams: Number(p.grams) })),
+      cooked_weight_g: nutritionNumber(form.cooked_weight_g),
+      portions: form.portions.map((p) => ({ name: p.name.trim(), grams: Number(p.grams) })),
       source: form.source || 'manual',
     };
     let error;
@@ -172,7 +177,13 @@ export default function Recipes() {
       }
       return t('No se pudo guardar la receta. Revisa los datos y la conexión e inténtalo de nuevo.');
     }
-    await updateSearchRecipe(started, { ...payload, id: recipeId, name: payload.name.trim(), owner: started?.owner });
+    if (started !== getCatalogSession()) return null;
+    const saved = { ...payload, name: payload.name.trim() };
+    const applySaved = (rows) => rows.map((row) => row.id === recipeId ? { ...row, ...saved } : row);
+    const cached = cacheGet('recipes');
+    if (cached) cacheSet('recipes', applySaved(cached));
+    setRecipes(applySaved);
+    await updateSearchRecipe(started, { ...saved, id: recipeId, owner: started?.owner });
     if (started !== getCatalogSession()) return null;
     setEditing(null);
     load();
@@ -450,6 +461,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
   useLang();
   const units = useUnits();
   const nameId = useId();
+  const cookedWeightId = useId();
   const [form, setForm] = useState(recipe);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
@@ -689,6 +701,10 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
 
   async function saveIngredientNow(index) {
     const ing = form.ingredients[index];
+    if (Number.isNaN(ing.grams)) {
+      setSaveError(t('Revisa los ingredientes: cada uno necesita una cantidad mayor que cero.'));
+      return;
+    }
     if (!validateStaged(ing.food)) return;
     setSaveError('');
     const saved = await persistNewFood(ing.food);
@@ -750,8 +766,26 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
 
   async function handleSaveClick() {
     const started = getCatalogSession();
-    if (needsCookedWeight && !(nutritionNumber(form.cooked_weight_g) > 0)) {
+    const weight = form.cooked_weight_g ?? '';
+    const portions = (form.portions || []).filter((p) => p.name.trim() || p.grams !== '');
+    if (!form.name.trim()) {
+      setSaveError(t('Escribe un nombre para la receta.'));
+      return;
+    }
+    if (form.ingredients.some((item) => !(nutritionNumber(item.grams) > 0))) {
+      setSaveError(t('Revisa los ingredientes: cada uno necesita una cantidad mayor que cero.'));
+      return;
+    }
+    if (weight !== '' && !(nutritionNumber(weight) > 0)) {
+      setSaveError(t('Introduce un peso cocido mayor que cero.'));
+      return;
+    }
+    if (needsCookedWeight && weight === '') {
       setSaveError(t('Falta densidad para convertir el volumen. Introduce el peso cocido.'));
+      return;
+    }
+    if (portions.some((p) => !p.name.trim() || !(nutritionNumber(p.grams) > 0))) {
+      setSaveError(t('Revisa las porciones: cada una necesita un nombre y una cantidad mayor que cero.'));
       return;
     }
     if (newFoods.some((item) => !validateStaged(item.food))) return;
@@ -778,7 +812,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
       resolved.push({ food: saved, grams: ing.grams, procedencia: ing.procedencia });
     }
     if (newFoods.length) setForm((f) => ({ ...f, ingredients: resolved }));
-    const error = await onSave({ ...form, ingredients: resolved });
+    const error = await onSave({ ...form, ingredients: resolved, portions });
     if (error) setSaveError(error);
   }
 
@@ -880,10 +914,10 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
                     </button>
                   </div>
                   <AmountField
-                    grams={ing.grams === '' || ing.grams == null ? '' : String(ing.grams)}
+                    grams={ing.grams ?? ''}
                     onGrams={(v) => setIngredientGrams(i, v)}
                     meta={ing.food}
-                    required={false}
+                    recipeAmount
                   />
                 </div>
               )
@@ -929,16 +963,12 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
           </div>
 
           <div className="flex flex-col gap-1">
-            <label className="text-sm text-text-2">{t('Peso cocido')} ({units === 'us' ? 'oz' : 'g'})</label>
-            <input
-              type="number"
-              inputMode="decimal"
-              step="any"
-              value={units === 'us' ? (form.cooked_weight_g === '' ? '' : String(round(gToOz(Number(form.cooked_weight_g)), 2))) : form.cooked_weight_g}
-              onChange={(e) => {
-                const v = e.target.value;
-                setForm((f) => ({ ...f, cooked_weight_g: v === '' ? '' : units === 'us' ? String(round(ozToG(Number(v)), 1)) : v }));
-              }}
+            <label htmlFor={cookedWeightId} className="text-sm text-text-2">{t('Peso cocido')} ({units === 'us' ? 'oz' : 'g'})</label>
+            <RecipeAmountInput
+              id={cookedWeightId}
+              grams={form.cooked_weight_g}
+              unit={units === 'us' ? 'oz' : 'g'}
+              onGrams={(grams) => setForm((f) => ({ ...f, cooked_weight_g: grams }))}
               className="min-h-[44px] rounded-xl bg-surface-2 border border-border px-3 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent"
             />
             <p className="text-xs text-text-3">{t('vacío = suma de ingredientes')}</p>
@@ -947,6 +977,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
           <PortionsEditor
             portions={form.portions || []}
             onChange={(portions) => setForm((f) => ({ ...f, portions }))}
+            recipeAmount
           />
 
           {newFoods.length > 0 && (
@@ -1133,7 +1164,6 @@ function StagedIngredientCard({ ing, onFood, onGrams, onSave, onRemove, onSwapCa
   const num = (v) => (v === '' || v == null ? '' : v);
   const units = useUnits();
   const isUS = units === 'us';
-  const gramsDisplay = isUS ? (ing.grams === '' || ing.grams == null ? '' : String(round(gToOz(Number(ing.grams)), 2))) : ing.grams;
 
   return (
     <div className="rounded-xl bg-surface-2 border border-warn p-3 flex flex-col gap-2">
@@ -1144,15 +1174,11 @@ function StagedIngredientCard({ ing, onFood, onGrams, onSave, onRemove, onSwapCa
           placeholder={t('Nombre del alimento')}
           className="flex-1 min-w-0 min-h-[44px] rounded-lg bg-surface-3 border border-border px-2 text-text text-sm focus:outline-none focus:ring-2 focus:ring-accent"
         />
-        <input
-          type="number"
-          inputMode="decimal"
-          step="any"
-          value={gramsDisplay}
-          onChange={(e) => {
-            const v = e.target.value;
-            onGrams(v === '' ? '' : isUS ? String(round(ozToG(Number(v)), 1)) : v);
-          }}
+        <RecipeAmountInput
+          grams={ing.grams}
+          unit={isUS ? 'oz' : 'g'}
+          onGrams={onGrams}
+          aria-label={isUS ? 'Oz' : t('Gramos')}
           placeholder={isUS ? 'oz' : 'g'}
           className="w-16 min-h-[44px] rounded-lg bg-surface-3 border border-border px-2 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent"
         />

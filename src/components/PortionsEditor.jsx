@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { t, useUnits, gToOz, ozToG, mlToFlOz, flOzToMl } from '../lib/i18n.js';
 import { round } from '../lib/domain.js';
+import RecipeAmountInput from './RecipeAmountInput.jsx';
 
 // Editor for custom portions [{name, grams}] — chips that ADD grams when logging.
 // Shared by FoodForm (Alimentos) and RecipeForm (Recetas). The DB only knows grams;
@@ -10,7 +11,7 @@ import { round } from '../lib/domain.js';
 // carries the transient fields `unit`/`amount` (string exactly as typed, so the input is
 // not rewritten by conversion while typing); `grams` remains the only canonical field —
 // the caller discards the transients unit/amount when saving.
-export default function PortionsEditor({ portions, onChange, density = 0 }) {
+export default function PortionsEditor({ portions, onChange, density = 0, recipeAmount = false }) {
   const isUS = useUnits() === 'us';
   const hasVol = Number(density) > 0;
   const defaultUnit = isUS ? 'oz' : 'g';
@@ -42,6 +43,12 @@ export default function PortionsEditor({ portions, onChange, density = 0 }) {
         const unit = hasVol ? p.unit || defaultUnit : defaultUnit;
         const isVolUnit = unit === 'ml' || unit === 'floz';
         const value = p.amount ?? fromGrams(p.grams, unit);
+        const unitLabel = unit === 'floz' ? 'fl oz' : unit;
+        const inputProps = {
+          placeholder: unitLabel,
+          className: `${hasVol ? 'w-20' : 'w-24'} min-h-[44px] rounded-xl bg-surface-2 border border-border px-3 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent`,
+          'aria-label': `${t('Cantidad de la porción')} (${unitLabel}) ${i + 1}`,
+        };
         return (
           <div key={i} className="flex flex-col gap-1">
             <div className="flex gap-2">
@@ -66,17 +73,19 @@ export default function PortionsEditor({ portions, onChange, density = 0 }) {
                   ))}
                 </div>
               )}
-              <input
-                type="number"
-                inputMode="decimal"
-                min="0"
-                step="any"
-                value={value}
-                onChange={(e) => set(i, { amount: e.target.value, grams: toGrams(e.target.value, unit) })}
-                placeholder={unit === 'floz' ? 'fl oz' : unit}
-                className={`${hasVol ? 'w-20' : 'w-24'} min-h-[44px] rounded-xl bg-surface-2 border border-border px-3 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent`}
-                aria-label={`${t('Cantidad de la porción')} (${unit === 'floz' ? 'fl oz' : unit}) ${i + 1}`}
-              />
+              {recipeAmount ? (
+                <RecipeAmountInput {...inputProps} grams={p.grams} unit={unit} onGrams={(grams) => set(i, { grams })} />
+              ) : (
+                <input
+                  {...inputProps}
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  step="any"
+                  value={value}
+                  onChange={(e) => set(i, { amount: e.target.value, grams: toGrams(e.target.value, unit) })}
+                />
+              )}
               <button
                 type="button"
                 onClick={() => onChange(portions.filter((_, j) => j !== i))}

@@ -12,6 +12,9 @@ final class Store: ObservableObject {
     @Published private(set) var networkAvailable = true
     @Published private(set) var prefs: Record = [:]
     @Published private(set) var pending = 0
+    @Published private(set) var bodyPhotoOperations: [BodyPhotoOperation] = []
+    @Published private(set) var bodyPhotosSyncing = false
+    @Published private(set) var bodyPhotoVersion = 0
     @Published private(set) var entryVersion = 0
     @Published private(set) var journalCatalog = JournalCatalog()
     @Published private(set) var journalCatalogLoading = false
@@ -65,6 +68,10 @@ final class Store: ObservableObject {
     private(set) var identity = UUID()
     private var dayCacheVersion: [String: Int] = [:]
     private var outbox: EntryOutbox?
+    private var bodyPhotoOutbox: BodyPhotoOutbox?
+    private var bodyPhotoTask: Task<Void, Never>?
+    private var bodyPhotoRetry: Task<Void, Never>?
+    private var bodyPhotoFailures = 0
     private let network = NWPathMonitor()
     private var drainTask: Task<Void, Never>?
     private var catalogTask: Task<Void, Never>?
@@ -184,7 +191,12 @@ final class Store: ObservableObject {
     func signOut() async throws {
         guard let owner, !signingOut else { return }
         signingOut = true
-        defer { signingOut = false }
+        bodyPhotoTask?.cancel()
+        bodyPhotoRetry?.cancel()
+        defer {
+            signingOut = false
+            flushBodyPhotos()
+        }
         #if DEBUG
         if demo != nil {
             demo = nil
@@ -224,6 +236,12 @@ final class Store: ObservableObject {
             outbox = try EntryOutbox(directory: root, owner: auth.user.id)
             pending = outbox?.operations.count ?? 0
         } catch { report(error) }
+        if !anonymous {
+            do {
+                bodyPhotoOutbox = try BodyPhotoOutbox(root: root, owner: auth.user.id)
+                bodyPhotoOperations = bodyPhotoOutbox?.operations ?? []
+            } catch { report(error, as: "No se pudieron abrir las fotos pendientes.") }
+        }
     }
 
     private func reset() {
@@ -235,6 +253,14 @@ final class Store: ObservableObject {
         drainTask = nil
         retryTask?.cancel()
         retryTask = nil
+        bodyPhotoTask?.cancel()
+        bodyPhotoTask = nil
+        bodyPhotoRetry?.cancel()
+        bodyPhotoRetry = nil
+        bodyPhotoOutbox = nil
+        bodyPhotoOperations = []
+        bodyPhotosSyncing = false
+        bodyPhotoFailures = 0
         undoTask?.cancel()
         undoAction = nil
         undoTitle = nil
@@ -259,6 +285,7 @@ final class Store: ObservableObject {
 
     func bootstrap() async {
         guard let uid = owner else { return }
+        flushBodyPhotos()
         refreshJournalCatalog()
         do {
             let rows = try await read("prefs", ["select": "data"])
@@ -364,6 +391,71 @@ final class Store: ObservableObject {
         let key = AccountCache.key("body_metrics", ["day": "eq.\(day)"])
         try cache?.write(key, row.map { [$0] } ?? [])
         dayCacheVersion[key, default: 0] += 1
+    }
+
+    static func bodyPhotosQuery(_ day: String) -> [String: String] {
+        ["day": "eq.\(day)", "select": "photo_paths"]
+    }
+
+    func queueBodyPhoto(_ jpeg: Data, day: String, current: UUID) throws {
+        guard identity == current, !signingOut else { throw CancellationError() }
+        guard let bodyPhotoOutbox else { throw NutriError("No se pudieron abrir las fotos pendientes.") }
+        try bodyPhotoOutbox.upload(jpeg, day: day)
+        bodyPhotoOperations = bodyPhotoOutbox.operations
+        flushBodyPhotos()
+    }
+
+    func queueBodyPhotoDeletion(_ path: String, day: String, current: UUID) throws {
+        guard identity == current, !signingOut else { throw CancellationError() }
+        guard let bodyPhotoOutbox else { throw NutriError("No se pudieron abrir las fotos pendientes.") }
+        try bodyPhotoOutbox.delete(path, day: day)
+        bodyPhotoOperations = bodyPhotoOutbox.operations
+        flushBodyPhotos()
+    }
+
+    func flushBodyPhotos(resetBackoff: Bool = true) {
+        if resetBackoff { bodyPhotoFailures = 0 }
+        guard bodyPhotoTask == nil, networkAvailable, !signingOut, let api, let bodyPhotoOutbox,
+              !bodyPhotoOutbox.operations.isEmpty else { return }
+        bodyPhotoRetry?.cancel()
+        bodyPhotoRetry = nil
+        let current = identity
+        bodyPhotosSyncing = true
+        bodyPhotoTask = Task { await drainBodyPhotos(bodyPhotoOutbox, using: api, current: current) }
+    }
+
+    private func drainBodyPhotos(_ outbox: BodyPhotoOutbox, using api: Supabase, current: UUID) async {
+        defer {
+            if identity == current {
+                bodyPhotoTask = nil
+                bodyPhotosSyncing = false
+            }
+        }
+        var attempted: Set<UUID> = []
+        while identity == current, !Task.isCancelled, !signingOut, networkAvailable,
+              let operation = outbox.operations.first(where: { !attempted.contains($0.id) }) {
+            attempted.insert(operation.id)
+            do {
+                let paths = try await outbox.reconcile(operation, using: api)
+                guard identity == current else { return }
+                let key = AccountCache.key("body_metrics", Self.bodyPhotosQuery(operation.day))
+                dayCacheVersion[key, default: 0] += 1
+                do { try cache?.write(key, [["photo_paths": .array(paths.map(JSONValue.string))]]) }
+                catch { report(error) }
+                bodyPhotoOperations = outbox.operations
+                bodyPhotoVersion += 1
+            } catch {
+                guard identity == current, !Task.isCancelled else { return }
+                if (error as? NutriError)?.code == Supabase.sessionExpiredCode { report(error); return }
+            }
+        }
+        guard identity == current, !outbox.operations.isEmpty, networkAvailable else { return }
+        bodyPhotoFailures += 1
+        let delay = min(300.0, 12.0 * pow(2.0, Double(bodyPhotoFailures - 1)))
+        bodyPhotoRetry = Task {
+            try? await Task.sleep(for: .seconds(delay))
+            if !Task.isCancelled { flushBodyPhotos(resetBackoff: false) }
+        }
     }
 
     func read(_ table: String, _ query: [String: String] = [:], allowCached: Bool = true) async throws -> [Record] {
@@ -527,6 +619,7 @@ final class Store: ObservableObject {
 
     func resume(reconnected: Bool = false) {
         flush(resetBackoff: true)
+        flushBodyPhotos()
         refreshJournalCatalog(restart: reconnected)
     }
 

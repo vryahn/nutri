@@ -22,10 +22,11 @@ struct NutriChecks {
                 try checkSQLBoundaries()
                 try checkCSV()
                 try checkOutbox()
+                try await checkBodyPhotos()
                 try checkPrompts()
                 try await checkSessionExpiry()
                 try await checkTransport(useKeychain: CommandLine.arguments.contains("--keychain"))
-                print("NutriChecks: \(checked) web comparisons, SQL edges, CSV, FIFO persistence/isolation, auth and REST passed.")
+                print("NutriChecks: \(checked) web comparisons, SQL edges, CSV, entry and photo recovery/isolation, auth and REST passed.")
             }
         } catch let CheckError.failure(message) {
             FileHandle.standardError.write(Data(("NutriChecks: " + message + "\n").utf8))
@@ -368,6 +369,159 @@ struct NutriChecks {
         for status in [401, 403, 408, 429, 503] {
             try require(!NutriError("transient", status: status, code: nil).permanentWriteFailure, "HTTP \(status) sin código es transitorio")
         }
+    }
+
+    @MainActor
+    private static func checkBodyPhotos() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { MockHTTP.handler = nil }
+        let owner = UUID().uuidString.lowercased()
+        let other = UUID().uuidString.lowercased()
+        let day = "2026-12-05"
+        let old = "\(owner)/historic.jpg"
+        let concurrent = "\(owner)/concurrent.jpg"
+        let url = URL(string: "https://nutri.test")!
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockHTTP.self]
+        func client(_ owner: String) throws -> Supabase {
+            let auth = try JSONDecoder().decode(AuthSession.self, from: Data(
+                #"{"access_token":"photos-fixture","refresh_token":"refresh-test","expires_in":3600,"user":{"id":"\#(owner)"}}"#.utf8))
+            return Supabase(configuration: NutriConfiguration(database: url, publishableKey: "fixture", ai: url),
+                            session: StoredSession(auth), http: URLSession(configuration: configuration))
+        }
+        func bodyRow(_ paths: [String]) throws -> String {
+            let row: Record = ["id": .string("fixture"), "owner": .string(owner), "day": .string(day),
+                               "photo_paths": .array(paths.map(JSONValue.string)), "metrics": .object(["peso_kg": .number(75)]),
+                               "note": .string("Medida conservada")]
+            return String(decoding: try JSONEncoder().encode([row]), as: UTF8.self)
+        }
+        typealias Exchange = (method: String, suffix: String, status: Int, body: String)
+        func serve(_ exchanges: [Exchange], staleDownload: (path: String, bytes: String)? = nil) -> SendableCounter {
+            let count = SendableCounter()
+            MockHTTP.handler = { request in
+                if let staleDownload, request.httpMethod == "GET", request.url?.path.hasSuffix(staleDownload.path) == true {
+                    return (200, staleDownload.bytes)
+                }
+                let index = count.value
+                try require(index < exchanges.count, "Unexpected photo request")
+                let expected = exchanges[index]
+                try require(request.httpMethod == expected.method && request.url?.path.hasSuffix(expected.suffix) == true,
+                            "Photo request must follow the journal order and retain the original path")
+                try require(request.value(forHTTPHeaderField: "Authorization") == "Bearer photos-fixture", "Photo request is authenticated")
+                try require(request.value(forHTTPHeaderField: "x-upsert") == nil, "A replay must not overwrite Storage")
+                if expected.suffix.contains("/object/authenticated/") {
+                    let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
+                    try require(query?.contains(where: { $0.name == "cacheNonce" && UUID(uuidString: $0.value ?? "") != nil }) == true,
+                                "Byte verification bypasses the cached image")
+                }
+                count.increment()
+                if expected.status == 0 { throw URLError(.networkConnectionLost) }
+                return (expected.status, expected.body)
+            }
+            return count
+        }
+        let api = try client(owner)
+        let queue = try BodyPhotoOutbox(root: root, owner: owner)
+        try queue.upload(Data("first jpeg".utf8), day: day)
+        try queue.upload(Data("second jpeg".utf8), day: day)
+        let first = queue.operations[0]
+        let second = queue.operations[1]
+        let metadata = "/rest/v1/body_metrics"
+        let bucket = "/object/body-photos"
+        let uploadEndpoint = "\(bucket)/\(first.path)"
+        let downloadEndpoint = "/object/authenticated/body-photos/\(first.path)"
+        let infoEndpoint = "/object/info/body-photos/\(first.path)"
+
+        let initial = try serve([("POST", uploadEndpoint, 0, ""), ("GET", infoEndpoint, 503, "{}"),
+                                 ("POST", "\(bucket)/\(second.path)", 200, "{}"), ("GET", metadata, 200, bodyRow([old])),
+                                 ("PATCH", metadata, 200, bodyRow([old, second.path]))])
+        do {
+            _ = try await queue.reconcile(first, using: api)
+            throw CheckError.failure("An ambiguous upload must remain pending.")
+        } catch let error as NutriError { try require(error.status == 503, "Failed upload remains queued without metadata write") }
+        let partial = try await queue.reconcile(second, using: api)
+        try require(initial.value == 5 && partial == [old, second.path] && queue.operations.map(\.id) == [first.id],
+                    "An independent photo completes after a failed upload in the same batch")
+
+        let reopened = try BodyPhotoOutbox(root: root, owner: owner)
+        let otherQueue = try BodyPhotoOutbox(root: root, owner: other)
+        try require(otherQueue.operations.isEmpty && reopened.operations.first?.path == first.path, "Photo journal isolated by account and stable across launch")
+        let blocked = serve([])
+        do {
+            _ = try await reopened.reconcile(first, using: client(other))
+            throw CheckError.failure("The replaced session wrote a previous user's photo.")
+        } catch is CancellationError {}
+        try require(blocked.value == 0, "The new account never sends a request for the previous account")
+
+        let wrongObject = serve([("POST", uploadEndpoint, 409, "{}"), ("GET", infoEndpoint, 200, "{}"),
+                                 ("GET", downloadEndpoint, 200, "different jpeg")])
+        do {
+            _ = try await reopened.reconcile(first, using: api)
+            throw CheckError.failure("A mismatched Storage object was accepted.")
+        } catch let error as NutriError { try require(error.status == nil && wrongObject.value == 3, "A collision is neither attached nor deleted") }
+
+        let replay = try serve([("POST", uploadEndpoint, 409, "{}"), ("GET", infoEndpoint, 200, "{}"),
+                                ("GET", downloadEndpoint, 200, "first jpeg"),
+                                ("GET", metadata, 200, bodyRow([old, second.path])), ("PATCH", metadata, 200, "[]"),
+                                ("GET", metadata, 200, bodyRow([old, second.path, concurrent])), ("PATCH", metadata, 0, "")])
+        do {
+            _ = try await reopened.reconcile(first, using: api)
+            throw CheckError.failure("A lost metadata acknowledgement was treated as a confirmed write.")
+        } catch let error as URLError { try require(error.code == .networkConnectionLost && replay.value == 7, "Concurrent photo CAS retries without replacing the newer row") }
+
+        let confirmed = try BodyPhotoOutbox(root: root, owner: owner)
+        let paths = [old, second.path, concurrent, first.path]
+        let metadataReplay = try serve([("GET", metadata, 200, bodyRow(paths))])
+        let final = try await confirmed.reconcile(confirmed.operations[0], using: api)
+        try require(metadataReplay.value == 1 && confirmed.operations.isEmpty && final == paths, "After restart an applied CAS completes without a duplicate upload")
+
+        try confirmed.delete(first.path, day: day)
+        let deletion = confirmed.operations[0]
+        _ = serve([("DELETE", bucket, 0, "")])
+        do {
+            _ = try await confirmed.reconcile(deletion, using: api)
+            throw CheckError.failure("A lost Storage deletion acknowledgement removed the reference early.")
+        } catch let error as URLError { try require(error.code == .networkConnectionLost, "Deletion kept pending") }
+
+        let deleteReplay = try BodyPhotoOutbox(root: root, owner: owner)
+        _ = serve([("DELETE", bucket, 200, "[]"), ("GET", infoEndpoint, 400, #"{"statusCode":"400","message":"Bad Request"}"#)])
+        do {
+            _ = try await deleteReplay.reconcile(deleteReplay.operations[0], using: api)
+            throw CheckError.failure("A generic bad request proved object deletion.")
+        } catch let error as NutriError { try require(error.status == 400 && error.code == nil, "Generic Storage error keeps the operation pending") }
+
+        let resolved = try serve([("DELETE", bucket, 200, "[]"),
+                                  ("GET", infoEndpoint, 400, #"{"statusCode":"404","error":"not_found","message":"Object not found"}"#),
+                                  ("GET", metadata, 200, bodyRow(paths)), ("PATCH", metadata, 200, bodyRow(Array(paths.dropLast())))],
+                                 staleDownload: (downloadEndpoint, "first jpeg"))
+        let remaining = try await deleteReplay.reconcile(deleteReplay.operations[0], using: api)
+        try require(resolved.value == 4 && deleteReplay.operations.isEmpty && remaining == Array(paths.dropLast()),
+                    "Storage info confirms deletion while the download endpoint can still serve the previous bytes")
+
+        try deleteReplay.upload(Data("third jpeg".utf8), day: day)
+        let third = deleteReplay.operations[0]
+        let thirdInfo = "/object/info/body-photos/\(third.path)"
+        _ = try serve([("POST", "\(bucket)/\(third.path)", 200, "{}"), ("GET", metadata, 200, bodyRow(remaining)),
+                       ("PATCH", metadata, 0, "")])
+        do {
+            _ = try await deleteReplay.reconcile(third, using: api)
+            throw CheckError.failure("A lost attachment acknowledgement must leave the operation pending.")
+        } catch let error as URLError { try require(error.code == .networkConnectionLost, "Attachment remains pending") }
+
+        let uploadReplay = try BodyPhotoOutbox(root: root, owner: owner)
+        _ = try serve([("GET", metadata, 200, bodyRow(remaining)), ("GET", thirdInfo, 503, "{}")])
+        do {
+            _ = try await uploadReplay.reconcile(uploadReplay.operations[0], using: api)
+            throw CheckError.failure("A temporary verification failure was treated as a remote deletion.")
+        } catch let error as NutriError { try require(error.status == 503 && !uploadReplay.operations.isEmpty, "Unverified deletion remains pending") }
+
+        let removedElsewhere = try serve([("GET", metadata, 200, bodyRow(remaining)),
+                                          ("GET", thirdInfo, 400, #"{"statusCode":"404","message":"Object not found"}"#)],
+                                         staleDownload: ("/object/authenticated/body-photos/\(third.path)", "third jpeg"))
+        let afterRemoteDeletion = try await uploadReplay.reconcile(uploadReplay.operations[0], using: api)
+        try require(removedElsewhere.value == 2 && uploadReplay.operations.isEmpty && afterRemoteDeletion == remaining,
+                    "Attachment replay respects a later deletion from another client without restoring bytes or a dangling path")
     }
 
     private static func checkTransport(useKeychain: Bool) async throws {

@@ -5,6 +5,7 @@ import { supabase, isDemo, isSeedingDemo } from './lib/supabase.js';
 import { cacheClear } from './lib/cache.js';
 import { setCatalogOwner } from './lib/catalog.js';
 import { setOutboxOwner } from './lib/outbox.js';
+import { setBodyPhotoOwner } from './lib/bodyPhotos.js';
 import { SectionAddContext, subscribeSectionMenu } from './lib/sectionMenu.js';
 import { useOutsideClose } from './lib/useOutsideClose.js';
 import { watchSystem } from './lib/theme.js';
@@ -46,6 +47,7 @@ function useSession() {
       owner = nextOwner;
       setCatalogOwner(owner);
       setOutboxOwner(owner);
+      setBodyPhotoOwner(s?.user?.is_anonymous ? null : nextOwner);
       setSession(s);
     });
     return () => sub.subscription.unsubscribe();
@@ -372,7 +374,7 @@ export default function App() {
         element={
           <RequireAuth session={session}>
             <Suspense fallback={PageFallback}>
-              <Body />
+              <Body userId={session?.user?.id} />
             </Suspense>
           </RequireAuth>
         }

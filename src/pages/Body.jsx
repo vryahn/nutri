@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, Upload, Camera, X, Star, Moon, HelpCircle } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { supabase, isDemo } from '../lib/supabase.js';
 import { toJpegBlob } from '../lib/ai.js';
+import {
+  bodyPhotoSession, bodyPhotoState, matchBodyRow, queueBodyPhotos, readBodyDay,
+  retryBodyPhotos, subscribeBodyPhotos,
+} from '../lib/bodyPhotos.js';
 import { setSectionMenu, useSectionAdd } from '../lib/sectionMenu.js';
 import { openDatePicker } from '../lib/datePicker.js';
 import { useToast } from '../lib/useToast.js';
@@ -46,16 +50,35 @@ function usePersistentState(key, initial) {
 
 const GROUPS = ['Composición', 'Circunferencias', 'Segmental'];
 
-export default function Body() {
+async function clearMeasurements(owner, day, fields) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { data: row, error } = await readBodyDay(owner, day);
+    if (error) throw error;
+    if (!row) return null;
+    const hasPhotos = row.photo_paths.length > 0;
+    const table = supabase.from('body_metrics');
+    const query = hasPhotos ? table.update(fields) : table.delete();
+    const { data: written, error: writeError } = await matchBodyRow(
+      query, owner, day, row, ['metrics', 'note', 'photo_paths'],
+    ).select('metrics, note');
+    if (writeError) throw writeError;
+    if (written.length) return hasPhotos ? null : written[0];
+  }
+  throw new Error('Measurements changed concurrently');
+}
+
+export default function Body({ userId }) {
   useLang();
   const sleepH = useSleepThreshold();
   const [date, setDate] = useState(todayISO());
-  const [userId, setUserId] = useState(null);
   const [favs, setFavs] = useState([]); // prefs.data.fav_body: metrics promoted out of the "Más medidas" section
   const [loadedValues, setValues] = useState({}); // strings keyed by metric key, for the inputs
   const [loadedNote, setNote] = useState('');
   const dirty = useRef(false);
   const [loadedPhotos, setPhotos] = useState([]); // paths in the body-photos bucket for the day
+  const photoRevision = useRef(0);
+  const photoSync = useSyncExternalStore(subscribeBodyPhotos, bodyPhotoState);
+  const pendingPhotos = photoSync.owner === userId ? photoSync.pending : NO_PHOTOS;
   // path -> signed URL (ephemeral), stamped with the photo set it was signed for: the
   // previous day's thumbnails never paint while the new ones sign. Derived, not reset.
   const [signedPhotos, setSignedPhotos] = useState({ key: '', map: {} });
@@ -76,8 +99,8 @@ export default function Body() {
   const photos = ready ? loadedPhotos : NO_PHOTOS;
   const writes = useRef(new Map());
   const [toast, showToast] = useToast();
-  const [confirmPhoto, setConfirmPhoto] = useState(null); // path of the photo whose deletion is pending confirmation
-  const [undoRow, setUndoRow] = useState(null); // { day, row: {metrics,note,photo_paths}, timer }: row deleted after clearing all of its fields
+  const [confirmPhoto, setConfirmPhoto] = useState(null);
+  const [undoRow, setUndoRow] = useState(null); // row deleted after clearing its measurements and note
   const weightInput = useRef(null);
   useSectionAdd('/body', () => {
     weightInput.current?.scrollIntoView({ block: 'center' });
@@ -85,7 +108,6 @@ export default function Body() {
   }, ready && !!userId && !importing && !confirmPhoto);
 
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id ?? null));
     supabase.from('prefs').select('data').maybeSingle().then(({ data }) => {
       if (data?.data?.fav_body) setFavs(data.data.fav_body);
     });
@@ -106,30 +128,43 @@ export default function Body() {
     return () => setSectionMenu([]);
   }, []);
 
-  // Load the whole row before enabling the controls that replace it. On a
-  // quick return to the same date, wait for that date's earlier save.
+  useEffect(() => { retryBodyPhotos(false); }, []);
+
+  useEffect(() => subscribeBodyPhotos((change) => {
+    if (change?.owner === userId && change.day === date) {
+      photoRevision.current++;
+      setPhotos(change.paths);
+    }
+  }), [date, userId]);
+
+  // Wait for earlier saves on this day. Photo acknowledgements update their
+  // own state so a retry never replaces a measurement still being typed.
   useEffect(() => {
     let alive = true;
     async function load() {
       await writes.current.get(date);
-      if (!alive) return;
-      const { data, error } = await supabase
-        .from('body_metrics')
-        .select('metrics, note, photo_paths')
-        .eq('day', date)
-        .maybeSingle();
+      if (!alive || !userId) return;
+      const revision = photoRevision.current;
+      const { data, error } = await readBodyDay(userId, date);
       if (!alive) return;
       if (!error) {
         const m = data?.metrics || {};
         setValues(Object.fromEntries(Object.entries(m).map(([k, v]) => [k, String(v)])));
         setNote(data?.note || '');
-        setPhotos(data?.photo_paths || []);
+        if (photoRevision.current === revision) setPhotos(data?.photo_paths || []);
       }
       setLoaded({ key: loadKey, error: !!error });
     }
     void load();
     return () => { alive = false; };
-  }, [date, loadKey]);
+  }, [date, loadKey, userId]);
+
+  useEffect(() => {
+    if (!loadError) return;
+    const reload = () => setReloadKey((key) => key + 1);
+    window.addEventListener('online', reload);
+    return () => window.removeEventListener('online', reload);
+  }, [loadError]);
 
   // Signed URLs for the thumbnails (private bucket: not visible without a signed URL).
   // Regenerated whenever the photo set or the day changes.
@@ -165,34 +200,26 @@ export default function Body() {
   }
   useEffect(loadHistory, []);
 
-  function persist(nextValues, nextNote, nextPhotos) {
+  function persist(nextValues, nextNote) {
     if (!ready || !userId) return;
     dirty.current = false;
     setSavedFlash(null);
     const metrics = cleanNumericMap(nextValues);
     const noteTrim = (nextNote ?? '').trim();
-    const photoPaths = nextPhotos ?? [];
     const pending = (writes.current.get(date) || Promise.resolve()).then(async () => {
-      // Empty rows are deleted with Undo. A failed read must not lose that snapshot.
-      if (Object.keys(metrics).length === 0 && !noteTrim && photoPaths.length === 0) {
-        const { data: prevRow, error: readError } = await supabase
-          .from('body_metrics')
-          .select('metrics, note, photo_paths')
-          .eq('day', date)
-          .maybeSingle();
-        if (readError) throw readError;
-        const { error } = await supabase.from('body_metrics').delete().eq('day', date);
-        if (error) throw error;
-        if (prevRow) {
+      const fields = { metrics, note: noteTrim || null };
+      if (!Object.keys(metrics).length && !noteTrim) {
+        const deleted = await clearMeasurements(userId, date, fields);
+        if (deleted) {
           setUndoRow((prev) => {
             if (prev?.timer) clearTimeout(prev.timer);
             const timer = setTimeout(() => setUndoRow(null), 5000);
-            return { day: date, row: prevRow, timer };
+            return { day: date, row: deleted, timer };
           });
         }
       } else {
         const { error } = await supabase.from('body_metrics').upsert(
-          { owner: userId, day: date, metrics, note: noteTrim || null, photo_paths: photoPaths },
+          { owner: userId, day: date, ...fields },
           { onConflict: 'owner,day' },
         );
         if (error) throw error;
@@ -219,7 +246,7 @@ export default function Body() {
     const { day, row } = undoRow;
     setUndoRow(null);
     const { error } = await supabase.from('body_metrics').upsert(
-      { owner: userId, day, metrics: row.metrics || {}, note: row.note || null, photo_paths: row.photo_paths || [] },
+      { owner: userId, day, metrics: row.metrics || {}, note: row.note || null },
       { onConflict: 'owner,day' },
     );
     if (error) {
@@ -229,7 +256,6 @@ export default function Body() {
     if (day === date) {
       setValues(Object.fromEntries(Object.entries(row.metrics || {}).map(([k, v]) => [k, String(v)])));
       setNote(row.note || '');
-      setPhotos(row.photo_paths || []);
     }
     loadHistory();
   }
@@ -238,7 +264,7 @@ export default function Body() {
     dirty.current = true;
     setValues((v) => ({ ...v, [key]: raw }));
   };
-  const commit = () => { if (dirty.current) persist(values, note, photos); };
+  const commit = () => { if (dirty.current) persist(values, note); };
   function changeDate(next) {
     if (next === date) return;
     commit();
@@ -249,7 +275,7 @@ export default function Body() {
   // Leaving the app (iOS PWA, tab switch) does not blur the focused input: save typed
   // edits on hide. Only dirty edits — a form still loading must never delete the row.
   useEffect(() => {
-    const onHide = () => { if (document.hidden && dirty.current) persist(values, note, photos); };
+    const onHide = () => { if (document.hidden && dirty.current) persist(values, note); };
     document.addEventListener('visibilitychange', onHide);
     return () => document.removeEventListener('visibilitychange', onHide);
   });
@@ -261,44 +287,46 @@ export default function Body() {
     const on = !((values[m.key] ?? '') !== '' && Number(values[m.key]) > 0);
     const next = { ...values, [m.key]: on ? String(sleepH) : '' };
     setValues(next);
-    persist(next, note, photos);
+    persist(next, note);
   };
 
-  // Compresses client-side (JPEG ~1280px) and uploads to the private bucket at {uid}/{uuid}.jpg —
-  // the first segment = uid is what isolates the user in the storage.objects RLS.
   async function uploadPhotos(fileList) {
-    // Demo: the storage policy already rejects anonymous uploads; guarding here
-    // (drag & drop included) avoids showing the raw error.
-    if (!ready || isDemo()) return;
+    const scope = bodyPhotoSession(userId);
     const files = Array.from(fileList || []);
-    if (!files.length || !userId) return;
+    if (!ready || uploading || !scope || !files.length) return;
     setUploading(true);
-    const added = [];
     try {
-      for (const f of files) {
-        if (!f.type.startsWith('image/')) continue;
-        const blob = await toJpegBlob(f);
-        const path = `${userId}/${crypto.randomUUID()}.jpg`;
-        const { error } = await supabase.storage
-          .from('body-photos')
-          .upload(path, blob, { contentType: 'image/jpeg' });
-        if (!error) added.push(path);
+      const operations = [];
+      for (const file of files) {
+        if (scope !== bodyPhotoSession(userId)) return;
+        if (!file.type.startsWith('image/')) continue;
+        try {
+          const blob = await toJpegBlob(file);
+          if (blob?.size && blob.size <= 5 * 1024 * 1024) {
+            operations.push({ kind: 'add', path: `${userId}/${crypto.randomUUID()}.jpg`, blob });
+          }
+        } catch {
+          // A corrupt or unsupported file does not discard the other photos.
+        }
       }
-      if (added.length) {
-        const next = [...photos, ...added];
-        setPhotos(next);
-        await persist(values, note, next);
-      }
+      if (scope !== bodyPhotoSession(userId)) return;
+      if (operations.length) await queueBodyPhotos(scope, date, operations);
+      if (operations.length < files.length) showToast(t('No se pudieron preparar todas las fotos.'));
+    } catch {
+      if (scope === bodyPhotoSession(userId)) showToast(t('No se pudo guardar el cambio de foto en este dispositivo.'));
     } finally {
       setUploading(false);
     }
   }
 
-  async function removePhoto(path) {
-    await supabase.storage.from('body-photos').remove([path]);
-    const next = photos.filter((p) => p !== path);
-    setPhotos(next);
-    await persist(values, note, next);
+  async function removePhoto({ day, path }) {
+    const scope = bodyPhotoSession(userId);
+    if (!ready || !scope) return;
+    try {
+      await queueBodyPhotos(scope, day, [{ kind: 'delete', path }]);
+    } catch {
+      if (scope === bodyPhotoSession(userId)) showToast(t('No se pudo guardar el cambio de foto en este dispositivo.'));
+    }
   }
 
   const trendMeta = BODY_METRICS.find((m) => m.key === trendKey) || BODY_METRICS[0];
@@ -518,8 +546,19 @@ export default function Body() {
       >
         <div className="flex items-center justify-between">
           <p className="text-sm text-text-3">{t('Fotos de progreso')}</p>
-          {uploading && <span className="text-xs text-accent">{t('Subiendo…')}</span>}
+          {uploading && <span role="status" className="text-xs text-accent">{t('Preparando fotos…')}</span>}
         </div>
+        {photoSync.owner === userId && (pendingPhotos.length > 0 || photoSync.storageError) && (
+          <div className="flex items-center justify-between gap-2 text-xs text-text-2">
+            <p role="status">{t(photoSync.storageError ? 'No se pudieron leer los cambios de fotos pendientes.'
+              : photoSync.syncing ? 'Sincronizando fotos…' : 'Hay cambios de fotos pendientes en este dispositivo.')}</p>
+            {!photoSync.syncing && (
+              <button type="button" onClick={() => retryBodyPhotos()} className="min-h-[44px] text-accent press">
+                {t('Reintentar')}
+              </button>
+            )}
+          </div>
+        )}
         {photos.length > 0 && (
           <div className="grid grid-cols-3 gap-2">
             {photos.map((p) => (
@@ -530,9 +569,10 @@ export default function Body() {
                   </a>
                 )}
                 <button
-                  onClick={() => setConfirmPhoto(p)}
+                  onClick={() => setConfirmPhoto({ day: date, path: p })}
                   aria-label={t('Eliminar foto')}
-                  className="absolute top-1 right-1 h-11 w-11 flex items-center justify-center rounded-full bg-black/55 text-white press"
+                  disabled={pendingPhotos.some(({ day, path }) => day === date && path === p)}
+                  className="absolute top-1 right-1 h-11 w-11 flex items-center justify-center rounded-full bg-black/55 text-white press disabled:opacity-50"
                 >
                   <X size={16} />
                 </button>
@@ -550,7 +590,7 @@ export default function Body() {
               type="file"
               accept="image/*"
               multiple
-              disabled={!ready}
+              disabled={!ready || uploading}
               className="hidden"
               onChange={(e) => {
                 uploadPhotos(e.target.files);
@@ -630,9 +670,8 @@ export default function Body() {
           body={t('Se borra del almacenamiento y no se puede deshacer.')}
           confirmLabel={t('Eliminar foto')}
           onConfirm={() => {
-            const p = confirmPhoto;
             setConfirmPhoto(null);
-            removePhoto(p);
+            removePhoto(confirmPhoto);
           }}
           onClose={() => setConfirmPhoto(null)}
         />

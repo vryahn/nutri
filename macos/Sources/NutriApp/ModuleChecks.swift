@@ -9,6 +9,9 @@ func runModuleChecks() async throws {
 
     let densityFood: Record = ["id": .string("example"), "name": .string("Leche"), "density_g_ml": .number(1.03)]
     let dryFood: Record = ["id": .string("dry"), "name": .string("Arroz")]
+    try check(RecipeIngredient(food: dryFood, amount: "12,5").grams == 12.5 && decimal("250,5") == 250.5 &&
+              parseRecipeLine("12,5 g arroz", catalog: [dryFood])?.grams == 12.5,
+              "recipe ingredient, cooked weight and pasted quantity accept decimal commas")
     try check(parseRecipeLine("100 ml leche", catalog: [densityFood])?.grams == 103, "recipe paste uses density")
     try check(parseRecipeLine("100 ml arroz", catalog: [dryFood]) == nil, "recipe paste rejects volume without density")
     try check(parseRecipeLine("arroz -120 g", catalog: [dryFood]) == nil, "recipe paste rejects negative mass")

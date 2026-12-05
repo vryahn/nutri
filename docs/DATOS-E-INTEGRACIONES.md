@@ -19,6 +19,8 @@ Web, macOS y iPhone usan Supabase Auth y el esquema Postgres `nutri` por PostgRE
 | Preferencias | `prefs.data` por propietario | `merge_prefs(patch)` aplica un parche de primer nivel en SQL. Conserva las claves fuera del parche. |
 | Demo | Datos sintéticos del usuario anónimo | `seed_demo(lang, demo_day)` siembra con el idioma y día local del cliente. `cleanup_demo_users()` se ejecuta por cron. |
 
+**Recuperación de fotos.** Cada cliente guarda la operación en el dispositivo antes de enviar el archivo. Los reintentos reutilizan su ruta y actualizan solo esa referencia al releer la fila del día. Ante una respuesta perdida, el cliente contrasta la existencia con los metadatos de Storage y, para una subida ambigua, verifica los bytes. Una descarga autenticada puede seguir devolviendo una copia en caché justo después de borrar el objeto. [Web](../src/lib/bodyPhotos.js) · [Swift](../macos/Sources/NutriCore/BodyPhotos.swift)
+
 Reglas que afectan a varias rutas
 
 - Usa las claves y unidades de `MICROS` y `BODY_METRICS` definidas en [domain.js](../src/lib/domain.js). Un cero declarado es un dato. Una clave ausente o un valor JSON `null` indica dato desconocido. Las vistas conservan la suma observada en `micros` y exponen `micros_complete` por intersección de claves conocidas entre ingredientes o entradas. Consulta ambas antes de interpretar una suma como cobertura completa. [Migración 024](../supabase/migrations/024_nutrient_coverage.sql)
