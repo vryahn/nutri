@@ -425,12 +425,12 @@ struct NutriChecks {
                     && followUpExpected?.number("grams") == 225
                     && followUpExpected?.text("edit_revision") == firstRequest.text("p_edit_id"),
                     "A lost edit response replays the same revision and keeps the later edit distinct")
-        let water: [Record] = [
+        let waterRows: [Record] = [
             ["id": .string("pending"), "created_at": .string("2026-12-05T17:00:00.003Z"), "grams": .number(175)],
             ["id": .string("prior"), "created_at": .string("2026-12-05T17:00:00.002999+00:00"), "grams": .number(250)],
             ["id": .string("imported"), "created_at": .string("2026-12-05T08:00:00-06:00"), "grams": .number(373)],
         ]
-        try require(Domain.lastWaterEntry(water)?.number("grams") == 175, "Latest water follows real chronology, independent of diary order")
+        try require(Domain.lastWaterEntry(waterRows)?.number("grams") == 175, "Latest water follows real chronology, independent of diary order")
         let cacheA = try AccountCache(root: root, owner: owner)
         let cacheB = try AccountCache(root: root, owner: other)
         let key = AccountCache.key("entry_nutrients", ["day": "eq." + day])
