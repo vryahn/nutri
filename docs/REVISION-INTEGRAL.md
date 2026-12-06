@@ -2,7 +2,9 @@
 
 [Manual de Nutri](README.md)
 
-Fecha: 2026-11-21. Estado: propuesto. Revisado en sesión adversarial a dos rondas: autor Claude Opus, red team Codex `gpt-6-astra`. La ronda 1 dejó 30 objeciones y la ronda 2 nueve nuevas, todas integradas aquí. El orden es iPhone primero y después web/PWA y macOS, con la misma matriz.
+Fecha del plan: 2026-11-21. Revisado en sesión adversarial a dos rondas: autor Claude Opus, red team Codex `gpt-6-astra`. La ronda 1 dejó 30 objeciones y la ronda 2 nueve nuevas, todas integradas aquí. El orden es iPhone primero y después web/PWA y macOS, con la misma matriz.
+
+El plan se está ejecutando. El corte del 6 de diciembre conserva los 68 identificadores, la evidencia por plataforma y las pruebas que requieren a una persona en `privado/revision-integral/2026-12-06/continuacion/MATRIZ.md` del checkout local. Los resultados de noviembre que aparecen al final corresponden a la primera tanda.
 
 ## 1. Objetivo y alcance
 
