@@ -418,6 +418,7 @@ No provider key ships in the bundle: in production the AI cascade and the USDA c
 
 ## Testing and quality
 
+- [Batería de pruebas predeterminada](docs/REVISION-INTEGRAL.md#uso-de-la-batería)
 - **Unit tests** (`npm test`, Vitest): domain math (targets resolution, recipe formula, adherence, plausibility checks), source mappers (OFF/FDC normalization), AI plumbing (schema translation, plan sanitizing), bulk importer, derived body metrics, MCP server logic, and eval scoring. The canonical recipe case and the "150 g of a food = 1.5× its per-100 g values" invariant are encoded as tests.
 - **Scored AI evals** (`npm run eval`) as described above — a deliberate before/after gate for prompt or model changes, never a CI step.
 - **Lint** (`npm run lint`, ESLint) and a clean `npm run build` are required before any commit; label photos for evals are local-only (the repo is public), and a missing photo or incomplete run cannot establish an accepted baseline; photos remain local-only.

@@ -365,6 +365,8 @@ Orquestación: Claude Opus. Trabajo mecánico de checks locales y análisis de d
 
 ## Uso de la batería
 
+El [estándar compartido de pruebas](https://github.com/vryahn/payment_orchestrator/blob/main/docs/estandar-de-pruebas.md) define la convención para registrar resultados. Aplica esa convención a la [matriz de Nutri](#registro-de-resultados).
+
 **Para retomar una auditoría pausada**, abre su corte y elige la siguiente variante pendiente del cliente correspondiente. Conserva el resultado anterior junto a su versión. **Para probar una versión nueva**, crea una matriz limpia desde la raíz del repositorio. El siguiente bloque crea una carpeta privada distinta en cada ejecución y copia los ID, criticidad y nombres del catálogo de la sección 5.
 
 ```sh
@@ -405,4 +407,12 @@ xcodebuild -project ios/Nutri.xcodeproj -scheme Nutri -configuration Debug \
 | X-03, M-02, M-05, M-06, A-03 | Interrumpir el guardado de una medida. Cancelar el borrado de una foto, repetir confirmándolo y perder la respuesta. Probar archivo ilegible. En Perfil, recortar y salir antes de guardar, y después guardar con reintento. | La medida se confirma o vuelve como borrador. Cancelar conserva referencia y bytes de la foto. El borrado confirmado se reconcilia al reabrir. El archivo ilegible conserva la nota y produce un aviso accesible. Cancelar el avatar hace cero subidas. |
 | F-01, F-04, M-03, AX-01 a AX-03 | Buscar con catálogo local y actualización lenta. Probar en inglés con texto grande una etiqueta larga y su favorito. En hardware, recorrer alimento, agua y peso con VoiceOver. | El resultado que se elige mantiene su identidad. Etiqueta, unidad y favorito siguen accesibles. Anotar literalmente el anuncio de error y el destino del foco al cerrar. |
 
-En cada resultado anota **ID, cliente, versión, entorno, esperado, observado y evidencia**. Marca *Aprobado* para la variante demostrada, *Parcial* si falta parte del recorrido, *Fallido* ante una diferencia reproducida, *Bloqueado* con el requisito que falta, *Pendiente* antes de ejecutar y *No aplica* con su motivo. Si hay un arreglo, conserva el fallo original y la repetición sobre el commit corregido. Una ejecución omitida queda pendiente en ese entorno. Cierra la tanda con los datos de prueba eliminados y reconsultados, las variantes abiertas, su responsable y las puertas de la sección 10.
+### Registro de resultados
+
+En la cabecera de `MATRIZ.md`, indica la fecha en UTC, el responsable, el SHA del código y el build probado cuando aplique. Añade el alcance: **integral** para los 68 casos en los clientes aplicables o **focalizado** para los ID, clientes y variantes afectados.
+
+En la celda de cada cliente, anota la variante y su estado. En **Evidencia y siguiente paso**, registra por ID, cliente o interfaz y variante el entorno y sus versiones, las entradas y los pasos (o su referencia), el resultado esperado, el observado y el enlace a la evidencia. Para cada resultado abierto incluye el responsable y la siguiente comprobación.
+
+Marca *Aprobado* para la variante demostrada, *Parcial* si falta parte del recorrido, *Fallido* ante una diferencia reproducida, *Bloqueado* con el requisito que falta, *Pendiente* antes de ejecutar y *No aplica* con su motivo. Una ejecución omitida queda pendiente en ese entorno.
+
+Identifica la versión del catálogo y del estándar con enlaces al commit que se usó de cada uno. Si hay un arreglo, conserva el fallo original y enlaza la repetición sobre el commit corregido. Guarda la evidencia sensible en `privado/` o en una ubicación restringida, con referencias privadas en el registro. Cierra la tanda con los datos de prueba eliminados y reconsultados, las variantes abiertas, su responsable y las puertas de la sección 10.
