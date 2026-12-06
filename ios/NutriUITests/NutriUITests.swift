@@ -1288,6 +1288,14 @@ final class NutriUITests: XCTestCase {
         let save = app.buttons["Guardar"]
         reveal(save, in: app)
         save.tap()
+        XCTAssertTrue(app.staticTexts["Añade un objetivo o límite para esta fecha."].waitForExistence(timeout: 5))
+        let energy = app.textFields["Kcal"].firstMatch
+        catalogReveal(energy, in: app, aboveKeyboard: true)
+        energy.tap()
+        energy.typeText("2100")
+        app.buttons["keyboard.done"].tap()
+        reveal(save, in: app)
+        save.tap()
 
         let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "targets.override.")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 5), app.debugDescription)
@@ -1798,7 +1806,8 @@ final class NutriUITests: XCTestCase {
     func launch(demo: Bool = false, theme: String = "dark", textSize: String? = nil,
                         longJournal: Bool = false, arguments: [String] = [], locale: String = "es_MX",
                         language: String = "es") -> XCUIApplication {
-        let app = XCUIApplication()
+        let target = ProcessInfo.processInfo.environment["NUTRI_UI_TEST_APP_BUNDLE"]
+        let app = target.map { XCUIApplication(bundleIdentifier: $0) } ?? XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(\(language))", "-AppleLocale", locale,
                                "-nutri.loginLanguage", "es", "-nutri.theme", theme]
         app.launchArguments.append(demo ? "--ios-ui-demo" : "--ios-ui-login")
