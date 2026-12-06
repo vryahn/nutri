@@ -1,0 +1,50 @@
+name: Nutri backup restore drill
+on: workflow_dispatch
+permissions:
+  actions: read
+  contents: read
+jobs:
+  restore:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the latest successful main backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=$(gh run list --workflow=backup.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh run download "$run" --name "backup-$run" --dir "$RUNNER_TEMP/drill"
+          echo "Backup run $run"
+      - name: Start isolated PostgreSQL
+        run: |
+          docker run --detach --name nutri-restore --network none -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg17
+          for i in {1..30}; do
+            docker exec nutri-restore pg_isready -h 127.0.0.1 -U postgres && break
+            sleep 2
+          done
+          docker exec nutri-restore psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE SCHEMA extensions; CREATE EXTENSION vector SCHEMA extensions; CREATE SCHEMA nutri; CREATE SCHEMA auth; CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';"
+      - name: Restore and count foods, entries and targets
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          drill="$RUNNER_TEMP/drill"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$drill/backup.sql.gpg" 3<<<"$BACKUP_PASSPHRASE" |
+            python3 scripts/restore-drill.py "$drill/expected.json" |
+            docker exec -i nutri-restore psql -Xq -U postgres -v ON_ERROR_STOP=1 --single-transaction -f - > /dev/null 2>"$drill/restore-error"
+          for table in foods entries targets; do
+            expected=$(jq -er --arg table "$table" '.[$table]' "$drill/expected.json")
+            actual=$(docker exec nutri-restore psql -XAt -U postgres -c "SELECT count(*) || '/' || count(DISTINCT id) FROM nutri.$table")
+            [[ "$actual" == "$expected/$expected" ]]
+            echo "$table: row count and distinct identifiers match the encrypted backup"
+          done
+      - name: Discard temporary database and files
+        if: always()
+        run: |
+          docker rm --force --volumes nutri-restore >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/drill"
