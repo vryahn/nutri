@@ -297,6 +297,12 @@ struct BodyView: View {
     private var trend: BodyMetric { (BodyMetric.fields + BodyMetric.derived).first { $0.key == trendKey } ?? BodyMetric.fields[0] }
     private var pending: Bool { !edits.isEmpty }
 
+    #if DEBUG && os(iOS)
+    private var holdsFixtureSave: Bool {
+        store.demoActive && ProcessInfo.processInfo.arguments.contains("--body-draft-hold")
+    }
+    #endif
+
     private func draftFile(owner: String, day: String) throws -> BodyDraftFile? {
         #if DEBUG && os(iOS)
         if let fixtureDirectory = DemoCatalogHTTP.bodyPhotoRoot {
@@ -460,6 +466,12 @@ struct BodyView: View {
             HStack {
                 Text(store.tr("Medidas del día")).foregroundStyle(palette.text3)
                 Spacer()
+                #if DEBUG && os(iOS)
+                if busy && holdsFixtureSave {
+                    Text("Guardado en espera de la prueba")
+                        .accessibilityIdentifier("body.draft.fixture.inFlight")
+                }
+                #endif
                 if !message.isEmpty {
                     Text(message).font(.nutriSans(12)).foregroundStyle(palette.danger).lineLimit(1).nutriHint(message)
                     if pending {
@@ -946,9 +958,12 @@ struct BodyView: View {
         do {
             let snapshot = try file?.read() ?? edits
             guard !snapshot.isEmpty else { return }
-            #if DEBUG
-            if store.demoActive && ProcessInfo.processInfo.arguments.contains("--body-draft-delay") {
-                try await Task.sleep(for: .seconds(8))
+            #if DEBUG && os(iOS)
+            if holdsFixtureSave {
+                let (completion, continuation) = AsyncStream<Void>.makeStream()
+                defer { continuation.finish() }
+                for await _ in completion {}
+                try Task.checkCancellation()
             }
             #endif
             let latest = try await latestRecord(day: key, owner: owner)

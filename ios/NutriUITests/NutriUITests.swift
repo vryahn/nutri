@@ -904,6 +904,8 @@ final class NutriUITests: XCTestCase {
         catalogReveal(save, in: app)
         save.tap()
         XCTAssertTrue(app.staticTexts["Resuelve o retira las líneas pendientes del texto pegado antes de guardar."].waitForExistence(timeout: 5))
+        // The offscreen TextEditor can report a zero frame while it has keyboard focus.
+        catalogReveal(paste, in: app, aboveKeyboard: true)
         catalogReveal(editor, in: app)
         editor.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.18)).tap()
         editor.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: unmatched.count))
@@ -1015,8 +1017,27 @@ final class NutriUITests: XCTestCase {
         let remove = deleting.buttons["Eliminar foto"]
         XCTAssertTrue(remove.waitForExistence(timeout: 5), deleting.debugDescription)
         catalogReveal(remove, in: deleting)
-        remove.tap()
+        let thumbnail = deleting.buttons["Abrir foto"]
+        let topOfDock = dock(in: deleting).frame.minY
+        for _ in 0..<4 where thumbnail.frame.maxY > topOfDock - 8 {
+            let start = deleting.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.78))
+            let end = deleting.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.45))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.12)
+        }
+        XCTAssertLessThanOrEqual(thumbnail.frame.maxY, topOfDock - 8, deleting.debugDescription)
+        let removeCenter = remove.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        print("M06 | abrir \(thumbnail.frame) | eliminar \(remove.frame) | toque \(removeCenter.screenPoint) | dock \(topOfDock)")
+        capture("M06 · Control de borrado por encima del dock")
+        removeCenter.tap()
         let confirm = deleting.staticTexts["¿Eliminar la foto?"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), deleting.debugDescription)
+        capture("M06 · Confirmación al tocar Eliminar foto")
+        let cancel = deleting.buttons["Cancelar"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 3))
+        cancel.tap()
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 3))
+        XCTAssertEqual(try status("linked", in: deleting), identity)
+        removeCenter.tap()
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), deleting.debugDescription)
         let confirmButton = try XCTUnwrap(deleting.buttons.matching(identifier: "Eliminar foto").allElementsBoundByIndex.last)
         confirmButton.tap()
@@ -1036,14 +1057,16 @@ final class NutriUITests: XCTestCase {
     @MainActor
     func testBodyDraftSurvivesTerminationDuringSave() {
         let fixture = "--body-draft-qa=" + UUID().uuidString
-        let first = launch(demo: true, arguments: [fixture, "--body-draft-delay"])
+        let first = launch(demo: true, arguments: [fixture, "--body-draft-hold"])
         openProgress("Medidas", in: first)
         let weight = first.textFields["body.metric.peso_kg"]
         XCTAssertTrue(weight.waitForExistence(timeout: 10))
         XCTAssertEqual(weight.value as? String, "72")
         weight.tap()
         weight.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 2) + "73")
+        XCTAssertEqual(weight.value as? String, "73")
         first.buttons["Día anterior"].tap()
+        XCTAssertTrue(first.staticTexts["body.draft.fixture.inFlight"].waitForExistence(timeout: 5))
         first.terminate()
 
         let restored = launch(demo: true, arguments: [fixture])
@@ -1583,7 +1606,19 @@ final class NutriUITests: XCTestCase {
         let (app, breakfast) = launchDemoWithBreakfastIntake()
         let dinner = app.buttons["Contraer Cena"]
         reveal(dinner, in: app)
-        XCTAssertTrue(breakfast.isHittable, app.debugDescription)
+        let scroll = app.scrollViews.firstMatch
+        let tabs = dock(in: app)
+        let clearance: CGFloat = 64
+        // Keep the drop clear of the dock even when both controls are already hittable.
+        if dinner.frame.maxY > tabs.frame.minY - clearance {
+            let start = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.66))
+            let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.43))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        XCTAssertTrue(breakfast.isHittable && dinner.isHittable, app.debugDescription)
+        XCTAssertGreaterThan(breakfast.frame.midY, scroll.frame.minY, app.debugDescription)
+        XCTAssertLessThanOrEqual(dinner.frame.maxY, tabs.frame.minY - clearance, app.debugDescription)
+        print("Meal drag before lift: entry=\(breakfast.frame), dinner=\(dinner.frame), dock=\(tabs.frame)")
         let dinnerBeforeMove = dinner.value as? String
         let from = breakfast.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         let to = dinner.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5))
