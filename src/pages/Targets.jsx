@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom';
 import { useModalFocus } from '../lib/useModalFocus.js';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { History, ChevronLeft, ChevronDown, Trash2 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
@@ -1264,6 +1264,7 @@ const MINI_INPUT = 'min-h-[44px] w-full rounded-lg bg-surface-2 border border-bo
 // outside its own range, mín > máx, or a sodium floor under the medical 1,500 mg
 // (cleanBounds raises it on save).
 function MiniNumberField({ label, value, onChange, nutrientKey, goal, range, bound, onBound }) {
+  const id = useId();
   const has = bound && ((bound.min ?? '') !== '' || (bound.max ?? '') !== '');
   let warn = null;
   if (range) {
@@ -1276,11 +1277,11 @@ function MiniNumberField({ label, value, onChange, nutrientKey, goal, range, bou
   const ph = (sign, x) => (x == null ? '—' : `${sign} ${Math.round(x * 10) / 10}`);
   return (
     <div className="flex flex-col gap-1 min-w-0">
-      <label className="text-xs text-text-3 truncate">
+      <label htmlFor={id} className="text-xs text-text-3 truncate">
         {label}
-        {has && <span className="text-accent"> •</span>}
+        {has && <span aria-hidden="true" className="text-accent"> •</span>}
       </label>
-      <input type="number" inputMode="decimal" step="any" value={value} onChange={(e) => onChange(e.target.value)} className={`${MINI_INPUT} text-sm`} />
+      <input id={id} type="number" inputMode="decimal" step="any" value={value} onChange={(e) => onChange(e.target.value)} className={`${MINI_INPUT} text-sm`} />
       {range && (
         <>
           <input type="number" inputMode="decimal" step="any" aria-label={`${label} ${t('mín')}`} placeholder={ph('≥', implied.min)} value={bound?.min ?? ''} onChange={(e) => onBound('min', e.target.value)} className={`${MINI_INPUT} text-xs`} />
@@ -1293,10 +1294,12 @@ function MiniNumberField({ label, value, onChange, nutrientKey, goal, range, bou
 }
 
 function TextField({ label, value, onChange, placeholder }) {
+  const id = useId();
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-xs text-text-3">{label}</label>
+      <label htmlFor={id} className="text-xs text-text-3">{label}</label>
       <input
+        id={id}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
@@ -1309,10 +1312,11 @@ function TextField({ label, value, onChange, placeholder }) {
 // Phase goal: the Dashboard's regimen filter reads this column, so
 // "Sin especificar" ('' → null) is a legitimate value, not a silent default.
 function GoalField({ value, onChange }) {
+  const id = useId();
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-xs text-text-3">{t('Meta')}</label>
-      <select value={value} onChange={(e) => onChange(e.target.value)} className="input">
+      <label htmlFor={id} className="text-xs text-text-3">{t('Meta')}</label>
+      <select id={id} value={value} onChange={(e) => onChange(e.target.value)} className="input">
         <option value="">{t('Sin especificar')}</option>
         {PHASE_GOALS.map((g) => (
           <option key={g.key} value={g.key}>
@@ -1325,10 +1329,12 @@ function GoalField({ value, onChange }) {
 }
 
 function DateField({ label, value, onChange }) {
+  const id = useId();
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-xs text-text-3">{label}</label>
+      <label htmlFor={id} className="text-xs text-text-3">{label}</label>
       <input
+        id={id}
         type="date"
         value={value}
         onChange={(e) => onChange(e.target.value)}

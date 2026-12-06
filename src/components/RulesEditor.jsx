@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { t, useLang } from '../lib/i18n.js';
 import UndoToast from './UndoToast.jsx';
 
@@ -53,6 +53,7 @@ function helpText(item) {
 // existing week's groupWeek) — "Todos" (scope null) is always offered besides them.
 export default function RulesEditor({ rules, onChange, scopeOptions = [] }) {
   useLang();
+  const pauseId = useId();
   const items = rules.items || [];
   const [undo, setUndo] = useState(null); // { item, index, timer }
 
@@ -120,8 +121,8 @@ export default function RulesEditor({ rules, onChange, scopeOptions = [] }) {
           <NumField label={t('Kcal máx.')} value={rules.kcal_max ?? ''} onChange={(v) => patch({ kcal_max: v })} />
         </div>
         <div className="flex flex-col gap-1">
-          <label className="text-xs text-text-3">{t('Pausar reglas hasta')}</label>
-          <input type="date" value={rules.paused_until || ''} onChange={(e) => patch({ paused_until: e.target.value })} className="input" />
+          <label htmlFor={pauseId} className="text-xs text-text-3">{t('Pausar reglas hasta')}</label>
+          <input id={pauseId} type="date" value={rules.paused_until || ''} onChange={(e) => patch({ paused_until: e.target.value })} className="input" />
         </div>
       </div>
 
@@ -197,10 +198,12 @@ function Label({ children }) {
   return <span className="text-[11px] uppercase tracking-wide text-text-3 font-medium">{children}</span>;
 }
 function NumField({ label, value, onChange }) {
+  const id = useId();
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-[11px] text-text-3">{label}</label>
+      <label htmlFor={id} className="text-[11px] text-text-3">{label}</label>
       <input
+        id={id}
         type="number" inputMode="decimal" step="any" value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder="0"
