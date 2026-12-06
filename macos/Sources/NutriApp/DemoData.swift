@@ -78,8 +78,9 @@ struct DemoData {
     }
 
     private func entry(_ id: String, _ day: String, item: String, key: String, grams: Double, label: String?) -> Record {
-        ["id": .string(id), "owner": .string(owner), "day": .string(day), "grams": .number(grams), key: .string(item),
-         "meal_label_id": label.map(JSONValue.string) ?? .null, "created_at": .string(day + "T09:00:00Z")]
+        let loggedAt = day == Day.key(.now) ? Date.now.addingTimeInterval(-1).ISO8601Format() : day + "T09:00:00Z"
+        return ["id": .string(id), "owner": .string(owner), "day": .string(day), "grams": .number(grams), key: .string(item),
+                "meal_label_id": label.map(JSONValue.string) ?? .null, "created_at": .string(loggedAt)]
     }
 
     init(fixture: URL) throws {
@@ -202,6 +203,7 @@ struct DemoData {
                 } else {
                     if row["id"] == nil { row["id"] = .string(UUID().uuidString.lowercased()) }
                     if row["created_at"] == nil { row["created_at"] = .string(Date.now.ISO8601Format()) }
+                    if table == "entries", row["sort_order"] == nil { row["sort_order"] = .number(0) }
                     prior.append(row)
                     result.append(row)
                 }
@@ -229,8 +231,29 @@ struct DemoData {
         return SHA256.hash(data: try encoder.encode(row)).map { String(format: "%02x", $0) }.joined()
     }
 
+    private func recipeSnapshot(_ id: String) throws -> Record? {
+        guard let recipe = (tables["recipes"] ?? []).first(where: { $0.text("id") == id }) else { return nil }
+        let items = read("recipe_items", ["recipe_id": "eq." + id, "order": "food_id.asc"])
+        let revision = try targetWizardRevision(recipe.merging(["items": .array(items.map(JSONValue.object))]) { _, value in value })
+        return ["recipe": .object(recipe), "items": .array(items.map(JSONValue.object)), "revision": .string(revision)]
+    }
+
     mutating func rpc(_ name: String, _ body: Record) throws -> JSONValue {
         switch name {
+        case "edit_entry":
+            let query = ["id": "eq." + body.text("p_id"), "owner": "eq." + owner]
+            let changes = body.object("p_changes")
+            let expected = body.object("p_expected")
+            guard let row = read("entries", query).first else { throw NutriError("Entry no longer available", code: "PT409") }
+            if row["edit_revision"] != body["p_edit_id"] {
+                guard row["edit_revision", default: .null] == expected["edit_revision", default: .null],
+                      changes.keys.allSatisfy({ row[$0, default: .null] == expected[$0, default: .null] }) else {
+                    throw NutriError("Entry changed while being edited", code: "PT409")
+                }
+                let patch = changes.merging(["edit_revision": body["p_edit_id"] ?? .null]) { _, new in new }
+                _ = mutate("PATCH", "entries", query: query, body: .object(patch))
+            }
+            return read("entry_nutrients", query).first.map(JSONValue.object) ?? .null
         case "reorder_entries":
             for change in body.array("p_changes").compactMap(\.object) {
                 let patch = change.filter { ["sort_order", "meal_label_id"].contains($0.key) }
@@ -242,9 +265,35 @@ struct DemoData {
             prefs.merge(body.object("patch")) { _, new in new }
             return .object(prefs)
         case "match_foods": return .array([])
-        case "save_recipe_atomic":
+        case "recipe_edit_snapshot":
+            return try recipeSnapshot(body.text("p_recipe_id")).map(JSONValue.object) ?? .null
+        case "delete_recipe_with_snapshot":
+            let id = body.text("p_recipe_id")
+            guard let snapshot = try recipeSnapshot(id) else { throw NutriError("Recipe unavailable", code: "PT409") }
+            _ = mutate("DELETE", "recipes", query: ["id": "eq." + id], body: nil)
+            let undo = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
+            return .object(snapshot.merging(["undo": .string(undo)]) { _, value in value })
+        case "restore_recipe":
+            let snapshot = try JSONDecoder().decode(Record.self, from: Data(body.text("p_snapshot").utf8))
+            let recipe = snapshot.object("recipe")
+            let id = recipe.text("id")
+            guard try recipeSnapshot(id) == nil else { throw NutriError("Recipe already exists", code: "23505") }
+            _ = mutate("POST", "recipes", query: [:], body: .object(recipe))
+            tables["recipe_items", default: []].append(contentsOf: snapshot.array("items").compactMap { value in
+                value.object?.filter { $0.key != "foods" && $0.key != "food" }
+            })
+            return .string(id)
+        case "save_recipe_checked", "save_recipe_atomic":
             let updateID = body.text("p_recipe_id")
-            let id = updateID.isEmpty ? UUID().uuidString.lowercased() : updateID
+            if name == "save_recipe_checked", !updateID.isEmpty {
+                guard let snapshot = try recipeSnapshot(updateID), snapshot.text("revision") == body.text("p_expected") else {
+                    throw NutriError("Recipe changed after review", code: "PT409")
+                }
+            }
+            let creationID = body.text("p_creation_id")
+            let id = updateID.isEmpty ? (creationID.isEmpty ? UUID().uuidString.lowercased() : creationID) : updateID
+            if updateID.isEmpty, !creationID.isEmpty, try recipeSnapshot(id) != nil { return .string(id) }
+            _ = mutate("POST", "foods", query: [:], body: .array(body.array("p_new_foods")))
             let row: Record = ["id": .string(id), "owner": .string(owner), "name": .string(body.text("p_name")),
                                "cooked_weight_g": body["p_cooked_weight_g"] ?? .null, "source": body["p_source"] ?? .null,
                                "portions": body["p_portions"] ?? .array([])]
@@ -261,6 +310,58 @@ struct DemoData {
             tables["targets"]?.removeAll { $0.text("valid_from") == old && $0.number("dow") != nil }
             _ = mutate("POST", "targets", query: [:], body: .array(body.array("p_rows")))
             return .null
+        case "target_edit_rows":
+            return .array(try (tables["targets"] ?? []).map { row in
+                .object(row.merging(["_revision": .string(try targetWizardRevision(row))]) { _, value in value })
+            })
+        case "delete_target_override":
+            let id = body.text("p_id")
+            guard let snapshot = (tables["targets"] ?? []).first(where: { $0.text("id") == id && !$0.text("day").isEmpty }) else { return .null }
+            _ = mutate("DELETE", "targets", query: ["id": "eq." + id], body: nil)
+            return .string(String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self))
+        case "restore_target_override":
+            let snapshot = try JSONDecoder().decode(Record.self, from: Data(body.text("p_snapshot").utf8))
+            guard !(tables["targets"] ?? []).contains(where: { $0.text("day") == snapshot.text("day") }) else {
+                throw NutriError("Override date already exists", code: "23505")
+            }
+            _ = mutate("POST", "targets", query: [:], body: .object(snapshot))
+            return .null
+        case "save_target_override_checked":
+            let target = body.object("p_row")
+            guard Domain.hasUsableTargetValues(target) else { throw NutriError("Invalid override values", code: "PT422") }
+            let expected = body.object("p_expected")
+            let id = expected.text("id")
+            if !expected.isEmpty {
+                guard let current = (tables["targets"] ?? []).first(where: { $0.text("id") == id }),
+                      try targetWizardRevision(current) == expected.text("_revision") else {
+                    throw NutriError("Targets changed after review", code: "PT409")
+                }
+            }
+            guard !(tables["targets"] ?? []).contains(where: { $0.text("day") == target.text("day") && $0.text("id") != id }) else {
+                throw NutriError("Override date already exists", code: "23505")
+            }
+            if expected.isEmpty {
+                _ = mutate("POST", "targets", query: [:], body: .object(target))
+            } else {
+                _ = mutate("PATCH", "targets", query: ["id": "eq." + id], body: .object(target))
+            }
+            return .null
+        case "save_target_phase_checked":
+            let original = body.text("p_old_valid_from")
+            let destination = body.text("p_new_valid_from")
+            let current = (tables["targets"] ?? []).filter { $0.number("dow") != nil && $0.text("valid_from") == original }
+            let revisions = try current.map(targetWizardRevision).sorted()
+            if (!original.isEmpty && current.isEmpty) || revisions != body.array("p_expected").compactMap(\.string).sorted() {
+                throw NutriError("Targets changed after review", code: "PT409")
+            }
+            if original != destination, (tables["targets"] ?? []).contains(where: { $0.number("dow") != nil && $0.text("valid_from") == destination }) {
+                throw NutriError("Phase date already exists", code: "23505")
+            }
+            if original != destination {
+                tables["targets"]?.removeAll { $0.number("dow") != nil && $0.text("valid_from") == original }
+            }
+            _ = mutate("POST", "targets", query: ["on_conflict": "owner,dow,valid_from"], body: .array(body.array("p_rows")))
+            return .null
         case "targets_wizard_snapshot":
             return .array(try (tables["targets"] ?? []).map { row in
                 var scope = row.filter { ["dow", "day", "valid_from", "label", "goal"].contains($0.key) }
@@ -275,7 +376,8 @@ struct DemoData {
             let incoming = phase + exceptions
             guard !start.isEmpty, Set(phase.compactMap { $0.number("dow") }) == Set((0...6).map(Double.init)),
                   phase.count == 7, days.count == exceptions.count, !days.contains(""),
-                  incoming.allSatisfy({ $0.text("owner") == owner }) else {
+                  incoming.allSatisfy({ $0.text("owner") == owner }),
+                  exceptions.allSatisfy(Domain.hasUsableTargetValues) else {
                 throw NutriError("Invalid targets wizard payload", code: "22023")
             }
             let scoped = (tables["targets"] ?? []).filter {

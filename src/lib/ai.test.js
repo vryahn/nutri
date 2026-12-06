@@ -149,6 +149,15 @@ describe('sanitizeAskPlan', () => {
     expect(out.date_to).toBe('2026-07-15');
   });
 
+  it.each([
+    ['2026-08-01', '2026-08-03', TODAY, TODAY],
+    ['2026-08-01', '2026-07-01', '2026-07-01', TODAY],
+    ['2026-06-31', TODAY, '2026-06-16', TODAY],
+  ])('orders and validates %s to %s before limiting the dates', (from, to, expectedFrom, expectedTo) => {
+    const out = sanitizeAskPlan({ date_from: from, date_to: to }, TODAY, VALID);
+    expect([out.date_from, out.date_to]).toEqual([expectedFrom, expectedTo]);
+  });
+
   it('range > 92 days is clamped to 92 and clamped=true', () => {
     const out = sanitizeAskPlan({ date_from: '2025-01-01', date_to: TODAY }, TODAY, VALID);
     expect(out.clamped).toBe(true);
@@ -179,32 +188,34 @@ describe('sanitizeAskPlan', () => {
 describe('formatAskContext', () => {
   it('canonical case: columns, rounding and order by day', () => {
     const days = [
-      { day: '2026-07-02', kcal: 2000, protein_g: 150, micros: { sodio_mg: 1500 } },
-      { day: '2026-07-01', kcal: 1850.44, protein_g: 142.36, micros: { sodio_mg: 2890.5 } },
+      { day: '2026-07-02', kcal: 2000, protein_g: 150, micros: { sodio_mg: 25 }, micros_complete: { sodio_mg: true } },
+      { day: '2026-07-01', kcal: 1850.44, protein_g: 142.36, micros: { sodio_mg: 25 } },
     ];
     const targetByDay = {
       '2026-07-01': { kcal: 2400, protein_g: 165, micros: { sodio_mg: 2000 } },
       '2026-07-02': null,
     };
     const entries = [
-      { day: '2026-07-01', item: 'Chilaquiles', grams: 320, kcal: 610.2, protein_g: 18.24, micros: { sodio_mg: 980.7 } },
+      { day: '2026-07-01', item: 'Chilaquiles', grams: 320, kcal: 610.2, protein_g: 18.24, micros: { sodio_mg: 0.0042 } },
       { day: '2026-07-02', item: 'Huevo', grams: 100, kcal: 155, protein_g: 12.6 },
+      { day: '2026-07-02', item: 'Agua', grams: 250, kcal: 0, protein_g: 0, micros: { sodio_mg: 0 }, micros_complete: { sodio_mg: true } },
     ];
     const out = formatAskContext({ days, targetByDay, entries, nutrients: ['kcal', 'protein_g', 'sodio_mg'], lang: 'es' });
     expect(out).toBe(
       [
-        '# Totales diarios (unidades: kcal, g o mg segun la clave)',
-        'day,kcal,protein_g,sodio_mg',
-        '2026-07-01,1850.4,142.4,2890.5',
-        '2026-07-02,2000,150,1500',
-        '# Objetivo del día (mismas columnas; vacío si no hay)',
+        '# Totales diarios (unidades indicadas en las claves)',
+        'day,kcal,protein_g,sodio_mg,sodio_mg_coverage',
+        '2026-07-01,1850.4,142.4,25,partial',
+        '2026-07-02,2000,150,25,complete',
+        '# Objetivo del día (vacío si no hay)',
         'day,kcal,protein_g,sodio_mg',
         '2026-07-01,2400,165,2000',
         '2026-07-02,,,',
         '# Alimentos',
-        'day,item,grams,kcal,protein_g,sodio_mg',
-        '2026-07-01,Chilaquiles,320,610.2,18.2,980.7',
-        '2026-07-02,Huevo,100,155,12.6,',
+        'day,item,grams,kcal,protein_g,sodio_mg,sodio_mg_coverage',
+        '2026-07-01,Chilaquiles,320,610.2,18.2,0.0042,partial',
+        '2026-07-02,Huevo,100,155,12.6,,unknown',
+        '2026-07-02,Agua,250,0,0,0,complete',
       ].join('\n'),
     );
   });

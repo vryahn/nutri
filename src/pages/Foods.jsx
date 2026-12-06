@@ -4,7 +4,7 @@ import {
   ChevronLeft, Search, Star, AlertTriangle, Trash2, Upload,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
-import { cacheGet, cacheSet } from '../lib/cache.js';
+import { getSessionCache } from '../lib/cache.js';
 import { FOOD_COLUMNS, catalogChanged, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
@@ -60,6 +60,7 @@ const EMPTY_FOOD = {
 };
 
 export default function Foods() {
+  const { cacheGet, cacheSet } = getSessionCache();
   useLang();
   // SWR: paints the session cache instantly while the background load() refreshes it.
   const [foods, setFoods] = useState(() => cacheGet('foods') || getCatalogSnapshot().foods);
@@ -252,8 +253,11 @@ export default function Foods() {
       load();
     }
     // Embedding for semantic search: fire-and-forget, never blocks the save (nor the navigate above).
-    embedText(saved.name.trim() + (saved.brand?.trim() ? ' ' + saved.brand.trim() : '')).then((e) => {
-      if (e) supabase.from('foods').update({ embedding: JSON.stringify(e) }).eq('id', saved.id);
+    embedText(saved.name.trim() + (saved.brand?.trim() ? ' ' + saved.brand.trim() : '')).then(async (vector) => {
+      if (!vector || started !== getCatalogSession()) return;
+      const update = supabase.from('foods').update({ embedding: JSON.stringify(vector) })
+        .eq('id', saved.id).eq('name', saved.name);
+      await (saved.brand == null ? update.is('brand', null) : update.eq('brand', saved.brand));
     });
   }
 
@@ -261,12 +265,11 @@ export default function Foods() {
   // optimistic + 5 s "Undo" toast that re-inserts the food. Consistent with Today.
   async function handleDelete(id) {
     const started = getCatalogSession();
-    const food = foods.find((f) => f.id === id);
     if (deleting.current.has(id)) return;
     deleting.current.add(id);
     setEditing(null);
     setFoods((fs) => fs.filter((f) => f.id !== id));
-    const { data, error } = await supabase.from('foods').delete().eq('id', id).select('id');
+    const { data, error } = await supabase.from('foods').delete().eq('id', id).select();
     if (started !== getCatalogSession()) return;
     deleting.current.delete(id);
     load(!!data?.length);
@@ -282,7 +285,7 @@ export default function Foods() {
     setUndoData((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoData(null), 5000);
-      return { food, timer };
+      return { food: data[0], timer };
     });
   }
 
@@ -290,13 +293,12 @@ export default function Foods() {
     if (!undoData) return;
     const started = getCatalogSession();
     clearTimeout(undoData.timer);
-    const { id, ...rest } = undoData.food; // re-insert without the id; nothing references it (it was deletable → no entries)
     setUndoData(null);
-    const { data, error } = await supabase.from('foods').insert(rest).select(FOOD_COLUMNS).single();
-    if (!error && started === getCatalogSession()) {
-      catalogChanged(started, 'food', [{ id: data.id, row: data }]);
-      load();
-    }
+    const { data, error } = await supabase.from('foods').insert(undoData.food).select(FOOD_COLUMNS).single();
+    if (started !== getCatalogSession()) return;
+    if (error) return showToast(t('No se pudo guardar el alimento. Intenta de nuevo.'));
+    catalogChanged(started, 'food', [{ id: data.id, row: data }]);
+    load();
   }
 
   // <lg: full-page replacement, unchanged from the existing behavior.

@@ -125,8 +125,16 @@ public enum Domain {
         row.number(key) ?? row.object("micros").number(key)
     }
 
+    public static func hasUsableTargetValues(_ row: Record) -> Bool {
+        let macros = ["kcal", "protein_g", "carbs_g", "fat_g"].compactMap { row.number($0) }
+        let micros = row.object("micros").values.compactMap(\.number)
+        let bounds = row.object("bounds").values.flatMap { [$0.object?.number("min"), $0.object?.number("max")].compactMap { $0 } }
+        let values = macros + micros + bounds
+        return !values.isEmpty && values.allSatisfy { $0.isFinite && $0 >= 0 }
+    }
+
     public static func resolveTarget(_ targets: [Record], _ day: String) -> Record? {
-        if let exact = targets.first(where: { $0.text("day") == day }) { return exact }
+        if let exact = targets.first(where: { $0.text("day") == day && hasUsableTargetValues($0) }) { return exact }
         guard let dow = Day.weekday(day) else { return nil }
         return targets.filter {
             $0.number("dow") == Double(dow) && !$0.text("valid_from").isEmpty && $0.text("valid_from") <= day
@@ -351,6 +359,18 @@ public enum Domain {
     public static func waterEntry(_ entry: Record, waterID: String) -> Bool {
         let foodID = entry.text("food_id")
         return !foodID.isEmpty && entry.text("recipe_id").isEmpty && (foodID == waterID || water(entry))
+    }
+
+    public static func lastWaterEntry(_ rows: [Record]) -> Record? {
+        let iso = Date.ISO8601FormatStyle()
+        let precise = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        return rows.map { row in
+            let value = row.text("created_at")
+            let timestamp = (try? precise.parse(value)) ?? (try? iso.parse(value)) ?? .distantPast
+            return (row: row, timestamp: timestamp)
+        }.max { a, b in
+            a.timestamp == b.timestamp ? a.row.text("id") < b.row.text("id") : a.timestamp < b.timestamp
+        }?.row
     }
 
     public static func kcalFromMacros(_ food: Record) -> Double {

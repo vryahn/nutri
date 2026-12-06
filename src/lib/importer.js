@@ -57,17 +57,19 @@ export function normName(str) {
 
 // Exact → unique prefix → unique substring. Ambiguous or no match = null: a
 // wrong food is never guessed (accuracy rule); the user resolves it.
-export function matchFood(name, foods) {
-  const n = normName(name);
-  if (!n) return null;
-  const norm = foods.map((f) => [normName(f.name), f]);
+function foodMatches(name, foods, normalize = normName) {
+  const n = normalize(name);
+  if (!n) return [];
+  const norm = foods.map((f) => [normalize(f.name), f]).filter(([fn]) => fn);
   const exact = norm.filter(([fn]) => fn === n);
-  if (exact.length) return exact.length === 1 ? exact[0][1] : null;
   const starts = norm.filter(([fn]) => fn.startsWith(n) || n.startsWith(fn));
-  if (starts.length === 1) return starts[0][1];
-  const inc = norm.filter(([fn]) => fn.includes(n) || n.includes(fn));
-  if (inc.length === 1) return inc[0][1];
-  return null;
+  const contains = norm.filter(([fn]) => fn.includes(n) || n.includes(fn));
+  return (exact.length ? exact : starts.length ? starts : contains).map(([, food]) => food);
+}
+
+export function matchFood(name, foods) {
+  const matches = foodMatches(name, foods);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function matchLabel(name, labels) {
@@ -227,7 +229,7 @@ export function bodyMetricsFromCSV(rows) {
 // unit if present, otherwise the last number on the line (amounts usually come
 // at the end); the rest is the name.
 export function parseIngredientLines(text, foods) {
-  return (text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((line) => {
+  return (text || '').split(/\r?\n/).filter((line) => line.trim()).map((line) => {
     const nums = [...line.matchAll(/([+-]?\d+(?:[.,]\d+)?)\s*(kg|ml|grs|gramos|gr|g|l)?\b/gi)];
     const pick = nums.find((m) => m[2]) || nums[nums.length - 1];
     const unit = pick?.[2]?.toLowerCase();
@@ -238,25 +240,27 @@ export function parseIngredientLines(text, foods) {
       || (prefix.trim() !== '' && /^\p{L}/u.test(suffix.trim())));
     const amount = !pick || partialNumber || unsupported ? null : nutritionNumber(pick[1]);
     const name = (pick ? prefix + ' ' + suffix : line).replace(/[,;:\t]+/g, ' ').replace(/\s+/g, ' ').trim();
-    const food = matchFood(name, foods);
+    const matches = foodMatches(name, foods, (value) => normName(value.replace(/[,;:\t]+/g, ' ')));
+    const food = matches.length === 1 ? matches[0] : null;
     const volume = unit === 'ml' || unit === 'l';
     const density = nutritionNumber(food?.density_g_ml);
     const grams = amount == null || (volume && !(density > 0)) ? null
       : nutritionNumber(volume ? round(amount * density * (unit === 'l' ? 1000 : 1), 1)
         : amount * (unit === 'kg' ? 1000 : 1));
     const warnings = [];
-    if (!food) warnings.push('sin alimento');
+    if (!food) warnings.push(matches.length > 1 ? 'ambiguo' : 'sin alimento');
     if (!(grams > 0)) warnings.push(volume && food && !(density > 0) ? 'sin densidad' : 'gramos');
-    return { name, grams, food, valid: !!(food && grams > 0), warnings };
+    return { line, name, grams, food, matches, valid: !!(food && grams > 0), warnings };
   });
 }
 
 // Catalog with the fields required by name matching and the live total in
 // Recipes (entries only need the id, but fetching everything costs the same with ~150 rows).
-export async function fetchFoodsForImport() {
-  const { data } = await supabase
+export async function fetchFoodsForImport({ rejectOnError = false } = {}) {
+  const { data, error } = await supabase
     .from('foods')
     .select('id, name, brand, kcal, protein_g, carbs_g, fat_g, micros, density_g_ml, portions')
     .order('name');
+  if (error && rejectOnError) throw error;
   return data || [];
 }

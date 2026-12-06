@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import {
-  todayISO, PHASE_GOALS, goalLabel, draftToRows, numOrNull,
+  todayISO, PHASE_GOALS, goalLabel, draftToRows, numOrNull, targetValueError,
   SODIUM_FLOOR_MG, SODIUM_CEILING_MG,
 } from '../lib/domain.js';
 import { t, useLang, getLang, locale } from '../lib/i18n.js';
@@ -58,6 +58,7 @@ export default function TargetsWizard({ onClose }) {
 
   const [snapshot, setSnapshot] = useState(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [conflicted, setConflicted] = useState(false);
 
   // Step 1
   const [goal, setGoal] = useState('');
@@ -198,7 +199,8 @@ export default function TargetsWizard({ onClose }) {
     } catch (error) {
       const code = error?.code;
       if (['PT409', '40001', '40P01'].includes(code)) {
-        setError(t('Los objetivos cambiaron. Cierra el asistente, vuelve a abrirlo y revisa las fechas.'));
+        setConflicted(true);
+        setError(t('Los objetivos cambiaron. Actualiza las fechas afectadas y revisa qué se reemplazará. Tu borrador se conserva.'));
       } else if (code === 'PT422') {
         setError(t('Confirma las fechas que se reemplazarán.'));
       } else if (code?.startsWith('22') || code === '23514') {
@@ -212,7 +214,9 @@ export default function TargetsWizard({ onClose }) {
   }
 
   const onSaveClick = () => {
-    if (overrides.some((o) => !o.day)) {
+    if (groups.some(({ values }) => targetValueError(values)) || overridePayloads.some((row) => targetValueError(row, true))) {
+      setError(t('Revisa los valores. Cada fecha específica necesita al menos un objetivo.'));
+    } else if (overrides.some((o) => !o.day)) {
       setError(t('Revisa las fechas y los valores de la fase y de las fechas específicas.'));
     } else if (new Set(overridePayloads.map((o) => o.day)).size !== overridePayloads.length) {
       setError(t('Hay fechas específicas repetidas.'));
@@ -221,6 +225,13 @@ export default function TargetsWizard({ onClose }) {
     } else {
       void doSave(false);
     }
+  };
+
+  const refresh = () => {
+    setSnapshot(null);
+    setConflicted(false);
+    setError('');
+    setLoadAttempt((n) => n + 1);
   };
 
   // ---- Per-step footer ----
@@ -244,7 +255,7 @@ export default function TargetsWizard({ onClose }) {
       ) : (
         <button
           onClick={onSaveClick}
-          disabled={busy || snapshot === null}
+          disabled={busy || conflicted || snapshot === null}
           className="flex-1 min-h-[46px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-60"
         >
           {busy ? t('Guardando…') : t('Guardar configuración')}
@@ -304,6 +315,11 @@ export default function TargetsWizard({ onClose }) {
               electro={electro} ceilings={ceilings} overridePayloads={overridePayloads}
               phaseConflict={phaseConflict}
             />
+          )}
+          {conflicted && (
+            <button type="button" onClick={refresh} className="min-h-[44px] px-3 rounded-xl border border-border text-accent">
+              {t('Actualizar fechas afectadas')}
+            </button>
           )}
           {error && <p role="alert" className="text-xs text-danger">{error}</p>}
           {snapshot === null && error && (

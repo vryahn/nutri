@@ -69,21 +69,34 @@ export function queueInsert(payload, row) {
 }
 
 /** Patches a row. Only an insert never attempted on the network can be rewritten. */
-export function queueUpdate(id, patch, row) {
+export function queueUpdate(id, patch, row, base) {
   // An edit after a move must stay behind it, including when the insert has
   // never reached the server. Only compact writes on the same side of the move.
   const move = ops.findLastIndex((o) => o.owner === owner && o.op === 'reorder'
     && o.payload.some((position) => position.id === id));
   const same = (o, i) => i > move && o.owner === owner && o.id === id;
-  const at = ops.findIndex(same);
+  const at = ops.findLastIndex(same);
   if (at >= 0 && ops[at].op === 'insert' && !ops[at].attempted && ops[at] !== sending) {
     const next = [...ops];
     next[at] = { ...next[at], payload: { ...next[at].payload, ...patch }, row };
     return enqueue(next);
   }
-  const patches = ops.filter((o, i) => same(o, i) && o !== sending && o.op === 'update').map((o) => o.payload);
-  const keep = ops.filter((o, i) => !same(o, i) || o === sending || (o.op === 'insert' && o.attempted));
-  return enqueue([...keep, { id, op: 'update', owner, payload: Object.assign({}, ...patches, patch), row }]);
+  if (!base) {
+    const legacy = (o, i) => same(o, i) && o !== sending && o.op === 'update' && !o.editId;
+    const patches = ops.filter(legacy).map((o) => o.payload);
+    return enqueue([...ops.filter((o, i) => !legacy(o, i)),
+      { id, op: 'update', owner, payload: Object.assign({}, ...patches, patch), row }]);
+  }
+  const prior = ops[at];
+  if (prior?.op === 'update' && !prior.attempted && prior !== sending
+    && prior.editId && prior.editId === base.edit_revision) {
+    const next = [...ops];
+    next[at] = { ...prior, payload: { ...prior.payload, ...patch }, row: { ...row, edit_revision: prior.editId } };
+    return enqueue(next);
+  }
+  const editId = crypto.randomUUID();
+  const expected = { grams: base.grams, meal_label_id: base.meal_label_id ?? null, edit_revision: base.edit_revision ?? null };
+  return enqueue([...ops, { id, op: 'update', owner, payload: patch, expected, editId, row: { ...row, edit_revision: editId } }]);
 }
 
 /** Deletes a row. Only an insert never attempted on the network can be dropped. */
@@ -149,6 +162,7 @@ export function applyOutbox(serverRows, day, queue = ops, uid) {
     } else if (o.op === 'delete') merged.delete(o.id);
     else if (o.op === 'insert' && o.row?.day === day && !deleting.has(o.id) && !merged.has(o.id)) {
       merged.set(o.id, { ...o.row, _pending: true });
+      if (o.payload.sort_order !== undefined) reordered = true;
     } else if (o.op === 'update' && o.row && merged.has(o.id)) {
       const prior = merged.get(o.id);
       merged.set(o.id, { ...prior, ...o.row, sort_order: prior.sort_order, ...o.payload, _pending: true });
@@ -163,12 +177,16 @@ export function applyOutbox(serverRows, day, queue = ops, uid) {
 // is the idempotent replay of an insert that already landed (= done), and the RLS/JWT
 // codes are transient because the session comes back after a refresh.
 const DONE = '23505';
+const CONFLICT = 'PT409';
 const TRANSIENT_CODES = new Set(['42501', 'PGRST301', 'PGRST302']);
 const PERMANENT_CODE = /^(?:[0-9A-Z]{5}|PGRST\d{3})$/;
 const isPermanent = (error) => PERMANENT_CODE.test(error.code || '') && !TRANSIENT_CODES.has(error.code);
 
 async function send(op) {
   if (op.op === 'insert') return supabase.from('entries').insert({ ...op.payload, owner: op.owner });
+  if (op.op === 'update' && op.editId) return supabase.rpc('edit_entry', {
+    p_id: op.id, p_edit_id: op.editId, p_expected: op.expected, p_changes: op.payload,
+  });
   if (op.op === 'update') return supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner);
   if (op.op === 'reorder') return supabase.rpc('reorder_entries', { p_day: op.day, p_changes: op.payload });
   if (op.op === 'delete-many') {
@@ -180,22 +198,26 @@ async function send(op) {
 
 // Advance the base before removing a confirmed move, a write it depends on, or
 // a later edit or deletion of a cached row. The diary may go offline before it refetches.
-function acknowledgePositions(op, remaining, changedDays) {
+function acknowledgePositions(op, remaining, changedDays, savedRow) {
   const laterMoves = remaining.filter((o) => o.op === 'reorder' && o.owner === op.owner);
   const day = op.day ?? op.row?.day ?? laterMoves.find((o) => o.baseRows.some((row) => row.id === op.id))?.day;
   const move = laterMoves.find((o) => o.day === day);
   const key = `entries:${day}`;
   const cached = cacheGet(key);
   const affectsCachedRow = (op.op === 'update' || op.op === 'delete') && cached?.some((row) => row.id === op.id);
-  if (op.op !== 'reorder' && !move && !affectsCachedRow) return remaining;
+  if (op.op !== 'reorder' && !move && !affectsCachedRow && !(cached && op.op === 'insert')) return remaining;
   const rows = new Map((cached ?? op.baseRows ?? move.baseRows).map((row) => [row.id, row]));
   if (op.op === 'reorder') applyPositions(rows, op.payload, false);
   else if (op.op === 'insert') {
     // A replayed insert may already be in the server snapshot, possibly edited.
-    if (!rows.has(op.id)) rows.set(op.id, { ...op.row, sort_order: op.payload.sort_order ?? 0 });
+    if (!rows.has(op.id)) {
+      const confirmed = { ...op.row, sort_order: op.payload.sort_order ?? 0 };
+      delete confirmed._pending;
+      rows.set(op.id, confirmed);
+    }
   } else if (op.op === 'update' && rows.has(op.id)) {
     const prior = rows.get(op.id);
-    const confirmed = { ...prior, ...op.row, sort_order: prior.sort_order, ...op.payload };
+    const confirmed = savedRow ?? { ...prior, ...op.row, sort_order: prior.sort_order, ...op.payload };
     delete confirmed._pending;
     rows.set(op.id, confirmed);
   } else if (op.op === 'delete') rows.delete(op.id);
@@ -210,6 +232,7 @@ function acknowledgePositions(op, remaining, changedDays) {
 async function drain() {
   let synced = 0;
   let dropped = 0;
+  let conflicted = 0;
   let stopped = false;
   let storageError = false;
   let failedBatches = 0;
@@ -228,16 +251,16 @@ async function drain() {
         break;
       }
     }
-    let error;
+    let error, data;
     sending = op;
     try {
-      ({ error } = await send(op));
+      ({ error, data } = await send(op));
     } catch (e) {
       error = e; // network failure: no SQLSTATE, therefore transient
     }
     sending = null;
     const failed = error && !(op.op === 'insert' && error.code === DONE);
-    if (failed && !isPermanent(error)) { stopped = true; break; }
+    if (failed && (!isPermanent(error) || (op.editId && error.code === 'PGRST202'))) { stopped = true; break; }
     let remaining = ops.filter((queued) => queued !== op);
     const batch = op.op === 'delete-many';
     if (batch && !failed) {
@@ -249,15 +272,16 @@ async function drain() {
       remaining = remaining.filter((queued) => queued.owner !== started || queued.id !== op.id);
     }
     const removed = ops.length - remaining.length;
-    if (!failed && started === owner) remaining = acknowledgePositions(op, remaining, changedDays);
+    if (!failed && started === owner) remaining = acknowledgePositions(op, remaining, changedDays, op.editId ? data : null);
     if (!write(remaining)) { storageError = true; break; }
     if (batch && failed) failedBatches++;
     else if (batch) deletedDays.push({ day: op.day, ids: op.ids });
+    else if (failed && op.editId && error.code === CONFLICT) conflicted++;
     else if (failed) dropped += removed;
     else synced++;
   }
-  if (started === owner && (synced || dropped || failedBatches || deletedDays.length || storageError)) {
-    emit({ synced, dropped, ...(changedDays.size ? { changedDays } : {}), ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}), ...(storageError ? { storageError } : {}) });
+  if (started === owner && (synced || dropped || conflicted || failedBatches || deletedDays.length || storageError)) {
+    emit({ synced, dropped, ...(conflicted ? { conflicted } : {}), ...(changedDays.size ? { changedDays } : {}), ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}), ...(storageError ? { storageError } : {}) });
   }
   return started === owner && (stopped || storageError);
 }

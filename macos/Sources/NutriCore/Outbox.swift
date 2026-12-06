@@ -9,6 +9,7 @@ public struct EntryOperation: Codable, Equatable, Identifiable, Sendable {
     public var payload: Record
     public var row: Record?
     public var clearedIDs: [String]?
+    public var expectedEdit: Record?
     public var attempted: Bool
 
     public init(owner: String, entryID: String, kind: Kind, payload: Record, row: Record?) {
@@ -22,6 +23,17 @@ public struct EntryOperation: Codable, Equatable, Identifiable, Sendable {
     }
 
     fileprivate var orderChanges: [Record] { payload.array("changes").compactMap(\.object) }
+
+    private var editRevision: JSONValue { .string(id.uuidString.lowercased()) }
+
+    public var editRequest: Record? {
+        expectedEdit.map { ["p_id": .string(entryID), "p_edit_id": editRevision,
+                            "p_expected": .object($0), "p_changes": .object(payload)] }
+    }
+
+    fileprivate mutating func setEditRow(_ row: Record) {
+        self.row = expectedEdit == nil ? row : row.merging(["edit_revision": editRevision]) { _, new in new }
+    }
 
     public var orderRequest: Record {
         ["p_day": .string(payload.text("day")), "p_changes": .array(orderChanges.map { change in
@@ -61,21 +73,30 @@ public struct EntryOutbox {
 
     public mutating func insert(_ payload: Record, row: Record) throws {
         let id = payload.text("id")
-        guard UUID(uuidString: id) != nil, !operations.contains(where: { $0.entryID == id }) else {
+        let prior = operations.last { $0.entryID == id }
+        guard UUID(uuidString: id) != nil, prior == nil || prior?.kind == .delete else {
             throw NutriError("Identificador de registro inválido o repetido.")
         }
         try persist(operations + [EntryOperation(owner: owner, entryID: id, kind: .insert, payload: payload, row: row)])
     }
 
-    public mutating func update(_ id: String, patch: Record, row: Record) throws {
+    public mutating func update(_ id: String, patch: Record, row: Record, base: Record? = nil) throws {
         var next = operations
         // Merge only if a later reorder will not overwrite the edit.
         if let last = next.lastIndex(where: { $0.entryID == id || $0.orderChanges.contains { $0.text("id") == id } }),
-           next[last].kind == .insert || next[last].kind == .update, !next[last].attempted {
+           !next[last].attempted,
+           next[last].kind == .insert || (next[last].kind == .update && (base == nil
+              ? next[last].expectedEdit == nil : next[last].expectedEdit != nil && next[last].row?["edit_revision"] == base?["edit_revision"])) {
             next[last].payload.merge(patch) { _, new in new }
-            next[last].row = row
+            next[last].setEditRow(row)
         } else {
-            next.append(EntryOperation(owner: owner, entryID: id, kind: .update, payload: patch, row: row))
+            var edit = EntryOperation(owner: owner, entryID: id, kind: .update, payload: patch, row: row)
+            if let base {
+                edit.expectedEdit = ["grams": base["grams"] ?? .null, "meal_label_id": base["meal_label_id"] ?? .null,
+                                     "edit_revision": base["edit_revision"] ?? .null]
+                edit.setEditRow(row)
+            }
+            next.append(edit)
         }
         try persist(next)
     }

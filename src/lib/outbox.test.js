@@ -35,6 +35,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', {
     getItem: (key) => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value),
+    removeItem: (key) => storage.delete(key),
   });
 });
 
@@ -45,6 +46,7 @@ async function fresh() {
   responder = () => ({ error: null });
   vi.resetModules();
   const outbox = await import('./outbox.js');
+  (await import('./cache.js')).setCacheOwner('fixture-user');
   outbox.setOutboxOwner('fixture-user');
   return outbox;
 }
@@ -53,6 +55,49 @@ const row = (id, day = '2026-09-05') => ({ id, day, grams: 100, kcal: 50 });
 
 describe('outbox queue', () => {
   beforeEach(() => { calls.length = 0; });
+
+  it('replays the same edit revision after reload and chains a later local edit', async () => {
+    const ob = await fresh();
+    const day = todayISO();
+    const original = { ...row('a', day), grams: 100, meal_label_id: null };
+    (await import('./cache.js')).cacheSet(`entries:${day}`, [original], { immediate: true });
+    responder = () => ({ error: new TypeError('lost response') });
+    ob.queueUpdate('a', { grams: 175 }, { ...original, grams: 175 }, original);
+    await ob.flushOutbox();
+    const first = ob.outboxOps()[0];
+    const projected = ob.applyOutbox([original], day)[0];
+    ob.queueUpdate('a', { grams: 190 }, { ...projected, grams: 190 }, projected);
+    await ob.flushOutbox();
+
+    const reloaded = await fresh();
+    responder = ({ op, payload }) => {
+      expect(op).toBe('edit_entry');
+      return { data: { ...original, ...payload.p_changes, edit_revision: payload.p_edit_id }, error: null };
+    };
+    await reloaded.flushOutbox();
+    expect(calls).toHaveLength(2);
+    expect(calls[0].payload).toMatchObject({ p_edit_id: first.editId, p_expected: { grams: 100, edit_revision: null }, p_changes: { grams: 175 } });
+    expect(calls[1].payload).toMatchObject({ p_expected: { grams: 175, edit_revision: first.editId }, p_changes: { grams: 190 } });
+    expect(reloaded.cachedEntryDay(day, 'fixture-user')[0]).toMatchObject({ grams: 190, edit_revision: calls[1].payload.p_edit_id });
+    expect(reloaded.outboxOps()).toHaveLength(0);
+  });
+
+  it('reports a stale editor without retrying or acknowledging its optimistic value', async () => {
+    const ob = await fresh();
+    const day = todayISO();
+    const original = row('a', day);
+    const confirmed = { ...original, grams: 175, edit_revision: 'confirmed' };
+    (await import('./cache.js')).cacheSet(`entries:${day}`, [confirmed], { immediate: true });
+    const summaries = [];
+    ob.onOutbox((summary) => summaries.push(summary));
+    responder = () => ({ error: { code: 'PT409' } });
+    ob.queueUpdate('a', { grams: 160 }, { ...original, grams: 160 }, original);
+    await ob.flushOutbox();
+    expect(summaries.at(-1)).toMatchObject({ conflicted: 1, dropped: 0 });
+    expect(calls).toHaveLength(1);
+    expect(ob.cachedEntryDay(day, 'fixture-user')).toEqual([confirmed]);
+    expect(ob.outboxOps()).toHaveLength(0);
+  });
 
   it('keeps delete after an attempted insert whose network response was lost', async () => {
     const ob = await fresh();
@@ -319,6 +364,7 @@ describe('outbox flush', () => {
     vi.stubGlobal('localStorage', {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
+    removeItem: (key) => storage.delete(key),
     });
     try {
       const ob = await fresh();
@@ -360,6 +406,7 @@ describe('outbox flush', () => {
     vi.stubGlobal('localStorage', {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
+    removeItem: (key) => storage.delete(key),
     });
     try {
       const ob = await fresh();

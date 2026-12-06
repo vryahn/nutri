@@ -307,10 +307,14 @@ struct NutriChecks {
         try require(untouched.operations.isEmpty && restarted.operations.count == 2, "UID-specific persistence")
         try require(restarted.operations[0].payload.number("grams") == 150 && restarted.operations[0].attempted, "Attempted insert immutable")
         try require(restarted.operations[1].payload.number("grams") == 225, "Later edit survives restart")
+        try require(restarted.operations[1].editRequest == nil, "Legacy updates retain their original request format")
         try restarted.finish(sent)
         try require(restarted.overlay([], day: day).first?.number("grams") == 225, "Offline acknowledged-insert and pending edit remains visible")
         try restarted.delete(entry, row: updated)
         try require(restarted.overlay([updated], day: day).isEmpty, "Local delete removes cached row")
+        try restarted.insert(updated, row: updated)
+        try require(restarted.operations.suffix(2).map(\.kind) == [.delete, .insert]
+                    && restarted.overlay([updated], day: day).first?.text("id") == entry, "Undo restores the same UUID after a pending deletion")
         let second = UUID().uuidString
         let unsent: Record = ["id": .string(second), "day": .string(day)]
         try restarted.insert(unsent, row: unsent)
@@ -407,6 +411,26 @@ struct NutriChecks {
         try require(q2.operations.count == 3 && q2.operations[0].payload.number("grams") == 12 && q2.operations[2].payload.number("grams") == 13,
                     "Update after attempted op appends")
         _ = sentA
+        let guardedDirectory = root.appendingPathComponent("guarded")
+        var guarded = try EntryOutbox(directory: guardedDirectory, owner: owner)
+        try guarded.update(entry, patch: ["grams": .number(225)], row: updated, base: original)
+        guard let firstEdit = try guarded.begin(), let firstRequest = firstEdit.editRequest,
+              let pending = guarded.overlay([original], day: day).first else { throw CheckError.failure("Queue lost guarded edit.") }
+        let followUp = pending.merging(["grams": .number(250)]) { _, new in new }
+        try guarded.update(entry, patch: ["grams": .number(250)], row: followUp, base: pending)
+        guarded = try EntryOutbox(directory: guardedDirectory, owner: owner)
+        let followUpExpected = guarded.operations.last?.editRequest?.object("p_expected")
+        try require(guarded.operations.first?.editRequest == firstRequest
+                    && firstRequest.object("p_expected").number("grams") == 150
+                    && followUpExpected?.number("grams") == 225
+                    && followUpExpected?.text("edit_revision") == firstRequest.text("p_edit_id"),
+                    "A lost edit response replays the same revision and keeps the later edit distinct")
+        let water: [Record] = [
+            ["id": .string("pending"), "created_at": .string("2026-12-05T17:00:00.003Z"), "grams": .number(175)],
+            ["id": .string("prior"), "created_at": .string("2026-12-05T17:00:00.002999+00:00"), "grams": .number(250)],
+            ["id": .string("imported"), "created_at": .string("2026-12-05T08:00:00-06:00"), "grams": .number(373)],
+        ]
+        try require(Domain.lastWaterEntry(water)?.number("grams") == 175, "Latest water follows real chronology, independent of diary order")
         let cacheA = try AccountCache(root: root, owner: owner)
         let cacheB = try AccountCache(root: root, owner: other)
         let key = AccountCache.key("entry_nutrients", ["day": "eq." + day])

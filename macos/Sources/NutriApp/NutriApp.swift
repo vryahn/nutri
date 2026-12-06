@@ -170,6 +170,7 @@ struct RootView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var module: Module
     @State private var settings: AccountSheet?
+    @State private var confirmExit = false
     @State private var menu: Popup?
     @State private var moduleModalVisible = false
     @State private var actions: [NutriSectionAction] = []
@@ -223,6 +224,12 @@ struct RootView: View {
         .background { palette.bg.ignoresSafeArea() }
         .nutriKeyboardDismissal(store.tr("Listo"), isActive: showsRootPresentation)
         .nutriErrorAlert(store, isActive: showsRootPresentation)
+        .confirmationDialog(store.tr("Hay cambios pendientes de sincronizar"), isPresented: $confirmExit, titleVisibility: .visible) {
+            Button(store.tr("Cerrar sesión"), role: .destructive, action: finishSignOut)
+            Button(store.tr("Cancelar"), role: .cancel) {}
+        } message: {
+            Text(store.tr(store.anonymous || store.demoActive ? "Si sales de la demo, no podrás recuperar los cambios pendientes." : "Los cambios pendientes se sincronizarán al volver a esta cuenta."))
+        }
         .onReceive(NotificationCenter.default.publisher(for: .nutriSettings)) { _ in openSettings(.config) }
         .onReceive(NotificationCenter.default.publisher(for: .nutriModule)) { notification in
             if let selected = notification.object as? Module { select(selected) }
@@ -619,7 +626,7 @@ struct RootView: View {
         case .foods: FoodsView()
         case .recipes: RecipesView()
         case .targets: TargetsView()
-        case .dashboard: DashboardView()
+        case .dashboard: DashboardView(owner: store.owner).id(store.owner)
         case .body: BodyView()
         }
     }
@@ -762,6 +769,11 @@ struct RootView: View {
 
     private func signOut() {
         menu = nil
+        if store.pending > 0 || !store.bodyPhotoOperations.isEmpty { confirmExit = true }
+        else { finishSignOut() }
+    }
+
+    private func finishSignOut() {
         Task {
             do { try await store.signOut() }
             catch { store.report(error) }
@@ -1113,7 +1125,7 @@ private struct PhoneProgressSections: View {
             if section == .body {
                 BodyView().environment(\.nutriSectionActionsHandler, bodyActions)
             } else {
-                DashboardView()
+                DashboardView(owner: store.owner).id(store.owner)
             }
         }
     }

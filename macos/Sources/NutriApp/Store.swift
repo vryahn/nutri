@@ -648,11 +648,26 @@ final class Store: ObservableObject {
     }
 
     private func journalRecipeMutation(_ name: String, body: Record, result: JSONValue) {
-        guard name == "save_recipe_atomic", let id = result.string else { return }
-        let row: Record = ["id": .string(id), "name": .string(cleanText(body.text("p_name"))),
-                           "portions": body["p_portions"] ?? .array([])]
-        rememberJournalCatalog(journalCatalog.applying([row], toRecipes: true, deleting: false))
-        refreshJournalCatalog(restart: true)
+        switch name {
+        case "save_recipe_atomic", "save_recipe_checked":
+            guard let id = result.string else { return }
+            let row: Record = ["id": .string(id), "name": .string(cleanText(body.text("p_name"))),
+                               "portions": body["p_portions"] ?? .array([])]
+            journalMutation("POST", "recipes", body: nil, rows: [row])
+            let foods = body.array("p_new_foods").compactMap(\.object)
+            if !foods.isEmpty { journalMutation("POST", "foods", body: nil, rows: foods) }
+        case "delete_recipe_with_snapshot":
+            if let deleted = result.object?["recipe"]?.object {
+                journalMutation("DELETE", "recipes", body: nil, rows: [deleted])
+            }
+        case "restore_recipe":
+            if let id = result.string,
+               let snapshot = try? JSONDecoder().decode(Record.self, from: Data(body.text("p_snapshot").utf8)),
+               let recipe = snapshot["recipe"]?.object, recipe.text("id") == id {
+                journalMutation("POST", "recipes", body: nil, rows: [recipe])
+            }
+        default: break
+        }
     }
 
     func refreshJournalCatalog(restart: Bool = false) {
@@ -734,9 +749,9 @@ final class Store: ObservableObject {
         flush()
     }
 
-    func editEntry(_ id: String, patch: Record, row: Record) throws {
+    func editEntry(_ id: String, patch: Record, row: Record, base: Record) throws {
         guard outbox != nil else { throw NutriError("La cola local no está disponible.") }
-        try outbox?.update(id, patch: patch, row: row)
+        try outbox?.update(id, patch: patch, row: row, base: base)
         changedEntries()
         flush()
     }
@@ -748,11 +763,19 @@ final class Store: ObservableObject {
         flush()
     }
 
-    func removeEntry(_ id: String, row: Record? = nil) throws {
+    func removeEntry(_ row: Record) throws {
         guard outbox != nil else { throw NutriError("La cola local no está disponible.") }
-        try outbox?.delete(id, row: row)
+        try outbox?.delete(row.text("id"), row: row)
         changedEntries()
         flush()
+        let account = identity
+        undo(tr("Registro borrado")) {
+            guard self.identity == account else { throw CancellationError() }
+            let fields = ["id", "day", "grams", "meal_label_id", "food_id", "recipe_id", "created_at", "edit_revision"]
+            var payload = row.filter { fields.contains($0.key) }
+            payload["sort_order"] = .number(row.number("sort_order") ?? 0)
+            try self.addEntry(payload, row: row.merging(payload) { _, restored in restored })
+        }
     }
 
     func clearFoodEntries(_ ids: [String], day: String) throws {
@@ -792,7 +815,7 @@ final class Store: ObservableObject {
         drainTask = Task { await drain(uid, current: current) }
     }
 
-    private func acknowledge(_ operation: EntryOperation) throws {
+    private func acknowledge(_ operation: EntryOperation, savedRow: Record? = nil) throws {
         if operation.kind == .reorder {
             let day = operation.payload.text("day")
             let key = AccountCache.key("entry_nutrients", Self.entriesQuery(day))
@@ -809,7 +832,7 @@ final class Store: ObservableObject {
             dayCacheVersion[key, default: 0] += 1
             return
         }
-        guard let row = operation.row, !row.text("day").isEmpty else { return }
+        guard let row = savedRow ?? operation.row, !row.text("day").isEmpty else { return }
         let day = row.text("day")
         let key = AccountCache.key("entry_nutrients", Self.entriesQuery(day))
         var rows = cache?.read(key) ?? []
@@ -832,6 +855,7 @@ final class Store: ObservableObject {
             guard let operation = candidate else { return }
             do {
                 let query = ["id": "eq." + operation.entryID]
+                var savedRow: Record?
                 switch operation.kind {
                 case .clearDay: try await applyDayDeletion(operation, owner: uid)
                 case .reorder: _ = try await rpc("reorder_entries", operation.orderRequest)
@@ -845,7 +869,9 @@ final class Store: ObservableObject {
                             $0.text("id") == operation.entryID
                         }) else { throw error }
                     }
-                case .update: _ = try await update("entries", query, operation.payload)
+                case .update:
+                    if let request = operation.editRequest { savedRow = try await rpc("edit_entry", request).object }
+                    else { _ = try await update("entries", query, operation.payload) }
                 case .delete:
                     do { _ = try await delete("entries", query) }
                     catch let error as NutriError where error.code == "PGRST116" {
@@ -857,17 +883,22 @@ final class Store: ObservableObject {
                     }
                 }
                 guard identity == current, !Task.isCancelled else { return }
-                try acknowledge(operation)
+                try acknowledge(operation, savedRow: savedRow)
                 try outbox?.finish(operation)
                 drainFailures = 0
                 changedEntries()
             } catch {
                 guard identity == current, !Task.isCancelled else { return }
-                if (error as? NutriError)?.permanentWriteFailure == true {
+                let waitingForEditRPC = operation.editRequest != nil && (error as? NutriError)?.code == "PGRST202"
+                if (error as? NutriError)?.permanentWriteFailure == true && !waitingForEditRPC {
                     do { try outbox?.finish(operation, discardDependents: operation.kind == .insert, applied: false) }
                     catch { report(error); return }
                     changedEntries()
-                    report(error, as: operation.kind == .clearDay ? "Error al borrar." : "No se pudo guardar un registro — se descartó.")
+                    if (error as? NutriError)?.code == "PT409" && operation.editRequest != nil {
+                        toast(tr("El registro cambió mientras lo editabas. Ábrelo de nuevo para guardar tu cambio."))
+                    } else {
+                        report(error, as: operation.kind == .clearDay ? "Error al borrar." : "No se pudo guardar un registro — se descartó.")
+                    }
                     continue
                 }
                 if error is URLError { offline = true }

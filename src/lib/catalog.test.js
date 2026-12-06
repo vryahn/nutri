@@ -48,6 +48,7 @@ async function fresh(storage = fakeStorage()) {
   globalThis.localStorage = storage;
   vi.resetModules();
   const cache = await import('./cache.js');
+  cache.setCacheOwner('a');
   const catalog = await import('./catalog.js');
   return { cache, catalog };
 }
@@ -173,6 +174,24 @@ describe('catalog snapshots', () => {
 });
 
 describe('cache persistence', () => {
+  it('keeps an old request and an offline cold start out of a different account', async () => {
+    const { cache } = await fresh();
+    const first = cache.getSessionCache();
+    first.cacheSet('labels', [{ name: 'A only' }], { immediate: true });
+    vi.resetModules();
+    const next = await import('./cache.js');
+    next.setCacheOwner('b');
+    expect(next.cacheGet('labels')).toBeUndefined();
+    cache.setCacheOwner('b');
+    first.cacheSet('labels', [{ name: 'late A' }], { immediate: true });
+    expect(cache.cacheGet('labels')).toBeUndefined();
+    cache.cacheSet('labels', [{ name: 'B only' }], { immediate: true });
+    vi.resetModules();
+    const reloaded = await import('./cache.js');
+    reloaded.setCacheOwner('b');
+    expect(reloaded.cacheGet('labels')).toEqual([{ name: 'B only' }]);
+  });
+
   it('survives a reload for the keys a cold offline start needs', async () => {
     const { cache } = await fresh();
     cache.cacheSet('foods', FOODS);
@@ -180,6 +199,7 @@ describe('cache persistence', () => {
     await new Promise((r) => setTimeout(r, 5)); // the write is batched to the next tick
     vi.resetModules();
     const reloaded = await import('./cache.js');
+    reloaded.setCacheOwner('a');
     expect(reloaded.cacheGet('foods')).toHaveLength(3);
     expect(reloaded.cacheGet('labels')).toEqual([{ id: 'l1' }]);
   });
@@ -192,6 +212,7 @@ describe('cache persistence', () => {
     await new Promise((r) => setTimeout(r, 5));
     vi.resetModules();
     const reloaded = await import('./cache.js');
+    reloaded.setCacheOwner('a');
     expect(reloaded.cacheGet('dash:2026-01-01:2026-12-31')).toBeUndefined();
     expect(reloaded.cacheGet('entries:2020-01-01')).toBeUndefined();
     expect(reloaded.cacheGet('foods')).toHaveLength(3);
@@ -204,6 +225,7 @@ describe('cache persistence', () => {
     cache.cacheClear();
     vi.resetModules();
     const reloaded = await import('./cache.js');
+    reloaded.setCacheOwner('a');
     expect(reloaded.cacheGet('foods')).toBeUndefined();
   });
 

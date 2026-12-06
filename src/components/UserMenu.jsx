@@ -28,7 +28,7 @@ export function Avatar({ url, size = 34, className = '' }) {
 // The dropdown is `absolute` (like MoreOptions): inside the .glass header a
 // `fixed` backdrop would anchor to the header, not the screen. The sheets ARE
 // full-screen, so they render through a portal to <body> — outside that ancestor.
-export default function UserMenu({ placement = 'bottom', className, showLabel = false }) {
+export default function UserMenu({ onSignOut, placement = 'bottom', className, showLabel = false }) {
   useLang();
   const navigate = useNavigate();
   const profile = useProfile();
@@ -109,7 +109,7 @@ export default function UserMenu({ placement = 'bottom', className, showLabel = 
           <MenuItem icon={Wand2} label={t('Asistente de metas')} onClick={() => openSheet('wizard')} />
           <MenuItem icon={Bot} label={t('Conectar agente de IA')} onClick={() => { setOpen(false); navigate('/agentes'); }} />
           <div className="h-px bg-border mx-1 my-1" />
-          <MenuItem icon={LogOut} label={t('Cerrar sesión')} danger onClick={() => supabase.auth.signOut()} />
+          <MenuItem icon={LogOut} label={t('Cerrar sesión')} danger onClick={() => { setOpen(false); onSignOut(); }} />
         </div>
       )}
 

@@ -1,5 +1,5 @@
 // Gemini client and helpers shared between Foods.jsx and Recipes.jsx ("Datos con IA").
-import { MICROS } from './domain.js';
+import { MICROS, microCoverage } from './domain.js';
 import { getLang } from './i18n.js';
 import { supabase, isDemo } from './supabase.js';
 
@@ -471,7 +471,9 @@ const ASK_MAX_RANGE_DAYS = 92;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function isValidISODate(s) {
-  return typeof s === 'string' && ISO_DATE_RE.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00`));
+  if (typeof s !== 'string' || !ISO_DATE_RE.test(s)) return false;
+  const date = new Date(s);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === s;
 }
 
 function addDaysISOLocal(iso, delta) {
@@ -489,10 +491,11 @@ export function sanitizeAskPlan(plan, todayStr, validNutrients) {
     dateTo = todayStr;
     dateFrom = addDaysISOLocal(todayStr, -29);
   }
-  if (dateTo > todayStr) dateTo = todayStr;
   if (dateFrom > dateTo) [dateFrom, dateTo] = [dateTo, dateFrom];
+  if (dateFrom > todayStr) dateFrom = todayStr;
+  if (dateTo > todayStr) dateTo = todayStr;
   let clamped = false;
-  const spanDays = Math.round((Date.parse(`${dateTo}T00:00:00`) - Date.parse(`${dateFrom}T00:00:00`)) / 86400000) + 1;
+  const spanDays = (Date.parse(dateTo) - Date.parse(dateFrom)) / 86400000 + 1;
   if (spanDays > ASK_MAX_RANGE_DAYS) {
     dateFrom = addDaysISOLocal(dateTo, -91);
     clamped = true;
@@ -538,11 +541,13 @@ function roundTo1(v) {
   return Math.round(Number(v) * 10) / 10;
 }
 
+const ASK_MACROS = new Set(ASK_DEFAULT_NUTRIENTS);
+
 // kcal/protein_g/carbs_g/fat_g live in flat fields of the row (daily_totals
 // / targets); the remaining nutrients live in its `micros` jsonb.
 function nutrientValue(row, key) {
   if (row == null) return null;
-  if (key === 'kcal' || key === 'protein_g' || key === 'carbs_g' || key === 'fat_g') return row[key] ?? null;
+  if (ASK_MACROS.has(key)) return row[key] ?? null;
   return row.micros?.[key] ?? null;
 }
 
@@ -552,17 +557,25 @@ const ASK_ENTRIES_LIMIT = 400;
 // daily_totals rows for the range; `targetByDay` = { day: targetOrResolvedRow
 // | null } (resolveTarget already applied by the caller); `entries` =
 // entry_nutrients rows for the range, or null if need_detail was false.
-export function formatAskContext({ days, targetByDay, entries, nutrients }) {
+export function formatAskContext({ days, targetByDay, entries, nutrients, plan }) {
   const sortedDays = [...(days || [])].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
-  const nutrientRow = (day, row) => [day, ...nutrients.map((k) => { const v = nutrientValue(row, k); return v == null ? '' : roundTo1(v); })].map(csvCell).join(',');
+  const micros = nutrients.filter((k) => !ASK_MACROS.has(k));
+  const coverageColumns = micros.map((k) => `${k}_coverage`);
+  const coverageValues = (row) => micros.map((k) => microCoverage(row, k));
+  const values = (row, keys) => keys.map((k) => {
+    const value = nutrientValue(row, k);
+    return value != null && ASK_MACROS.has(k) ? roundTo1(value) : value;
+  });
+  const csv = (row) => row.map(csvCell).join(',');
 
   const lines = [
-    '# Totales diarios (unidades: kcal, g o mg segun la clave)',
-    ['day', ...nutrients].map(csvCell).join(','),
-    ...sortedDays.map((d) => nutrientRow(d.day, d)),
-    '# Objetivo del día (mismas columnas; vacío si no hay)',
-    ['day', ...nutrients].map(csvCell).join(','),
-    ...sortedDays.map((d) => nutrientRow(d.day, targetByDay?.[d.day] ?? null)),
+    ...(plan ? [`# Rango consultado: ${plan.date_from} a ${plan.date_to}`] : []),
+    '# Totales diarios (unidades indicadas en las claves)',
+    csv(['day', ...nutrients, ...coverageColumns]),
+    ...sortedDays.map((d) => csv([d.day, ...values(d, nutrients), ...coverageValues(d)])),
+    '# Objetivo del día (vacío si no hay)',
+    csv(['day', ...nutrients]),
+    ...sortedDays.map((d) => csv([d.day, ...values(targetByDay?.[d.day], nutrients)])),
   ];
 
   if (entries != null) {
@@ -573,10 +586,9 @@ export function formatAskContext({ days, targetByDay, entries, nutrients }) {
     // Extra columns = the question's nutrients: without them the answer cannot
     // attribute a micro (e.g. sodium) to specific foods.
     const extra = nutrients.filter((k) => k !== 'kcal');
-    lines.push('# Alimentos', ['day', 'item', 'grams', 'kcal', ...extra].map(csvCell).join(','));
+    lines.push('# Alimentos', csv(['day', 'item', 'grams', 'kcal', ...extra, ...coverageColumns]));
     for (const r of rows) {
-      const vals = extra.map((k) => { const v = nutrientValue(r, k); return v == null ? '' : roundTo1(v); });
-      lines.push([r.day, r.item, roundTo1(r.grams), roundTo1(r.kcal), ...vals].map(csvCell).join(','));
+      lines.push(csv([r.day, r.item, roundTo1(r.grams), roundTo1(r.kcal), ...values(r, extra), ...coverageValues(r)]));
     }
     if (total > ASK_ENTRIES_LIMIT) lines.push(`(recortado a ${ASK_ENTRIES_LIMIT} alimentos de ${total})`);
   }
@@ -588,7 +600,7 @@ const ASK_ANSWER_SCHEMA = { type: 'OBJECT', properties: { answer: { type: 'STRIN
 
 function askAnswerPrompt(lang) {
   const idioma = lang === 'en' ? 'inglés' : 'español';
-  return `Eres el asistente de datos de una app de registro nutricional personal. Responde la pregunta usando EXCLUSIVAMENTE las cifras del contexto; nunca inventes ni extrapoles valores. Cita días y alimentos concretos (ej. "El 12 jul: 2,890 mg de sodio, principalmente Chilaquiles 320 g"). Describe los datos, no prescribas ni des consejo médico. Responde en ${idioma}, conciso, en texto plano sin markdown.`;
+  return `Eres el asistente de datos de una app de registro nutricional personal. Usa exclusivamente las cifras del contexto y cita sus fechas y alimentos cuando consten. Indica el rango realmente consultado si difiere de la pregunta. Cada columna de cobertura corresponde a un nutriente: complete indica un valor completo de lo registrado, partial una cantidad observada incompleta y unknown un valor desconocido. Identifica explícitamente las cantidades parciales y no las uses para afirmar totales completos ni cumplimiento. Celdas vacías, días ausentes y entradas omitidas no equivalen a cero. No extrapoles ni prescribas. Responde en ${idioma}, conciso y en texto plano sin markdown.`;
 }
 
 // Step 3 of the RAG: generates the natural-language answer from the

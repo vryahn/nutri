@@ -57,6 +57,7 @@ private struct PhaseDraft: Identifiable {
     let kind: Kind
     let original: String?
     let recordID: String
+    let baseline: [Record]
     var date: Date
     var label: String
     var description: String
@@ -66,6 +67,7 @@ private struct PhaseDraft: Identifiable {
 
     init(kind: Kind, date: String, rows: [Record] = []) {
         self.kind = kind
+        self.baseline = rows
         self.date = isoDate(date) ?? Date()
         original = kind == .new ? nil : date
         let first = rows.first ?? [:]
@@ -599,9 +601,9 @@ struct TargetsView: View {
         loading = true
         defer { if token == loadRequest { loading = false } }
         do {
-            let received = try await store.read("targets", targetsQuery)
+            let received = try await store.rpc("target_edit_rows")
             guard !Task.isCancelled, token == loadRequest else { return }
-            rows = received
+            rows = received.array?.compactMap(\.object) ?? []
             didLoad = true
             errorText = ""
         } catch {
@@ -615,6 +617,9 @@ struct TargetsView: View {
     private func friendly<T>(_ dup: String, _ work: () async throws -> T) async throws -> T {
         do { return try await work() }
         catch let error as NutriError where error.code == "23505" { throw FeatureError(store.tr(dup)) }
+        catch let error as NutriError where error.code == "PT409" {
+            throw FeatureError(store.tr("Los objetivos cambiaron en otra sesión. Tu borrador sigue abierto. Actualiza la lista para revisar los cambios."))
+        }
     }
 
     private func save(_ input: PhaseDraft, newVersion: Bool) async throws {
@@ -624,11 +629,12 @@ struct TargetsView: View {
             var record = try input.weekdays[0].encoded()
             record["day"] = .string(key)
             record["label"] = optionalText(input.label)
-            if input.recordID.isEmpty {
-                record["owner"] = .string(owner)
-                _ = try await friendly("Ya existe una fecha específica para ese día.") { try await store.insert("targets", record) }
-            } else {
-                _ = try await friendly("Ya existe una fecha específica para ese día.") { try await store.update("targets", ["id": "eq.\(input.recordID)"], record) }
+            guard Domain.hasUsableTargetValues(record) else { throw FeatureError("Añade un objetivo o límite para esta fecha.") }
+            _ = try await friendly("Ya existe una fecha específica para ese día.") {
+                try await store.rpc("save_target_override_checked", [
+                    "p_row": .object(record),
+                    "p_expected": input.baseline.first.map { .object($0.filter { ["id", "_revision"].contains($0.key) }) } ?? .null
+                ])
             }
         } else if input.kind == .history, let original = input.original {
             _ = try await store.update("targets", phaseFilter(original), ["goal": optionalText(input.goal)])
@@ -640,16 +646,16 @@ struct TargetsView: View {
             }
             let validFrom = input.kind == .current && !newVersion ? (input.original ?? key) : key
             let payload = try phasePayload(input, owner: owner, validFrom: validFrom)
-            if input.kind == .current && !newVersion {
-                _ = try await friendly("No se pudo corregir la fase.") { try await store.upsert("targets", payload, onConflict: "owner,dow,valid_from") }
-            } else if let original = input.original, !newVersion {
-                _ = try await friendly("No se pudo guardar la fase.") { try await store.rpc("replace_phase_atomic", [
-                    "p_old_valid_from": .string(original), "p_new_valid_from": .string(validFrom),
-                    "p_rows": .array(payload.map(JSONValue.object))
-                ]) }
-            } else {
-                _ = try await friendly(newVersion ? "Ya existe una fase que aplica desde hoy." : "Ya existe una fase que aplica desde esa fecha.") { try await store.insert("targets", payload) }
+            let original = newVersion ? nil : input.original
+            _ = try await friendly("Ya existe una fase que aplica desde esa fecha.") {
+                try await store.rpc("save_target_phase_checked", [
+                    "p_old_valid_from": original.map(JSONValue.string) ?? .null,
+                    "p_new_valid_from": .string(validFrom),
+                    "p_rows": .array(payload.map(JSONValue.object)),
+                    "p_expected": .array(original == nil ? [] : input.baseline.map { $0["_revision"] ?? .null })
+                ])
             }
+
         }
         await reload()
     }
@@ -671,6 +677,7 @@ struct TargetsView: View {
             row["label"] = optionalText(item.label)
             row["micros"] = nil
             row["bounds"] = nil
+            guard Domain.hasUsableTargetValues(row) else { throw FeatureError("Añade un objetivo o límite para esta fecha.") }
             return row
         }
         do {
@@ -684,7 +691,7 @@ struct TargetsView: View {
         } catch let error as NutriError {
             switch error.code {
             case "PT409", "40001", "40P01":
-                throw FeatureError("Los objetivos cambiaron. Cierra el asistente, vuelve a abrirlo y revisa las fechas.")
+                throw error
             case "PT422":
                 throw FeatureError("Confirma las fechas que se reemplazarán.")
             case "23514":
@@ -715,9 +722,12 @@ struct TargetsView: View {
         guard !id.isEmpty, let index = rows.firstIndex(where: { $0.text("id") == id }) else { return }
         rows.remove(at: index)
         do {
-            _ = try await store.delete("targets", ["id": "eq.\(id)"])
+            let result = try await store.rpc("delete_target_override", ["p_id": .string(id)])
+            guard let snapshot = result.string else {
+                throw FeatureError("La fecha específica ya no está disponible.")
+            }
             store.undo(store.tr("Objetivo borrado")) {
-                _ = try await store.insert("targets", row)
+                _ = try await store.rpc("restore_target_override", ["p_snapshot": .string(snapshot)])
                 await reload()
             }
         } catch {
@@ -1546,6 +1556,7 @@ struct TargetsWizardFromMenu: View {
 
     var body: some View {
         TargetWizard(rows: snapshot, loadFailed: loadFailed, retry: {
+            snapshot = nil
             loadFailed = false
             loadAttempt += 1
         }, close: close) { phase, exceptions, confirmed in
@@ -1591,6 +1602,7 @@ private struct TargetWizard: View {
     @State private var error = ""
     @State private var busy = false
     @State private var confirm = false
+    @State private var conflicted = false
     @State private var saved = false
 
     private var colors: [Color] { [palette.protein, palette.carbs, palette.fat] }
@@ -1637,6 +1649,13 @@ private struct TargetWizard: View {
                             }
                         }
                         if !error.isEmpty { Text(error).font(.nutriSans(12)).foregroundStyle(palette.danger) }
+                        if conflicted {
+                            Button(store.tr("Actualizar fechas afectadas")) {
+                                conflicted = false
+                                error = ""
+                                retry()
+                            }.buttonStyle(NutriButtonStyle(.secondary, height: 44))
+                        }
                     }
                 }.padding(.horizontal, 20).padding(.vertical, 16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1687,7 +1706,7 @@ private struct TargetWizard: View {
                     Text(store.tr(step == 0 ? "Comenzar" : step < lastStep ? "Siguiente" : busy ? "Guardando…" : "Guardar configuración"))
                         .frame(maxWidth: .infinity)
                 }.buttonStyle(NutriButtonStyle(.primary, height: 46)).keyboardShortcut(.defaultAction)
-                    .disabled(busy || rows == nil)
+                    .disabled(busy || rows == nil || (conflicted && step == lastStep))
             }
         }.disabled(busy)
     }
@@ -1940,6 +1959,9 @@ private struct TargetWizard: View {
                 }
                 try await onSave(phase, exceptions, confirmed)
                 saved = true
+            } catch let error as NutriError where ["PT409", "40001", "40P01"].contains(error.code ?? "") {
+                conflicted = true
+                self.error = store.tr("Los objetivos cambiaron. Actualiza las fechas afectadas y revisa qué se reemplazará. Tu borrador se conserva.")
             } catch { self.error = store.failure(error, "No se pudo guardar la fase.") }
         }
     }
@@ -1947,6 +1969,17 @@ private struct TargetWizard: View {
 
 #if DEBUG
 func checkTargetParity() throws {
+    let day = "2026-11-16"
+    let phase: Record = ["valid_from": .string(day), "dow": .number(1), "kcal": .number(2100)]
+    let empty: Record = ["day": .string(day), "label": .string("Empty")]
+    let negative: Record = ["day": .string(day), "kcal": .number(-100)]
+    let zero: Record = ["day": .string(day), "protein_g": .number(0)]
+    let bounds: Record = ["day": .string(day), "bounds": .object(["sodio_mg": .object(["max": .number(2200)])])]
+    guard Domain.resolveTarget([phase, empty], day) == phase,
+          Domain.resolveTarget([phase, negative], day) == phase,
+          Domain.resolveTarget([phase, zero], day) == zero,
+          Domain.resolveTarget([phase, bounds], day) == bounds,
+          Domain.resolveTarget([phase], "2026-11-09") == nil else { throw NutriError("Target override precedence") }
     let first = TargetValues(["kcal": .number(2200), "bounds": .object(["kcal": .object(["min": .number(2100)])])])
     let rest = TargetValues(["kcal": .number(2200), "bounds": .object(["kcal": .object(["min": .number(2000)])])])
     var week = Array(repeating: first, count: 7)

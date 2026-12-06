@@ -261,10 +261,7 @@ final class NutriUITests: XCTestCase {
         XCTAssertTrue(intakeDisappeared, app.debugDescription)
         undo.tap()
 
-        // Undo restores the intake with a new ID.
-        let restored = app.buttons.matching(NSPredicate(
-            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "today.intake.", "Avena con yogur"
-        )).firstMatch
+        let restored = intake
         XCTAssertTrue(restored.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(restored.label.contains("215 g"), restored.label)
         reveal(restored, in: app)
@@ -700,6 +697,38 @@ final class NutriUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Contraer Desayuno"].waitForExistence(timeout: 5))
         XCTAssertFalse(intake.exists)
         XCTAssertEqual(water.value as? String, initialWater)
+    }
+
+    @MainActor
+    func testWaterRemovesChronologicalLastTakeAfterReload() {
+        let app = launch(demo: true)
+        openWater(in: app)
+        let amount = app.textFields["today.waterAmount"]
+        let add = app.buttons["today.waterAddAmount"]
+        let remove = app.buttons["today.waterRemoveLast"]
+        func assertVolume(_ expected: String) {
+            let label = NSPredicate(format: "identifier == %@ AND label BEGINSWITH %@", "today.waterTotal", expected + " ml")
+            let water = app.descendants(matching: .any).matching(label).firstMatch
+            XCTAssertTrue(water.waitForExistence(timeout: 5), app.debugDescription)
+        }
+        assertVolume("350")
+        for (value, total) in [("250", "600"), ("175", "775")] {
+            reveal(amount, in: app)
+            amount.tap()
+            amount.typeText(value)
+            app.buttons["keyboard.done"].tap()
+            reveal(add, in: app)
+            add.tap()
+            assertVolume(total)
+        }
+        app.buttons["sheet.close"].tap()
+        app.buttons["Día anterior"].tap()
+        app.buttons["Día siguiente"].tap()
+        openWater(in: app)
+        assertVolume("775")
+        reveal(remove, in: app)
+        remove.tap()
+        assertVolume("600")
     }
 
     @MainActor

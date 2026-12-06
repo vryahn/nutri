@@ -613,8 +613,8 @@ export default async function handler(req, res) {
   try {
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
-  } catch (err) {
-    console.error('MCP handler error:', err);
+  } catch {
+    console.error('MCP request handling failed');
     if (!res.headersSent) {
       res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
     }

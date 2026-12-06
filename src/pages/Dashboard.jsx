@@ -23,7 +23,7 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { supabase, isDemo } from '../lib/supabase.js';
-import { cacheGet, cacheSet } from '../lib/cache.js';
+import { getSessionCache } from '../lib/cache.js';
 import { useOutsideClose } from '../lib/useOutsideClose.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
@@ -233,6 +233,9 @@ function coverageInfo(registeredDays, key) {
 
 // `chartData` field holding the daily objective for each two-tailed metric.
 const BAYES_TARGET_FIELD = { kcal: 'targetKcal', carbs_g: 'targetCarbs', fat_g: 'targetFat' };
+const bayesBoundOf = (d, key) => hasBound(d.bounds?.[key]) ? d.bounds[key] : null;
+const bayesTargetOf = (d, key) =>
+  BAYES_TARGET_FIELD[key] ? d[BAYES_TARGET_FIELD[key]] : key === 'protein_g' ? d.proteinFloor : d.targetMicros?.[key] ?? null;
 
 // Bayesian adherence (Fix 4, Fix 1): kcal/carbs/fat with the two-tailed
 // tolerance BAYES_KCAL_TOL; protein and micros with a resolved daily objective
@@ -240,9 +243,8 @@ const BAYES_TARGET_FIELD = { kcal: 'targetKcal', carbs_g: 'targetCarbs', fat_g: 
 // filtered to complete days (it does not call `registrado`/completeness here).
 function bayesForMetric(days, key) {
   if (!BAYES_TARGET_FIELD[key] && key !== 'protein_g' && days.some((d) => microCoverage(d, key) !== 'complete')) return null;
-  const boundOf = (d) => (hasBound(d.bounds?.[key]) ? d.bounds[key] : null);
-  const targetOf = (d) =>
-    BAYES_TARGET_FIELD[key] ? d[BAYES_TARGET_FIELD[key]] : key === 'protein_g' ? d.proteinFloor : d.targetMicros?.[key] ?? null;
+  const boundOf = (d) => bayesBoundOf(d, key);
+  const targetOf = (d) => bayesTargetOf(d, key);
   let applicable;
   if (key === 'sodio_mg') {
     if (!days.length) return null;
@@ -287,11 +289,16 @@ function bayesUnavailableReason(days, key) {
 
 // Success criterion for a day, stated so the adherence % is auditable.
 function bayesCriterionHint(days, key) {
-  if (days.some((d) => hasBound(d.bounds?.[key]))) {
-    return key === 'sodio_mg'
-      ? t('Cuenta como día cumplido si el sodio quedó entre el piso médico (1,500 mg) y tu máximo de Metas.')
-      : t('Cuenta como día cumplido si quedaste dentro del mín–máx que fijaste en Metas.');
-  }
+  const bounded = days.some((d) => bayesBoundOf(d, key));
+  if (!bounded) return bayesDefaultCriterion(key);
+  const explicit = t('En días con límites explícitos, cumples si quedas dentro del rango aplicable de Metas.');
+  const unbounded = days.some((d) => !bayesBoundOf(d, key) && (key === 'sodio_mg' || bayesTargetOf(d, key) != null));
+  return unbounded
+    ? `${explicit} ${t('En los demás días con criterio se aplica la regla habitual.')} ${bayesDefaultCriterion(key)}`
+    : explicit;
+}
+
+function bayesDefaultCriterion(key) {
   if (key === 'sodio_mg') {
     const loc = getLang() === 'en' ? 'en-US' : 'es-MX';
     return t('Cuenta como día cumplido si el sodio quedó entre %a y %b mg.')
@@ -306,6 +313,8 @@ function bayesCriterionHint(days, key) {
   }
   return t('Cuenta como día cumplido si llegaste a tu objetivo o lo pasaste.');
 }
+
+const BAYES_REPORT_CRITERION = 'Cada día se evalúa con los límites aplicables de Metas si están definidos. En los demás días, el margen es ±%n% del objetivo para energía, carbohidratos y grasa. La proteína y los micros con mínimo deben alcanzar su objetivo, y los nutrientes con máximo deben respetar su tope. Para sodio sin límites explícitos se usa el rango de %a a %b mg.';
 
 // { primary, secondary, hint, degraded } for the Bayesian adherence cell.
 // hint always states the success criterion (available) or the concrete cause (unavailable).
@@ -550,7 +559,8 @@ function computeStats(dates, dailyTotals, targets) {
   let daysLogged = 0;
   let sodioTotal = 0;
 
-  const chartData = dates.map((day, dayIndex) => {
+  const periodStart = Date.parse(dates[0]);
+  const chartData = dates.map((day) => {
     const row = byDay.get(day);
     const target = resolveTarget(targets, day);
     const kcal = Number(row?.kcal || 0);
@@ -583,7 +593,7 @@ function computeStats(dates, dailyTotals, targets) {
 
     return {
       day,
-      dayIndex,
+      dayIndex: (Date.parse(day) - periodStart) / 86400000,
       label: day.slice(5),
       kcal: registrado ? kcal : null,
       targetKcal: target?.kcal ?? null,
@@ -701,6 +711,19 @@ function downloadCSV(lines, filename) {
   URL.revokeObjectURL(url);
 }
 
+async function readRangeEntries(columns, start, end) {
+  const rows = [];
+  const pageSize = 1000;
+  while (true) {
+    const { data, error } = await supabase.from('entry_nutrients')
+      .select(columns).gte('day', start).lte('day', end).order('day').order('id')
+      .range(rows.length, rows.length + pageSize - 1);
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < pageSize) return rows;
+  }
+}
+
 function pctDelta(curr, prev) {
   if (!prev) return null;
   return ((curr - prev) / prev) * 100;
@@ -731,18 +754,21 @@ const presetLabel = (p) => (getLang() === 'en' ? PRESET_LABELS_EN[p.key] : p.lab
 // they fall back to their old key (dates), which for them is still unique.
 const rangeId = (r) => r.id ?? `${r.start}_${r.end}`;
 
-export default function Dashboard() {
+export default function Dashboard({ userId }) {
+  const { cacheGet, cacheSet } = getSessionCache();
   useLang();
   useUnits();
   useAdherenceBands(); // re-renders when the bands change in Settings
-  const [preset, setPreset] = usePersistentState('nutri.dash.preset', 'semana'); // 'hoy'|…|'año'|'custom'|'fase'
-  const [phaseSel, setPhaseSel] = usePersistentState('nutri.dash.phaseSel', { kind: 'actual' }); // {kind:'actual'|'previa'} | {kind:'goal', goal}
-  const [customStart, setCustomStart] = usePersistentState('nutri.dash.customStart', addDaysISO(todayISO(), -6));
-  const [customEnd, setCustomEnd] = usePersistentState('nutri.dash.customEnd', addDaysISO(todayISO(), -1));
-  // Saved ranges: [{id,start,end,name?}]. end:null = OPEN-ENDED (up to today) — a
+  // Leave the old keys intact: they have no verifiable owner.
+  const rangeStorage = `nutri.dash.${userId}`;
+  const [preset, setPreset] = usePersistentState(`${rangeStorage}.preset`, 'semana'); // 'hoy'|…|'año'|'custom'|'fase'
+  const [phaseSel, setPhaseSel] = usePersistentState(`${rangeStorage}.phaseSel`, { kind: 'actual' }); // {kind:'actual'|'previa'} | {kind:'goal', goal}
+  const [customStart, setCustomStart] = usePersistentState(`${rangeStorage}.customStart`, addDaysISO(todayISO(), -6));
+  const [customEnd, setCustomEnd] = usePersistentState(`${rangeStorage}.customEnd`, addDaysISO(todayISO(), -1));
+  // Saved ranges: [{id,start,end,name?}]. end:null = OPEN-ENDED (through yesterday) — a
   // date cannot be frozen or the range would silently grow stale.
-  const [savedRanges, setSavedRanges] = usePersistentState('nutri.dash.savedRanges', []);
-  const [activeRangeId, setActiveRangeId] = usePersistentState('nutri.dash.activeRangeId', null); // currently open saved range; null = manual custom
+  const [savedRanges, setSavedRanges] = usePersistentState(`${rangeStorage}.savedRanges`, []);
+  const [activeRangeId, setActiveRangeId] = usePersistentState(`${rangeStorage}.activeRangeId`, null); // currently open saved range; null = manual custom
   const [rangeName, setRangeName] = useState(''); // optional name when saving a range
   const [editKey, setEditKey] = useState(null); // id of the range being edited; null = not editing
   const [rollingEnd, setRollingEnd] = useState(false); // form's "Hasta hoy" (up to today) checkbox
@@ -979,19 +1005,19 @@ export default function Dashboard() {
     try {
       const lang = getLang();
       const plan = await planAskQuery(q, todayISO(), lang);
-      const [{ data: dt, error: e1 }, { data: items, error: e2 }] = await Promise.all([
+      const [{ data: dt, error }, items] = await Promise.all([
         supabase.from('daily_totals').select('*').gte('day', plan.date_from).lte('day', plan.date_to),
         plan.need_detail
-          ? supabase.from('entry_nutrients').select('day,item,grams,kcal,protein_g,carbs_g,fat_g,micros').gte('day', plan.date_from).lte('day', plan.date_to)
-          : Promise.resolve({ data: null, error: null }),
+          ? readRangeEntries('day,item,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete', plan.date_from, plan.date_to)
+          : null,
       ]);
-      if (e1 || e2) throw e1 || e2;
+      if (error) throw error;
       // targets is already loaded with no date filter (load()'s query): resolving
       // it here avoids an extra round-trip identical to the one the Dashboard already made.
       const targetByDay = Object.fromEntries(
         datesInRange(plan.date_from, plan.date_to).map((d) => [d, resolveTarget(targets, d)]),
       );
-      const contextStr = formatAskContext({ days: dt || [], targetByDay, entries: items, nutrients: plan.nutrients, lang });
+      const contextStr = formatAskContext({ days: dt || [], targetByDay, entries: items, nutrients: plan.nutrients, plan });
       const answer = await askAnswer(q, contextStr, lang);
       setAskHistory((h) => [...h, { q, a: answer, clamped: plan.clamped }]);
     } catch {
@@ -1003,14 +1029,15 @@ export default function Dashboard() {
 
   async function exportCSV() {
     setCsvNotice('');
-    const { data: all } = await supabase
-      .from('entry_nutrients')
-      .select('day,meal,item,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete')
-      .gte('day', start)
-      .lte('day', end)
-      .order('day');
-    const rows = phaseMode ? (all || []).filter((r) => dateSet.has(r.day)) : all;
-    if (!rows || rows.length === 0) {
+    let all;
+    try {
+      all = await readRangeEntries('day,meal,item,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete', start, end);
+    } catch {
+      setCsvNotice(t('No se pudo consultar el rango para exportar. Intenta de nuevo.'));
+      return;
+    }
+    const rows = phaseMode ? all.filter((r) => dateSet.has(r.day)) : all;
+    if (rows.length === 0) {
       setCsvNotice(t('Sin registros en el rango'));
       return;
     }
@@ -1410,7 +1437,11 @@ export default function Dashboard() {
         {calcMode === 'mediana' || calcMode === 'bayes' ? (
           <section className="mt-4">
             <p className="text-sm text-text-3 mb-2">{t('Adherencia (kcal por día)')}</p>
-            <AdherenceHeatmap weeks={weeks} dateSet={dateSet} dayInfo={dayInfo} />
+            {Array.from({ length: Math.ceil(weeks.length / 36) }, (_, strip) => (
+              <div key={strip} className="mb-2 break-inside-avoid">
+                <AdherenceHeatmap weeks={weeks.slice(strip * 36, (strip + 1) * 36)} dateSet={dateSet} dayInfo={dayInfo} />
+              </div>
+            ))}
             <div className="flex flex-wrap gap-x-3 gap-y-1 mt-2 text-xs text-text-3">
               <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-ok" />{t('en meta (±5%)')}</span>
               <span className="flex items-center gap-1"><span className="w-3 h-3 rounded bg-warn" />{t('cerca (±15%)')}</span>
@@ -1461,7 +1492,8 @@ export default function Dashboard() {
           {isPhaseScopedMode && phaseHintText && <p>{phaseHintText}</p>}
           {calcMode === 'bayes' && (
             <p>
-              {t('Kcal')}/{t('Carbs')}/{t('Grasa')}: {bayesCriterionHint('kcal')} · {t('Proteína')}/micros: {bayesCriterionHint('protein_g')}
+              {t(BAYES_REPORT_CRITERION).replace('%n', round(BAYES_KCAL_TOL * 100, 0))
+                .replace('%a', SODIUM_FLOOR_MG).replace('%b', SODIUM_CEILING_MG)}
             </p>
           )}
           <p className="font-mono mt-1">nutrimetry · nutri.vryahn.com</p>
@@ -1714,7 +1746,7 @@ export default function Dashboard() {
         </div>
       )}
 
-      {csvNotice && <p className="text-sm text-warn">{csvNotice}</p>}
+      {csvNotice && <p role="status" className="text-sm text-warn">{csvNotice}</p>}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-4 grid-flow-dense">
         <section className="md:col-span-2 lg:col-span-12 rounded-2xl bg-surface border border-border p-4 space-y-2">
@@ -2128,7 +2160,7 @@ function AskLogSheet({ history, question, onQuestion, onSubmit, loading, onClose
       footer={
         <p className="text-xs text-text-3">
           {isDemo()
-            ? t('En la demo la IA muestra un ejemplo fijo; en la app real analiza tu texto o foto.')
+            ? t('La demo muestra una respuesta ficticia que no usa tus registros.')
             : t('Respuesta generada por IA — verifica contra el Dashboard.')}
         </p>
       }

@@ -220,7 +220,9 @@ private struct DashboardSnapshot {
         let mealsByDay = entriesByDay.mapValues { rows in Set(rows.map { $0.text("meal") }).count }
         let mealMedian = dashboardQuantile(totals.filter { period.contains($0.text("day")) && ($0.number("kcal") ?? 0) > 0 }
             .map { Double(mealsByDay[$0.text("day")] ?? 0) }, 0.5) ?? 0
-        days = period.dates.enumerated().map { offset, date in
+        let calendar = Calendar.current
+        let periodStart = isoDate(period.start)
+        days = period.dates.map { date in
             let key = Day.key(date)
             let target = Domain.resolveTarget(targets, key)
             let row = totalsByDay[key] ?? [:]
@@ -234,6 +236,7 @@ private struct DashboardSnapshot {
             } else if let kcalTarget = target?.number("kcal") {
                 completeness = kcal >= Domain.completeRatio * kcalTarget ? .complete : .partial
             } else { completeness = .unknown }
+            let offset = calendar.dateComponents([.day], from: periodStart ?? date, to: date).day ?? 0
             return DashboardDay(date: date, offset: offset, total: row, target: target, completeness: completeness)
         }
         let intersected = phases.filter { phase in period.windows.contains { $0.overlaps(phase.range) } }
@@ -507,11 +510,20 @@ struct DashboardView: View {
     @Environment(\.nutriWindowWidth) private var windowWidth
     @AppStorage("nutri.dashboard.calculation") private var calculation = DashboardCalculation.average
     @AppStorage("nutri.dashboard.trend") private var trendKey = "protein_g"
-    @AppStorage("nutri.dashboard.preset") private var preset = "Semana"
-    @AppStorage("nutri.dashboard.phase") private var phaseSelection = "current"
-    @AppStorage("nutri.dashboard.customStart") private var customStart = ""
-    @AppStorage("nutri.dashboard.customEnd") private var customEnd = ""
-    @AppStorage("nutri.dashboard.activeRange") private var savedRangeID = ""
+    @AppStorage private var preset: String
+    @AppStorage private var phaseSelection: String
+    @AppStorage private var customStart: String
+    @AppStorage private var customEnd: String
+    @AppStorage private var savedRangeID: String
+
+    init(owner: String?) {
+        let prefix = "nutri.dashboard." + (owner ?? "none") + "."
+        _preset = AppStorage(wrappedValue: "Semana", prefix + "preset")
+        _phaseSelection = AppStorage(wrappedValue: "current", prefix + "phase")
+        _customStart = AppStorage(wrappedValue: "", prefix + "customStart")
+        _customEnd = AppStorage(wrappedValue: "", prefix + "customEnd")
+        _savedRangeID = AppStorage(wrappedValue: "", prefix + "activeRange")
+    }
     private var start: Date {
         get { isoDate(customStart) ?? addingDays(-6, to: today) }
         nonmutating set { customStart = Day.key(newValue) }
@@ -1962,21 +1974,28 @@ private struct DashboardRadar: View {
 }
 
 private func bayesCriterion(_ data: DashboardSnapshot, key: String, translate: (String) -> String) -> String {
-    if data.complete.contains(where: {
-        let bound = $0.target?.object("bounds").object(key) ?? [:]
+    func hasBounds(_ day: DashboardDay) -> Bool {
+        let bound = day.target?.object("bounds").object(key) ?? [:]
         return bound.number("min") != nil || bound.number("max") != nil
-    }) {
-        return translate(key == "sodio_mg" ?
-            "Cuenta como día cumplido si el sodio quedó entre el piso médico (1,500 mg) y tu máximo de Metas." :
-            "Cuenta como día cumplido si quedaste dentro del mín–máx que fijaste en Metas.")
     }
+    guard data.complete.contains(where: hasBounds) else { return bayesDefaultCriterion(key, translate: translate) }
+    let explicit = translate("En días con límites explícitos, cumples si quedas dentro del rango aplicable de Metas.")
+    let unbounded = data.complete.contains { day in
+        !hasBounds(day) && (key == "sodio_mg" || day.target.flatMap { nutritionValue($0, key) } != nil)
+    }
+    if !unbounded { return explicit }
+    return [explicit, translate("En los demás días con criterio se aplica la regla habitual."), bayesDefaultCriterion(key, translate: translate)].joined(separator: " ")
+}
+
+private func bayesDefaultCriterion(_ key: String, translate: (String) -> String) -> String {
     if key == "sodio_mg" {
         return translate("Cuenta como día cumplido si el sodio quedó entre %a y %b mg.")
             .replacingOccurrences(of: "%a", with: numberText(Domain.sodiumFloor, digits: 0))
             .replacingOccurrences(of: "%b", with: numberText(Domain.sodiumCeiling, digits: 0))
     }
     if ["kcal", "carbs_g", "fat_g"].contains(key) {
-        return translate("Cuenta como día cumplido si quedaste a ±%n% de tu objetivo.").replacingOccurrences(of: "%n", with: "10")
+        return translate("Cuenta como día cumplido si quedaste a ±%n% de tu objetivo.")
+            .replacingOccurrences(of: "%n", with: numberText(Domain.bayesKcalTolerance * 100, digits: 0))
     }
     return translate(dailyCeilings.contains(key) ? "Cuenta como día cumplido si te quedaste en o bajo tu objetivo." :
         "Cuenta como día cumplido si llegaste a tu objetivo o lo pasaste.")
@@ -2362,9 +2381,8 @@ struct DashboardAskPlan {
         var lower = defaultFrom
         var upper = current
         if let from = isoDate(raw.text("date_from")), let to = isoDate(raw.text("date_to")) {
-            lower = from
-            upper = min(to, current)
-            if lower > upper { swap(&lower, &upper) }
+            lower = min(from, to, current)
+            upper = min(max(from, to), current)
         }
         let minStart = addingDays(-91, to: upper)
         clamped = lower < minStart
@@ -2394,19 +2412,31 @@ private func webRound(_ value: Double, digits: Int) -> Double {
 
 private func askContext(plan: DashboardAskPlan, days: [Record], targets: [Record], entries: [Record]?) -> String {
     func round(_ value: Double?) -> String { draftNumber(value.map { webRound($0, digits: 1) }) }
+    func value(_ row: Record, _ key: String) -> String {
+        guard let number = nutritionValue(row, key) else { return "" }
+        if macroKeys.contains(key) { return round(number) }
+        let text = String(number)
+        return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+    }
+    let micros = plan.nutrients.filter { !macroKeys.contains($0) }
+    let coverageColumns = micros.map { $0 + "_coverage" }
+    func coverage(_ row: Record) -> [String] {
+        micros.map { Domain.coverage(row, $0).rawValue }
+    }
     let header = ["day"] + plan.nutrients
     let sorted = days.sorted { $0.text("day") < $1.text("day") }
     let observed = sorted.map { row in
-        [row.text("day")] + plan.nutrients.map { round(nutritionValue(row, $0)) }
+        [row.text("day")] + plan.nutrients.map { value(row, $0) } + coverage(row)
     }
     let reference = sorted.map { row in
         let target = Domain.resolveTarget(targets, row.text("day")) ?? [:]
-        return [row.text("day")] + plan.nutrients.map { round(nutritionValue(target, $0)) }
+        return [row.text("day")] + plan.nutrients.map { value(target, $0) }
     }
     var sections = [
-        "# Totales diarios (unidades: kcal, g o mg segun la clave)",
-        dashboardCSV([header] + observed),
-        "# Objetivo del día (mismas columnas; vacío si no hay)",
+        "# Rango consultado: \(plan.from) a \(plan.to)",
+        "# Totales diarios (unidades indicadas en las claves)",
+        dashboardCSV([header + coverageColumns] + observed),
+        "# Objetivo del día (vacío si no hay)",
         dashboardCSV([header] + reference)
     ]
     if let entries {
@@ -2414,9 +2444,9 @@ private func askContext(plan: DashboardAskPlan, days: [Record], targets: [Record
         let selected = entries.count > 400 ? Array(entries.sorted { ($0.number("kcal") ?? 0) > ($1.number("kcal") ?? 0) }.prefix(400)) : entries
         let details = selected.map { row in
             [row.text("day"), row.text("item"), round(row.number("grams") ?? 0), round(row.number("kcal") ?? 0)] +
-            extra.map { round(nutritionValue(row, $0)) }
+            extra.map { value(row, $0) } + coverage(row)
         }
-        sections += ["# Alimentos", dashboardCSV([["day", "item", "grams", "kcal"] + extra] + details)]
+        sections += ["# Alimentos", dashboardCSV([["day", "item", "grams", "kcal"] + extra + coverageColumns] + details)]
         if entries.count > 400 { sections.append("(recortado a 400 alimentos de \(entries.count))") }
     }
     return sections.joined(separator: "\n")
@@ -2464,7 +2494,7 @@ private struct AskLogView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
         } footer: {
             Text(store.tr(store.demoActive || store.anonymous ?
-                "En la demo la IA muestra un ejemplo fijo; en la app real analiza tu texto o foto." :
+                "La demo muestra una respuesta ficticia que no usa tus registros." :
                 "Respuesta generada por IA — verifica contra el Dashboard."))
                 .font(.nutriSans(12)).foregroundStyle(palette.text3).frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2509,7 +2539,7 @@ private struct AskLogView: View {
                 let answerSchema = aiObject(["answer": aiSchema("STRING")], required: ["answer"])
                 let idioma = language == "en" ? "inglés" : "español"
                 let answerPrompt = """
-                Eres el asistente de datos de una app de registro nutricional personal. Responde la pregunta usando EXCLUSIVAMENTE las cifras del contexto; nunca inventes ni extrapoles valores. Cita días y alimentos concretos (ej. "El 12 jul: 2,890 mg de sodio, principalmente Chilaquiles 320 g"). Describe los datos, no prescribas ni des consejo médico. Responde en \(idioma), conciso, en texto plano sin markdown.
+                Eres el asistente de datos de una app de registro nutricional personal. Usa exclusivamente las cifras del contexto y cita sus fechas y alimentos cuando consten. Indica el rango realmente consultado si difiere de la pregunta. Cada columna de cobertura corresponde a un nutriente: complete indica un valor completo de lo registrado, partial una cantidad observada incompleta y unknown un valor desconocido. Identifica explícitamente las cantidades parciales y no las uses para afirmar totales completos ni cumplimiento. Celdas vacías, días ausentes y entradas omitidas no equivalen a cero. No extrapoles ni prescribas. Responde en \(idioma), conciso y en texto plano sin markdown.
                 """
                 let response = try await generateNutritionJSON(store: store, prompt: answerPrompt,
                     parts: [["text": .string("Contexto:\n\(context)\n\nPregunta: \(input)")]], schema: answerSchema)
@@ -2524,7 +2554,7 @@ private struct AskLogView: View {
     private func askEntries(_ detail: Bool, _ filter: [String: String]) async throws -> [Record]? {
         guard detail else { return nil }
         return try await dashboardPage(store: store, table: "entry_nutrients", query: filter.merging([
-            "select": "day,item,grams,kcal,protein_g,carbs_g,fat_g,micros", "order": "day.asc,id.asc"
+            "select": "day,item,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete", "order": "day.asc,id.asc"
         ]) { _, new in new })
     }
 }
@@ -2849,8 +2879,14 @@ private struct DashboardReportSection: View {
             let heat = mode == .median || mode == .bayes
             Text(store.tr(heat ? "Adherencia (kcal por día)" : "Kcal por día")).foregroundStyle(palette.text3)
             if heat {
-                let weekSize = min(14, (650 / Double(max(1, (data.days.count + 12) / 7))) - 2)
-                DashboardHeatmap(days: data.days, bands: report.bands, square: max(1, weekSize), spacing: 2, translate: store.tr)
+                let weeks = Dictionary(grouping: data.days) { day in
+                    Day.key(addingDays(-((Calendar.current.component(.weekday, from: day.date) + 5) % 7), to: day.date))
+                }
+                let ordered = weeks.keys.sorted()
+                ForEach(Array(stride(from: 0, to: ordered.count, by: 40)), id: .self) { offset in
+                    let strip = ordered.dropFirst(offset).prefix(40).flatMap { weeks[$0] ?? [] }
+                    DashboardHeatmap(days: strip, bands: report.bands, square: 14, spacing: 2, translate: store.tr)
+                }
                 let entries = [
                     ("en meta (±5%)", palette.ok), ("cerca (±15%)", palette.warn),
                     ("lejos (>15%)", palette.danger), ("sin registro", palette.surface2)
@@ -2907,11 +2943,10 @@ private struct DashboardReportSection: View {
             }
             if let note = report.note { Text(note) }
             if mode == .bayes {
-                let macros = ["Kcal", "Carbs", "Grasa"].map { store.tr($0) }.joined(separator: "/")
-                let protein = store.tr("Proteína")
-                let macroCriterion = bayesCriterion(data, key: "kcal", translate: store.tr)
-                let proteinCriterion = bayesCriterion(data, key: "protein_g", translate: store.tr)
-                Text(verbatim: "\(macros): \(macroCriterion) · \(protein)/micros: \(proteinCriterion)")
+                Text(verbatim: store.tr("Cada día se evalúa con los límites aplicables de Metas si están definidos. En los demás días, el margen es ±%n% del objetivo para energía, carbohidratos y grasa. La proteína y los micros con mínimo deben alcanzar su objetivo, y los nutrientes con máximo deben respetar su tope. Para sodio sin límites explícitos se usa el rango de %a a %b mg.")
+                    .replacingOccurrences(of: "%n", with: numberText(Domain.bayesKcalTolerance * 100, digits: 0))
+                    .replacingOccurrences(of: "%a", with: numberText(Domain.sodiumFloor, digits: 0))
+                    .replacingOccurrences(of: "%b", with: numberText(Domain.sodiumCeiling, digits: 0)))
             }
             Text("nutrimetry · nutri.vryahn.com").font(.nutriMono(12)).padding(.top, 4)
         }.font(.nutriSans(12)).foregroundStyle(palette.text3)
@@ -2989,6 +3024,24 @@ func checkDashboardCoverage(today: Date) throws {
         throw FeatureError("Module check failed · web Bayesian eligibility and sparse targets")
     }
 
+    let trendDays = [0, 3, 4, 5, 6].map { Day.key(addingDays($0 - 7, to: today)) }
+    let trendWindow = DashboardPeriod(windows: [trendDays[0]...trendDays[0], trendDays[1]...trendDays[4]], phaseMode: true)
+    let trendValues = [1800.0, 2100, 2200, 2300, 2400]
+    let trendTotals: [Record] = zip(trendDays, trendValues).map { ["day": .string($0), "kcal": .number($1)] }
+    let trendTargets: [Record] = trendDays.enumerated().map { index, day in
+        var target: Record = ["day": .string(day), "kcal": .number(2000)]
+        if index == 1 { target["bounds"] = .object(["kcal": .object(["min": .number(1900), "max": .number(2300)])]) }
+        return target
+    }
+    let union = DashboardSnapshot(period: trendWindow, entries: [], totals: trendTotals, prior: [],
+                                  weights: [], history: [], targets: trendTargets, phases: [])
+    let trend = dashboardSummary(kcal, mode: .trend, data: union, bands: [:])
+    let mixedCriterion = bayesCriterion(union, key: "kcal", translate: { $0 })
+    guard let change = trend.value, abs(change - 100) < 1e-10,
+          mixedCriterion.contains("límites explícitos"), mixedCriterion.contains("±10%") else {
+        throw FeatureError("Module check failed · calendar trend and mixed Bayesian criteria")
+    }
+
     let averageKcal = dashboardSummary(kcal, mode: .average, data: data, bands: [:])
     let summary = String(decoding: summaryDashboardCSV([averageKcal, average], mode: .average, translate: { $0 }), as: UTF8.self)
     let expectedSummary = [
@@ -3001,22 +3054,24 @@ func checkDashboardCoverage(today: Date) throws {
     }
 
     let last = dates[2]
-    let observed: Record = ["day": .string(last), "kcal": .number(2123.45), "micros": .object(["sodio_mg": .number(739.12)])]
+    let observed: Record = ["day": .string(last), "kcal": .number(2123.45), "micros": .object(["sodio_mg": .number(0.0042)])]
     let target: Record = ["day": .string(last), "kcal": .number(2200), "micros": .object(["sodio_mg": .number(2300)])]
     let entry: Record = ["day": .string(last), "item": .string("Arroz, \"cocido\""), "food_id": .string("fixture"),
-                         "grams": .number(150), "kcal": .number(180), "micros": .object(["sodio_mg": .number(42.7)])]
+                         "grams": .number(150), "kcal": .number(180), "micros": .object(["sodio_mg": .number(0)]),
+                         "micros_complete": .object(["sodio_mg": .bool(true)])]
     let plan = DashboardAskPlan(["nutrients": .array([.string("kcal"), .string("sodio_mg")])], today: today)
     let context = askContext(plan: plan, days: [observed], targets: [target], entries: [entry])
     let expectedContext = #"""
-    # Totales diarios (unidades: kcal, g o mg segun la clave)
-    day,kcal,sodio_mg
-    \#(last),2123.5,739.1
-    # Objetivo del día (mismas columnas; vacío si no hay)
+    # Rango consultado: \#(plan.from) a \#(plan.to)
+    # Totales diarios (unidades indicadas en las claves)
+    day,kcal,sodio_mg,sodio_mg_coverage
+    \#(last),2123.5,0.0042,partial
+    # Objetivo del día (vacío si no hay)
     day,kcal,sodio_mg
     \#(last),2200,2300
     # Alimentos
-    day,item,grams,kcal,sodio_mg
-    \#(last),"Arroz, ""cocido""",150,180,42.7
+    day,item,grams,kcal,sodio_mg,sodio_mg_coverage
+    \#(last),"Arroz, ""cocido""",150,180,0,complete
     """#
     guard context == expectedContext else {
         throw FeatureError("Module check failed · web AskLog context and observed partial coverage")
@@ -3030,8 +3085,8 @@ func checkDashboardCoverage(today: Date) throws {
     let expectedHeader = "day,meal_label,tipo,item,grams,kcal,protein_g,carbs_g,fat_g," + Domain.micros.map(\.key).joined(separator: ",") + ",micros_complete"
     let parsed = try CSV.parse(rawText)
     guard rawText.hasPrefix("\u{FEFF}" + expectedHeader + "\n"), !rawText.contains("\r"), parsed.count == 1,
-          parsed[0]["meal_label"] == "Sin etiqueta", parsed[0]["tipo"] == "food", parsed[0]["micros_complete"] == "{}",
-          parsed[0]["sodio_mg"] == "42.7", parsed[0]["item"] == entry.text("item") else {
+          parsed[0]["meal_label"] == "Sin etiqueta", parsed[0]["tipo"] == "food", parsed[0]["micros_complete"] == #"{"sodio_mg":true}"#,
+          parsed[0]["sodio_mg"] == "0", parsed[0]["item"] == entry.text("item") else {
         throw FeatureError("Module check failed · web raw CSV header, quoted fields and zero coverage object")
     }
     try checkTargetParity()

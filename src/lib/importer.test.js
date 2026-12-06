@@ -147,6 +147,13 @@ describe('parseIngredientLines', () => {
   it.each(['100 arroz', 'arroz 100'])('treats an unambiguous bare number as grams: %s', (line) => {
     expect(parseIngredientLines(line, foods)[0]).toMatchObject({ valid: true, grams: 100 });
   });
+  it('preserves raw lines and candidates for ambiguous names and missing density', () => {
+    const whites = [{ id: 'a', name: 'Arroz, blanco', brand: 'A' }, { id: 'b', name: 'Arroz, blanco', brand: 'B' }];
+    const [ambiguous, volume, mass] = parseIngredientLines('  Arroz, blanco, 120\n15 ml Aceite de oliva\n12,5 g Aceite de oliva', [...foods, ...whites]);
+    expect(ambiguous).toMatchObject({ line: '  Arroz, blanco, 120', valid: false, matches: whites });
+    expect(volume).toMatchObject({ line: '15 ml Aceite de oliva', grams: null, warnings: ['sin densidad'] });
+    expect(mass).toMatchObject({ valid: true, grams: 12.5 });
+  });
   it('takes the number with unit even if the name has digits', () => {
     const foods2 = [{ id: 'x', name: 'Omega 3' }];
     const [o] = parseIngredientLines('Omega 3 aceite 120 g', foods2);

@@ -1,11 +1,12 @@
+import ConfirmSheet from './components/ConfirmSheet.jsx';
 import { useEffect, useState, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, NavLink, useLocation, useMatch } from 'react-router-dom';
 import { CalendarDays, Apple, ChefHat, Target, BarChart3, Ruler, MoreHorizontal, Plus } from 'lucide-react';
 import { supabase, isDemo, isSeedingDemo } from './lib/supabase.js';
-import { cacheClear } from './lib/cache.js';
+import { getSessionCache, setCacheOwner } from './lib/cache.js';
 import { setCatalogOwner } from './lib/catalog.js';
-import { setOutboxOwner } from './lib/outbox.js';
-import { setBodyPhotoOwner } from './lib/bodyPhotos.js';
+import { onOutbox, outboxOps, setOutboxOwner } from './lib/outbox.js';
+import { bodyPhotoState, setBodyPhotoOwner } from './lib/bodyPhotos.js';
 import { SectionAddContext, subscribeSectionMenu } from './lib/sectionMenu.js';
 import { useOutsideClose } from './lib/useOutsideClose.js';
 import { watchSystem } from './lib/theme.js';
@@ -40,13 +41,12 @@ function useSession() {
   const [session, setSession] = useState(undefined);
 
   useEffect(() => {
-    let owner;
     const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => {
       const nextOwner = s?.user?.id ?? null;
-      if (!nextOwner || (owner && owner !== nextOwner)) cacheClear();
-      owner = nextOwner;
-      setCatalogOwner(owner);
-      setOutboxOwner(owner);
+      if (getSessionCache().owner !== nextOwner) registerProfile({});
+      setCacheOwner(nextOwner);
+      setCatalogOwner(nextOwner);
+      setOutboxOwner(nextOwner);
       setBodyPhotoOwner(s?.user?.is_anonymous ? null : nextOwner);
       setSession(s);
     });
@@ -57,13 +57,16 @@ function useSession() {
   // and applies prefs.data.{lang,units} if they differ from what localStorage detected.
   useEffect(() => {
     if (!session) return;
+    let current = true;
     supabase.from('prefs').select('data').maybeSingle().then(({ data }) => {
+      if (!current) return;
       registerLangUser(session.user.id, data?.data?.lang);
       registerUnitsUser(data?.data?.units);
       registerProfile(data?.data?.profile);
       registerAdherenceBands(data?.data?.adherence_bands);
       registerSleepThreshold(data?.data?.sueno_umbral_h);
     });
+    return () => { current = false; };
   }, [session]);
 
   return session;
@@ -123,7 +126,7 @@ function MoreOptions({ actions, placement = 'bottom', className, label }) {
 }
 
 // Fixed sidebar on md+ (replaces the mobile header + bottom tab bar).
-function Sidebar({ menuActions, tab, onAdd }) {
+function Sidebar({ menuActions, tab, onAdd, onSignOut }) {
   useLang();
   return (
     <aside className="hidden md:flex md:flex-col md:fixed md:inset-y-0 md:left-0 md:w-52 md:z-40 md:border-r md:border-border md:bg-surface md:py-4 md:px-3">
@@ -165,7 +168,7 @@ function Sidebar({ menuActions, tab, onAdd }) {
           label={t('Más opciones')}
           className="flex items-center gap-3 min-h-[44px] w-full px-3 rounded-lg text-text-2 transition-colors duration-150 hover:bg-surface-2"
         />
-        <UserMenu
+        <UserMenu onSignOut={onSignOut}
           placement="right"
           showLabel
           className="flex items-center gap-3 min-h-[44px] w-full px-3 rounded-lg text-text-2 transition-colors duration-150 hover:bg-surface-2"
@@ -214,7 +217,24 @@ function MobileNavigation({ tab, onAdd }) {
 
 function Layout({ children }) {
   useLang();
+  const [entryConflict, setEntryConflict] = useState(false);
+  useEffect(() => onOutbox(({ conflicted }) => { if (conflicted) setEntryConflict(true); }), []);
   const [menuActions, setMenuActions] = useState([]);
+  const [confirmExit, setConfirmExit] = useState(false);
+  const [exitError, setExitError] = useState(false);
+  async function exit() {
+    setExitError(false);
+    setConfirmExit(false);
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) setExitError(true);
+    } catch { setExitError(true); }
+  }
+  function requestExit() {
+    const owner = getSessionCache().owner;
+    if (outboxOps().some(op => op.owner === owner) || bodyPhotoState().pending.length) setConfirmExit(true);
+    else void exit();
+  }
   const [sectionAdd, setSectionAdd] = useState(null);
   const location = useLocation();
   const pathname = location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
@@ -226,17 +246,21 @@ function Layout({ children }) {
 
   return (
     <div className="min-h-dvh flex flex-col md:flex-row">
-      <Sidebar menuActions={menuActions} tab={tab} onAdd={onAdd} />
+      <Sidebar menuActions={menuActions} tab={tab} onAdd={onAdd} onSignOut={requestExit} />
+      {confirmExit && <ConfirmSheet title={t('Hay cambios pendientes de sincronizar')}
+        body={t(isDemo() ? 'Si sales de la demo, no podrás recuperar los cambios pendientes.' : 'Los cambios pendientes se sincronizarán al volver a esta cuenta.')}
+        confirmLabel={t('Cerrar sesión')} onConfirm={exit} onClose={() => setConfirmExit(false)} />}
 
       <div className="flex-1 flex flex-col min-w-0 md:ml-52">
         {/* Demo strip: in normal flow (never over the header or the tab bar), so it
             cannot cover anything. Its height is that of the "Salir" button (44 px,
             touch floor), with text-xs so it still reads as a strip at 375 px. */}
+        {exitError && <p role="alert" className="px-4 py-2 text-danger">{t('No se pudo cerrar la sesión. Comprueba la conexión y vuelve a intentarlo.')}</p>}
         {isDemo() && (
           <div className="flex items-center justify-between gap-2 px-4 text-xs bg-surface-2 border-b border-border text-text-2">
             <span className="min-w-0">{t('Demo con datos de ejemplo — los cambios se borran solos.')}</span>
             <button
-              onClick={() => supabase.auth.signOut()}
+              onClick={requestExit}
               className="shrink-0 min-w-[44px] min-h-[44px] px-2 underline underline-offset-2 press"
             >
               {t('Salir')}
@@ -254,7 +278,7 @@ function Layout({ children }) {
               placement="bottom"
               className="w-11 h-11 grid place-items-center rounded-lg press text-text-2"
             />
-            <UserMenu placement="bottom" className="w-11 h-11 grid place-items-center rounded-full press" />
+            <UserMenu onSignOut={requestExit} placement="bottom" className="w-11 h-11 grid place-items-center rounded-full press" />
           </div>
         </header>
 
@@ -265,6 +289,12 @@ function Layout({ children }) {
         </main>
 
         <MobileNavigation tab={tab} onAdd={onAdd} />
+        {entryConflict && (
+          <div role="alert" className="fixed bottom-24 left-4 right-4 z-40 mx-auto max-w-sm rounded-xl bg-surface-3 border border-border px-4 py-2 text-sm flex items-center gap-2 md:left-auto md:right-6 md:bottom-6">
+            <span>{t('El registro cambió mientras lo editabas. Ábrelo de nuevo para guardar tu cambio.')}</span>
+            <button type="button" className="min-h-[44px] text-accent press" onClick={() => setEntryConflict(false)}>{t('Cerrar')}</button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -364,7 +394,7 @@ export default function App() {
         element={
           <RequireAuth session={session}>
             <Suspense fallback={PageFallback}>
-              <Dashboard />
+              <Dashboard key={session?.user?.id} userId={session?.user?.id} />
             </Suspense>
           </RequireAuth>
         }

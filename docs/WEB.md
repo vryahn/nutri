@@ -2,6 +2,10 @@
 
 [Manual de Nutri](README.md) · [Recorridos por pantalla](MODULOS.md) · [Datos e integraciones](DATOS-E-INTEGRACIONES.md) · [Clientes nativos](NATIVO.md)
 
+Al cerrar sesión, la web comprueba las ingestas y fotos por sincronizar. La persona puede cancelar o confirmar la salida. La caché del diario y del catálogo se separa por cuenta. Al actualizar una instalación antigua se recuperan las filas cuya titularidad puede verificarse. El cierre de la sesión conserva las operaciones del usuario registrado para reintentarlas al volver a entrar en esa cuenta.
+
+Al deshacer el borrado de un alimento propio, la web restaura la fila que devolvió el servidor, con su identificador, fecha y datos del catálogo. El índice de búsqueda semántica se actualiza después del guardado cuando nombre y marca todavía coinciden.
+
 ## Arranque en un checkout existente
 
 Usa Node 24 según [.nvmrc](../.nvmrc) y los scripts de [package.json](../package.json). En la raíz, configura el archivo local `.env` con `VITE_SUPABASE_URL` y `VITE_SUPABASE_ANON_KEY`. La segunda variable recibe la clave publicable del proyecto de pruebas. El [ejemplo de entorno](../.env.example) enumera opciones locales. Un checkout que ya apunta a un backend configurado puede consumirlo directamente. Para aprovisionar una instancia nueva consulta [datos y migraciones](DATOS-E-INTEGRACIONES.md).

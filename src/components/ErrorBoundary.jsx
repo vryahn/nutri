@@ -11,8 +11,8 @@ export default class ErrorBoundary extends Component {
   }
 
   componentDidCatch(error, info) {
-    console.error('ErrorBoundary', error, info);
-    Sentry.captureException(error, { extra: info });
+    if (import.meta.env.DEV) console.error('ErrorBoundary', error, info);
+    Sentry.captureException(error);
   }
 
   render() {

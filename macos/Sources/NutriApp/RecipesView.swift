@@ -51,14 +51,16 @@ struct RecipeIngredient: Identifiable {
 private struct RecipeDraft: Identifiable {
     let id = UUID()
     let recordID: String
+    let revision: String
     var name: String
     var cooked: String
     var source: String
     var ingredients: [RecipeIngredient]
     var portions: [CatalogPortion]
 
-    init(_ row: Record = [:], items: [Record] = []) {
+    init(_ row: Record = [:], items: [Record] = [], revision: String = "") {
         recordID = row.text("id")
+        self.revision = revision
         name = row.text("name")
         cooked = draftNumber(row.number("cooked_weight_g"))
         source = row.text("source").isEmpty ? "manual" : row.text("source")
@@ -73,8 +75,11 @@ private struct RecipeDraft: Identifiable {
     }
 }
 
-private func recipePayload(_ recipe: Record, items: [Record], restore: Bool = false) -> Record {
-    ["p_recipe_id": !restore && !recipe.text("id").isEmpty ? .string(recipe.text("id")) : .null,
+private func recipePayload(_ recipe: Record, items: [Record], revision: String, newFoods: [Record], creationID: UUID) -> Record {
+    ["p_recipe_id": !recipe.text("id").isEmpty ? .string(recipe.text("id")) : .null,
+     "p_expected": revision.isEmpty ? .null : .string(revision),
+     "p_creation_id": .string(creationID.uuidString.lowercased()),
+     "p_new_foods": .array(newFoods.map(JSONValue.object)),
      "p_name": .string(recipe.text("name")), "p_cooked_weight_g": recipe["cooked_weight_g"] ?? .null,
      "p_portions": recipe["portions"] ?? .array([]), "p_source": .string(recipe.text("source").isEmpty ? "manual" : recipe.text("source")),
      "p_items": .array(items.map { .object(["food_id": .string($0.text("food_id")), "grams": $0["grams"] ?? .null]) })]
@@ -319,9 +324,11 @@ struct RecipesView: View {
         let request = UUID()
         opening = request
         do {
-            let ingredients = try await store.read("recipe_items", ["recipe_id": "eq.\(row.text("id"))", "select": "grams,food_id,foods(id,name,brand,kcal,protein_g,carbs_g,fat_g,micros,density_g_ml,portions,source)"])
+            let result = try await store.rpc("recipe_edit_snapshot", ["p_recipe_id": .string(row.text("id"))])
             guard opening == request, !Task.isCancelled else { return }
-            showEditor(RecipeDraft(row, items: ingredients))
+            guard let snapshot = result.object, let current = snapshot["recipe"]?.object,
+                  !snapshot.text("revision").isEmpty else { throw FeatureError("La receta ya no está disponible.") }
+            showEditor(RecipeDraft(current, items: snapshot.array("items").compactMap(\.object), revision: snapshot.text("revision")))
         } catch {
             guard opening == request, !Task.isCancelled else { return }
             opening = nil
@@ -346,22 +353,17 @@ struct RecipesView: View {
 
     private func removeRecipe(_ row: Record) async throws {
         let id = row.text("id")
-        let query = ["recipe_id": "eq.\(id)", "select": "food_id,grams"]
-        let items = try await store.read("recipe_items", query)
         rows.removeAll { $0.text("id") == id }
         exactHits?.rows.removeAll { $0.text("id") == id }
-        let snapshot: Record
+        let snapshot: String
         do {
-            guard let deleted = try await store.delete("recipes", ["id": "eq.\(id)"]).first else { throw FeatureError("La receta ya no está disponible.") }
-            snapshot = deleted
+            let result = try await store.rpc("delete_recipe_with_snapshot", ["p_recipe_id": .string(id)])
+            guard let original = result.object?["undo"]?.string else { throw FeatureError("La receta ya no está disponible.") }
+            snapshot = original
         } catch { await reload(); throw error }
         if form?.recordID == id { form = nil }
         store.undo(store.tr("Receta borrada")) {
-            if items.isEmpty {
-                _ = try await store.insert("recipes", snapshot)
-            } else {
-                _ = try await store.rpc("save_recipe_atomic", recipePayload(snapshot, items: items, restore: true))
-            }
+            _ = try await store.rpc("restore_recipe", ["p_snapshot": .string(snapshot)])
             await reload()
         }
     }
@@ -424,6 +426,7 @@ private struct RecipeEditor: View {
     @State private var paste = ""
     @State private var showPaste = false
     @State private var pasteNotice = ""
+    @State private var pendingPaste: [RecipePasteLine] = []
     @State private var aiText = ""
     @State private var aiPhotos: [FeatureImage] = []
     @State private var aiError = ""
@@ -634,7 +637,7 @@ private struct RecipeEditor: View {
             }.buttonStyle(.plain).foregroundStyle(palette.text2)
             if showPaste {
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: $paste).nutriRawTextInput().scrollContentBackground(.hidden).font(.nutriMono(14)).padding(5).frame(height: 86)
+                    TextEditor(text: Binding(get: { paste }, set: { paste = $0; pendingPaste = []; pasteNotice = "" })).nutriRawTextInput().scrollContentBackground(.hidden).font(.nutriMono(14)).padding(5).frame(height: 86)
                         .accessibilityLabel(store.tr("Pegar lista de ingredientes"))
                         .accessibilityIdentifier("recipes.ingredient.paste")
                     if paste.isEmpty {
@@ -645,6 +648,17 @@ private struct RecipeEditor: View {
                 Button(action: importIngredients) { Text(store.tr("Añadir del texto")).frame(maxWidth: .infinity) }
                     .buttonStyle(NutriButtonStyle(.secondary, height: 40)).disabled(cleanText(paste).isEmpty || loadingCatalog)
                 if !pasteNotice.isEmpty { Text(pasteNotice).font(.nutriSans(12)).foregroundStyle(palette.text3) }
+                ForEach(Array(pendingPaste.enumerated()), id: \.offset) { index, row in
+                    Text(row.line).font(.nutriSans(13)).foregroundStyle(palette.text2)
+                    Text(store.tr(row.message)).font(.nutriSans(12)).foregroundStyle(palette.text3)
+                    if row.matches.count > 1 {
+                        ForEach(row.matches, id: \.self) { food in
+                            let choice = [displayName(food), food.text("brand")].filter { !$0.isEmpty }.joined(separator: " · ")
+                            Button(choice) { choosePastedFood(at: index, food: food) }
+                                .buttonStyle(NutriButtonStyle(.secondary, height: 44))
+                        }
+                    }
+                }
             }
         }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border).allowsHitTesting(false) }
@@ -867,18 +881,28 @@ private struct RecipeEditor: View {
     }
 
     private func importIngredients() {
-        let lines = paste.split(whereSeparator: \.isNewline).map(String.init).map(cleanText).filter { !$0.isEmpty }
-        let parsed = lines.compactMap { parseRecipeLine($0, catalog: foods) }
-        for var row in parsed {
-            let grams = row.grams
-            row.unit = weightUnit
-            row.setGrams(grams)
-            appendConsolidated(row, to: &draft.ingredients)
+        let lines = paste.split(whereSeparator: \.isNewline).map(String.init).filter { !cleanText($0).isEmpty }
+        acceptPasted(lines.map { recipePasteLine($0, catalog: foods) })
+    }
+
+    private func choosePastedFood(at index: Int, food: Record) {
+        guard pendingPaste.indices.contains(index) else { return }
+        var lines = pendingPaste
+        lines[index] = recipePasteLine(lines[index].line, catalog: [], selected: food)
+        acceptPasted(lines)
+    }
+
+    private func acceptPasted(_ parsed: [RecipePasteLine]) {
+        let accepted = parsed.compactMap(\.ingredient)
+        for var item in accepted {
+            let grams = item.grams
+            item.unit = weightUnit
+            item.setGrams(grams)
+            appendConsolidated(item, to: &draft.ingredients)
         }
-        paste = ""
-        let missed = lines.count - parsed.count
-        pasteNotice = store.tr(missed > 0 ? "%n añadidos · %m sin coincidencia (agrégalos arriba)" : "%n añadidos")
-            .replacingOccurrences(of: "%n", with: String(parsed.count)).replacingOccurrences(of: "%m", with: String(missed))
+        pendingPaste = parsed.filter { $0.ingredient == nil }
+        paste = pendingPaste.map(\.line).joined(separator: "\n")
+        pasteNotice = store.tr("%n añadidos").replacingOccurrences(of: "%n", with: String(accepted.count))
     }
 
     private func foodText(_ binding: Binding<RecipeIngredient>, _ key: String) -> Binding<String> {
@@ -985,6 +1009,7 @@ private struct RecipeEditor: View {
     }
 
     private func save(confirmCreation: Bool) async throws {
+        guard cleanText(paste).isEmpty else { throw FeatureError("Resuelve o retira las líneas pendientes del texto pegado antes de guardar.") }
         let name = cleanText(draft.name)
         guard !name.isEmpty, !draft.ingredients.isEmpty else { throw FeatureError("Ingresa un nombre y al menos un ingrediente.") }
         let cooked = try featureNumber(draft.cooked, label: "Peso cocido", minimum: 0.000001)
@@ -1000,21 +1025,23 @@ private struct RecipeEditor: View {
             guard let grams = row.grams, grams.isFinite, grams > 0, !row.food.text("id").isEmpty else {
                 throw FeatureError("Cantidad inválida · \(displayName(row.food))")
             }
-            if row.staged { _ = try stagedPayload(row.food) }
         }
         if !staged.isEmpty && !confirmCreation {
             confirm = true
             return
         }
-        for id in draft.ingredients.filter(\.staged).map(\.id) { try await persistIngredient(id, failure: "No se pudo crear un alimento nuevo. Intenta de nuevo.") }
+        let newFoods = try staged.map { try stagedPayload($0.food) }
         let items: [Record] = Domain.groupedRecipeIngredients(ingredientAmounts).map { food, grams in
             ["food_id": .string(food.text("id")), "grams": .number(grams)]
         }
         let row: Record = ["id": .string(draft.recordID), "name": .string(name), "cooked_weight_g": cooked.map(JSONValue.number) ?? .null,
                            "portions": .array(portions), "source": .string(draft.source)]
         let response: JSONValue
-        do { response = try await store.rpc("save_recipe_atomic", recipePayload(row, items: items)) }
+        do { response = try await store.rpc("save_recipe_checked", recipePayload(row, items: items, revision: draft.revision, newFoods: newFoods, creationID: draft.id)) }
         catch is CancellationError { throw CancellationError() }
+        catch let error as NutriError where error.code == "PT409" {
+            throw FeatureError("La receta cambió en otra sesión. Tu borrador sigue abierto. Abre la versión actual para revisar los cambios.")
+        }
         catch let error as NutriError where ["22023", "42501", "23503"].contains(error.code ?? "") {
             throw FeatureError(store.tr("Revisa los ingredientes y el peso cocido e inténtalo de nuevo."))
         }
@@ -1049,34 +1076,59 @@ func recipeCookedEstimate(_ explicit: (value: Double, unit: String)?, estimate: 
     return estimate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
 }
 
+struct RecipePasteLine {
+    let line: String
+    var matches: [Record] = []
+    var ingredient: RecipeIngredient?
+    var message = "Revisa el nombre y la cantidad de esta línea."
+}
+
 func parseRecipeLine(_ line: String, catalog: [Record]) -> RecipeIngredient? {
+    recipePasteLine(line, catalog: catalog).ingredient
+}
+
+func recipePasteLine(_ line: String, catalog: [Record], selected: Record? = nil) -> RecipePasteLine {
+    var result = RecipePasteLine(line: line)
     let explicit = line.firstMatch(of: recipeAmountPattern)
     let plain = line.matches(of: #/([+-]?[0-9]+(?:[.,][0-9]+)?)\b/#).last
     let range = explicit?.range ?? plain?.range
-    guard let range else { return nil }
+    guard let range else { return result }
     let prefix = String(line[..<range.lowerBound])
     let suffix = String(line[range.upperBound...])
     guard prefix.range(of: #"\d\s*/\s*$"#, options: .regularExpression) == nil,
-          suffix.range(of: #"^\s*/\s*\d"#, options: .regularExpression) == nil else { return nil }
+          suffix.range(of: #"^\s*/\s*\d"#, options: .regularExpression) == nil else { return result }
     if explicit == nil {
         let rest = cleanText(suffix)
         let unsupported = rest.range(of: #"(?i)^(mg|mcg|µg|μg|ug|oz|fl\s*oz|lb|lbs|tsp|tbsp|cups?|tazas?|cucharadas?|cucharaditas?|piezas?|pieces?)\b"#, options: .regularExpression) != nil
-        if unsupported || (!cleanText(prefix).isEmpty && rest.first?.isLetter == true) { return nil }
+        if unsupported || (!cleanText(prefix).isEmpty && rest.first?.isLetter == true) { return result }
     }
     let amount = explicitRecipeAmount(line) ?? (plain.flatMap { Double($0.1.replacingOccurrences(of: ",", with: ".")) }.map { (value: $0, unit: "g") })
-    guard let amount, amount.value.isFinite, amount.value > 0 else { return nil }
+    guard let amount, amount.value.isFinite, amount.value > 0 else { return result }
     var name = line
     name.replaceSubrange(range, with: " ")
-    let term = CSV.normalize(name.replacingOccurrences(of: #"[,;:\t]"#, with: " ", options: .regularExpression))
-    guard !term.isEmpty else { return nil }
-    let exact = catalog.filter { CSV.normalize($0.text("name")) == term }
-    let prefixMatches = catalog.filter { let name = CSV.normalize($0.text("name")); return !name.isEmpty && (name.hasPrefix(term) || term.hasPrefix(name)) }
-    let contains = catalog.filter { let name = CSV.normalize($0.text("name")); return !name.isEmpty && (name.contains(term) || term.contains(name)) }
-    let chosen = !exact.isEmpty ? exact : !prefixMatches.isEmpty ? prefixMatches : contains
-    guard chosen.count == 1, let food = chosen.first,
-          let grams = Domain.grams(amount.value, unit: amount.unit, density: food.number("density_g_ml")),
-          grams.isFinite else { return nil }
-    return RecipeIngredient(food: food, amount: draftNumber(amount.value), unit: amount.unit)
+    func normalized(_ name: String) -> String {
+        CSV.normalize(name.replacingOccurrences(of: #"[,;:\t]"#, with: " ", options: .regularExpression))
+    }
+    let term = normalized(name)
+    guard !term.isEmpty else { return result }
+    let names = catalog.map { (normalized($0.text("name")), $0) }.filter { !$0.0.isEmpty }
+    let exact = names.filter { $0.0 == term }
+    let prefixMatches = names.filter { $0.0.hasPrefix(term) || term.hasPrefix($0.0) }
+    let contains = names.filter { $0.0.contains(term) || term.contains($0.0) }
+    result.matches = selected.map { [$0] } ?? (!exact.isEmpty ? exact : !prefixMatches.isEmpty ? prefixMatches : contains).map { $0.1 }
+    guard result.matches.count == 1, let food = result.matches.first else {
+        if result.matches.count > 1 { result.message = "Elige el alimento para esta línea." }
+        return result
+    }
+    guard let grams = Domain.grams(amount.value, unit: amount.unit, density: food.number("density_g_ml")),
+          grams.isFinite, grams > 0 else {
+        result.message = "Falta densidad. Corrige la cantidad a gramos o elige un alimento con densidad."
+        return result
+    }
+    let canonical = amount.unit == "g" ? grams : Domain.round(grams, 1)
+    guard canonical > 0 else { return result }
+    result.ingredient = RecipeIngredient(food: food, amount: draftNumber(amount.value), unit: amount.unit, canonicalGrams: canonical)
+    return result
 }
 
 private struct RecipeCatalogHits: View {

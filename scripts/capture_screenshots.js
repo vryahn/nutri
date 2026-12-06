@@ -22,7 +22,6 @@ async function clickHref(page, href) {
   const page = await browser.newPage();
   await page.evaluateOnNewDocument(() => {
     localStorage.setItem('nutri-units', 'metric');
-    localStorage.setItem('nutri.dash.preset', JSON.stringify('mes')); // Month → charts densos
   });
 
   // Auto-login (dev flag), luego navegación client-side para no perder sesión
@@ -58,6 +57,9 @@ async function clickHref(page, href) {
   // 2. Dashboard (scroll para renderizar todos los charts)
   await clickHref(page, '/dashboard');
   await sleep(2500);
+  await page.evaluate(() => {
+    [...document.querySelectorAll('button')].find((button) => /^(Mes|Month)$/.test(button.textContent.trim()))?.click();
+  });
   await scrollRender();
   await shot('dashboard', true);
 

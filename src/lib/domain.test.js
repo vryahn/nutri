@@ -9,11 +9,20 @@ import {
   DASH_VARS_BY_KEY, axisUnits, buildDashSeries, dashVarTarget,
   autoAgg, resolveAgg, reduceBucket, bucketRows, mergeFoodResults, normalizeTo100, recipeWeightFromEstimate,
   cleanBounds, classifyBounds, classifyNutrient, impliedBounds, effectiveBound, draftToRows,
-  entryNutrients, isWaterEntry, isWaterSentinel, knownMicros, microCoverage, microCoverageForEntries,
+  entryNutrients, isWaterEntry, isWaterSentinel, lastWaterEntry, knownMicros, microCoverage, microCoverageForEntries,
   addDaysISO, cleanRules, evalRules, DEFICIT_RATE_CAP,
 } from './domain.js';
 
 describe('journal water entries', () => {
+  it('removes the latest take even when the order of diary rows changes after reload', () => {
+    const registered = { id: 'c', grams: 175, created_at: '2026-12-05T17:00:00.003Z', sort_order: 0 };
+    const prior = { id: 'b', grams: 250, created_at: '2026-12-05T17:00:00.002999+00:00', sort_order: 0 };
+    const imported = { id: 'a', grams: 373, created_at: '2026-12-05T08:00:00-06:00', sort_order: null };
+    expect(lastWaterEntry([prior, registered, imported])).toEqual(registered);
+    expect(lastWaterEntry([imported, registered, prior])).toEqual(registered);
+    expect(lastWaterEntry([imported, prior])).toEqual(prior);
+    expect(lastWaterEntry([])).toBeNull();
+  });
   it('finds each water entry once across IDs and preserves foods and recipes', () => {
     const waterMeta = { kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0, micros: { agua_ml: 100 } };
     const rows = [
@@ -229,6 +238,16 @@ describe('computeRecipePer100g', () => {
 });
 
 describe('resolveTarget', () => {
+  it('uses the phase for a historical empty or negative override and preserves zero and range-only exceptions', () => {
+    const day = '2026-11-16';
+    const phase = { valid_from: day, dow: 1, kcal: 2100 };
+    expect(resolveTarget([phase, { day, label: 'Empty', micros: {}, bounds: {} }], day)).toBe(phase);
+    expect(resolveTarget([phase, { day, kcal: -100 }], day)).toBe(phase);
+    expect(resolveTarget([phase, { day, protein_g: 0 }], day)).toEqual({ day, protein_g: 0 });
+    const bounds = { day, bounds: { sodio_mg: { max: 2200 } } };
+    expect(resolveTarget([phase, bounds], day)).toBe(bounds);
+    expect(resolveTarget([phase], '2026-11-09')).toBeNull();
+  });
   it('exact day wins over dow', () => {
     const dateISO = '2026-07-10';
     const dow = weekdayOf(dateISO);
@@ -804,6 +823,16 @@ describe('evalRules', () => {
       expect(row.rules).toEqual(targets[0].rules);
       expect(row.applied_rule.startsWith('r1 ')).toBe(true);
     }
+  });
+
+  it('pauses and resumes proposals without writing targets', () => {
+    const targets = baseTargets({ rulesItems: [{ id: 'r1', kind: 'ritmo_alto', value: 0.25, weeks: 2, delta_carbs_g: -25 }] });
+    const original = structuredClone(targets);
+    const evaluate = (rows) => evalRules({ targets: rows, bodyMetrics: bodyMetrics35(), dailyTotals: dailyTotalsGood(), todayISO: today });
+    const paused = targets.map((row) => ({ ...row, rules: { ...row.rules, paused_until: today } }));
+    expect(evaluate(paused)).toBeNull();
+    expect(evaluate(targets)?.rows[0]?.kcal).toBe(1900);
+    expect(targets).toEqual(original);
   });
 
   it('2) does not fire when adherence deviates 12 % from target', () => {

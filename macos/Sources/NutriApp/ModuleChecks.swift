@@ -13,6 +13,16 @@ func runModuleChecks() async throws {
               parseRecipeLine("12,5 g arroz", catalog: [dryFood])?.grams == 12.5,
               "recipe ingredient, cooked weight and pasted quantity accept decimal commas")
     try check(parseRecipeLine("100 ml leche", catalog: [densityFood])?.grams == 103, "recipe paste uses density")
+    let dupA: Record = ["id": .string("a"), "name": .string("Arroz, blanco")]
+    let dupB: Record = ["id": .string("b"), "name": .string("Arroz, blanco")]
+    let ambiguous = recipePasteLine("  Arroz, blanco, 120", catalog: [dupA, dupB])
+    try check(ambiguous.line == "  Arroz, blanco, 120" && ambiguous.matches.count == 2 && ambiguous.ingredient == nil,
+              "recipe paste preserves ambiguous source and both choices")
+    try check(recipePasteLine(ambiguous.line, catalog: [], selected: dupB).ingredient?.grams == 120,
+              "recipe paste resolves explicitly selected food")
+    let missingDensity = recipePasteLine("  100 ml arroz", catalog: [dryFood])
+    try check(missingDensity.line == "  100 ml arroz" && missingDensity.ingredient == nil && missingDensity.matches.count == 1,
+              "recipe paste retains volume without density")
     try check(parseRecipeLine("100 ml arroz", catalog: [dryFood]) == nil, "recipe paste rejects volume without density")
     try check(parseRecipeLine("arroz -120 g", catalog: [dryFood]) == nil, "recipe paste rejects negative mass")
     try check(parseRecipeLine("arroz 120 mg", catalog: [dryFood]) == nil, "recipe paste rejects unknown mass units")
@@ -28,6 +38,26 @@ func runModuleChecks() async throws {
               recipeCookedEstimate((100, "ml"), estimate: 103) == 103 &&
               recipeCookedEstimate((250, "g"), estimate: 350) == 250, "typed cooked volume requires density and mass wins")
     try checkCatalogFidelity()
+
+    var demo = DemoData()
+    let demoFood = demo.read("foods", [:]).first?.text("id") ?? ""
+    let creationID = UUID().uuidString.lowercased()
+    let recipePayload: Record = [
+        "p_creation_id": .string(creationID), "p_name": .string("Recipe check"),
+        "p_cooked_weight_g": .number(160), "p_source": .string("manual"), "p_portions": .array([]),
+        "p_items": .array([.object(["food_id": .string(demoFood), "grams": .number(150)])])
+    ]
+    let firstSave = try demo.rpc("save_recipe_checked", recipePayload)
+    let repeatedSave = try demo.rpc("save_recipe_checked", recipePayload)
+    try check(!demoFood.isEmpty && firstSave.string == creationID && repeatedSave == firstSave,
+              "demo saves a new recipe and retries with the original ID")
+    let editorID: Record = ["p_recipe_id": .string(creationID)]
+    let originalRecipe = try demo.rpc("recipe_edit_snapshot", editorID)
+    let deletedRecipe = try demo.rpc("delete_recipe_with_snapshot", editorID)
+    let restored = try demo.rpc("restore_recipe", ["p_snapshot": deletedRecipe.object?["undo"] ?? .null])
+    let reopened = try demo.rpc("recipe_edit_snapshot", editorID)
+    try check(restored == firstSave && reopened == originalRecipe, "demo undo restores the exact recipe")
+
 
     var values = TargetValues()
     values.point["potasio_mg"] = "0"
@@ -81,7 +111,7 @@ func runModuleChecks() async throws {
                                  "nutrients": .array([.string("kcal"), .string("unrecognized"), .string("kcal")])], today: today)
     try check(plan.from == key(-91) && plan.to == key(0) && plan.nutrients == ["kcal", "kcal"] && plan.clamped, "ask planner range, schema and cap")
     let future = DashboardAskPlan(["date_from": .string("2030-01-01"), "date_to": .string("2030-02-01")], today: today)
-    try check(future.from == "2029-10-02" && future.to == "2030-01-01" && future.clamped, "ask planner follows web clamp-and-swap")
+    try check(future.from == key(0) && future.to == key(0) && !future.clamped, "ask planner limits both future dates to today")
     try checkDashboardCoverage(today: today)
     try checkBodyDraftRecovery()
     try checkJournalFidelity()

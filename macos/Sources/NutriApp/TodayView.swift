@@ -725,7 +725,7 @@ struct TodayView: View {
                     .disabled(busy)
                 }
             }
-            if nutriPhoneLayout && !waterRows.isEmpty {
+            if !waterRows.isEmpty && (nutriPhoneLayout || filled < 1) {
                 Button(role: .destructive, action: removeLastWater) {
                     Label(store.tr("Quitar último registro de agua"), systemImage: "minus.circle")
                         .font(.subheadline)
@@ -738,21 +738,17 @@ struct TodayView: View {
                 TextField(store.tr(store.units == "us" ? "Cantidad (fl oz)" : "Cantidad (ml)"), text: $waterAmount)
                     .nutriDecimalKeyboard()
                     .font(.nutriMono(16)).nutriInput().onSubmit(addCustomWater)
+                    .accessibilityIdentifier("today.waterAmount")
                 Button(store.tr("Añadir"), action: addCustomWater)
                     .buttonStyle(NutriButtonStyle(.secondary, horizontal: 16))
+                    .accessibilityIdentifier("today.waterAddAmount")
             }
         }
         .padding(16).nutriCard()
     }
 
     private func removeLastWater() {
-        guard let row = waterRows.last else { return }
-        if nutriPhoneLayout {
-            remove(row)
-        } else {
-            do { try store.removeEntry(row.text("id"), row: row) }
-            catch { store.report(error) }
-        }
+        if let row = Domain.lastWaterEntry(waterRows) { remove(row) }
     }
 
     private func waterCaption(_ water: Double, goal: Double?, bounds: Record) -> some View {
@@ -1249,13 +1245,14 @@ struct TodayView: View {
 
     private func registerWater(_ ml: Double, custom: Bool = false) {
         let loggedDay = day
+        let loggedAt = Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(Date.now)
         run(as: "Error al registrar agua.") {
-            try await addWater(ml, on: loggedDay)
+            try await addWater(ml, on: loggedDay, at: loggedAt)
             if custom { waterAmount = "" }
         }
     }
 
-    private func addWater(_ ml: Double, on loggedDay: String) async throws {
+    private func addWater(_ ml: Double, on loggedDay: String, at loggedAt: String) async throws {
         let meta: Record = ["kcal": .number(0), "protein_g": .number(0), "carbs_g": .number(0), "fat_g": .number(0),
                             "micros": .object(["agua_ml": .number(100)])]
         var food: Record?
@@ -1273,26 +1270,18 @@ struct TodayView: View {
             if let id = food?.text("id") { try await store.patchPrefs(["water_food_id": .string(id)]) }
         }
         guard let food, !food.text("id").isEmpty else { throw NutriError("No se encontró el alimento para registrar agua.") }
-        let payload: Record = ["id": .string(UUID().uuidString.lowercased()), "day": .string(loggedDay), "grams": .number(ml),
+        let payload: Record = ["id": .string(UUID().uuidString.lowercased()), "day": .string(loggedDay), "grams": .number(ml), "created_at": .string(loggedAt),
                                "food_id": food["id"] ?? .null, "recipe_id": .null, "meal_label_id": .null]
         let nutrients = meta.merging(food.filter { meta[$0.key] != nil }) { _, known in known }
         let row = payload.merging(Domain.scaled(nutrients, grams: ml)) { _, new in new }
-            .merging(["item": .string("Agua"), "created_at": .string(Date.now.ISO8601Format())]) { _, new in new }
+            .merging(["item": .string("Agua")]) { _, new in new }
         if day == loggedDay { splashWater = waterRows.reduce(0) { $0 + ($1.number("grams") ?? 0) } + ml }
         try store.addEntry(payload, row: row)
     }
 
     private func remove(_ row: Record) {
-        do {
-            try store.removeEntry(row.text("id"), row: row)
-            store.undo(store.tr("Registro borrado")) {
-                var payload = entryPayload(row)
-                payload["day"] = row["day"]
-                payload["id"] = .string(UUID().uuidString.lowercased())
-                payload["sort_order"] = row["sort_order"] ?? .null
-                try store.addEntry(payload, row: row.merging(payload) { _, new in new })
-            }
-        } catch { store.report(error) }
+        do { try store.removeEntry(row) }
+        catch { store.report(error) }
     }
 
     private func copy(from source: String, to destination: String) async throws {
@@ -1938,17 +1927,16 @@ private struct EntryEditor: View {
             payload["id"] = row?["id"] ?? .string(UUID().uuidString.lowercased())
             payload["food_id"] = isRecipe ? .null : .string(id)
             payload["recipe_id"] = isRecipe ? .string(id) : .null
-            if let row, row.text("meal_label_id") == label { payload["sort_order"] = row["sort_order"] }
+            payload["created_at"] = row?["created_at"] ?? .string(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(Date.now))
+            if let row { payload["sort_order"] = row["sort_order"] }
             let nutrients = journalEntryContribution(meta: meta, grams: grams, existing: row)
             let preview = payload.merging(nutrients) { _, new in new }.merging([
                 "item": .string(search), "brand": selected.row["brand"] ?? .null,
-                "created_at": row?["created_at"] ?? .string(Date.now.ISO8601Format()),
                 "meal": labels.first(where: { $0.text("id") == label })?["name"] ?? .null
             ]) { _, new in new }
             if let row {
-                var update = patch
-                if row.text("meal_label_id") != label { update["sort_order"] = .null }
-                try store.editEntry(row.text("id"), patch: update, row: preview)
+                let update = patch.filter { row[$0.key, default: .null] != $0.value }
+                if !update.isEmpty { try store.editEntry(row.text("id"), patch: update, row: preview, base: row) }
             } else {
                 try store.addEntry(payload, row: preview)
             }
@@ -1958,14 +1946,7 @@ private struct EntryEditor: View {
 
     private func remove(_ row: Record) {
         do {
-            try store.removeEntry(row.text("id"), row: row)
-            store.undo(store.tr("Registro borrado")) {
-                var payload = entryPayload(row)
-                payload["day"] = row["day"]
-                payload["id"] = .string(UUID().uuidString.lowercased())
-                payload["sort_order"] = row["sort_order"] ?? .null
-                try store.addEntry(payload, row: row.merging(payload) { _, new in new })
-            }
+            try store.removeEntry(row)
             close()
         } catch { store.report(error) }
     }

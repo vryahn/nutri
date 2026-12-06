@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, Trash2, Search, X, Save } from 'lucide-react';
 import { useSectionAdd } from '../lib/sectionMenu.js';
 import { supabase } from '../lib/supabase.js';
-import { cacheGet, cacheSet } from '../lib/cache.js';
+import { getSessionCache } from '../lib/cache.js';
 import { FOOD_COLUMNS, RECIPE_NUTRIENTS, catalogChanged, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
 import { computeRecipePer100g, groupRecipeIngredients, MICROS, MICROS_DEFAULT, round, isWaterSentinel, nutritionNumber, recipeWeightFromEstimate } from '../lib/domain.js';
 import { useToast } from '../lib/useToast.js';
@@ -46,6 +46,7 @@ function useIsLgUp() {
 }
 
 export default function Recipes() {
+  const { cacheGet, cacheSet } = getSessionCache();
   useLang();
   // SWR: paints the session cache instantly while the background load() refreshes it.
   const [recipes, setRecipes] = useState(() => cacheGet('recipes') || getCatalogSnapshot().recipes
@@ -61,6 +62,7 @@ export default function Recipes() {
   const [sortDir, setSortDir] = useState('asc');
   const [filterSource, setFilterSource] = useState('');
   const searchRef = useRef(null);
+  const editorRequest = useRef(0);
   useSectionAdd('/recipes', () => openEditor({}), !editing);
 
   useEffect(() => {
@@ -122,29 +124,26 @@ export default function Recipes() {
   }
 
   async function openEditor(recipe) {
+    const request = ++editorRequest.current;
     if (!recipe.id) {
-      setEditing({ name: '', cooked_weight_g: '', portions: [], ingredients: [], source: 'manual' });
+      setEditing({ editorId: request, creationId: crypto.randomUUID(), name: '', cooked_weight_g: '', portions: [], ingredients: [], source: 'manual' });
       return;
     }
     const started = getCatalogSession();
-    // The list can paint a cached row before it revalidates, including after a reload.
-    const [{ data: current, error: recipeError }, { data: items, error: itemsError }] = await Promise.all([
-      supabase.from('recipes').select('*').eq('id', recipe.id).maybeSingle(),
-      supabase.from('recipe_items')
-        .select('grams, food_id, foods(id, name, kcal, protein_g, carbs_g, fat_g, micros, density_g_ml, portions)')
-        .eq('recipe_id', recipe.id),
-    ]);
-    if (started !== getCatalogSession()) return;
-    if (recipeError || itemsError || !current) {
+    const { data, error } = await supabase.rpc('recipe_edit_snapshot', { p_recipe_id: recipe.id });
+    if (request !== editorRequest.current || started !== getCatalogSession()) return;
+    if (error || !data?.recipe || !data.revision) {
       showToast(t('No se pudieron cargar las recetas — revisa tu conexión.'));
       return;
     }
+    const { recipe: current, items, revision } = data;
     setEditing({
-      ...recipe,
       ...current,
+      editorId: request,
+      revision,
       cooked_weight_g: current.cooked_weight_g ?? '',
       portions: current.portions || [],
-      ingredients: (items || []).map((i) => ({ food: i.foods, grams: i.grams })),
+      ingredients: items.map((i) => ({ food: i.foods, grams: i.grams })),
     });
   }
 
@@ -162,8 +161,11 @@ export default function Recipes() {
     let error;
     let recipeId;
     try {
-      ({ data: recipeId, error } = await supabase.rpc('save_recipe_atomic', {
+      ({ data: recipeId, error } = await supabase.rpc('save_recipe_checked', {
         p_recipe_id: form.id || null,
+        p_expected: form.revision || null,
+        p_creation_id: form.creationId || null,
+        p_new_foods: form.ingredients.filter((row) => row.isNew).map(({ food }) => stagedFoodPayload(food)),
         p_name: payload.name,
         p_cooked_weight_g: payload.cooked_weight_g,
         p_portions: payload.portions,
@@ -172,12 +174,17 @@ export default function Recipes() {
       }));
     } catch (e) { error = e; }
     if (error) {
+      if (error.code === 'PT409') return t('La receta cambió en otra sesión. Tu borrador sigue abierto. Abre la versión actual para revisar los cambios.');
       if (error.message === 'Ingredient unavailable' || error.code === '23503') {
         return t('Un ingrediente ya no está disponible. Quítalo y elige otro del catálogo.');
       }
       return t('No se pudo guardar la receta. Revisa los datos y la conexión e inténtalo de nuevo.');
     }
     if (started !== getCatalogSession()) return null;
+    const created = form.ingredients.filter((row) => row.isNew).map(({ food }) => ({
+      id: food.id, row: { ...stagedFoodPayload(food), owner: started?.owner },
+    }));
+    if (created.length) catalogChanged(started, 'food', created);
     const saved = { ...payload, name: payload.name.trim() };
     const applySaved = (rows) => rows.map((row) => row.id === recipeId ? { ...row, ...saved } : row);
     const cached = cacheGet('recipes');
@@ -185,7 +192,7 @@ export default function Recipes() {
     setRecipes(applySaved);
     await updateSearchRecipe(started, { ...saved, id: recipeId, owner: started?.owner });
     if (started !== getCatalogSession()) return null;
-    setEditing(null);
+    if (form.editorId === editorRequest.current) setEditing(null);
     load();
     return null;
   }
@@ -194,23 +201,21 @@ export default function Recipes() {
   // that re-inserts the recipe and its ingredients. Consistent with Today.
   async function handleDelete(id) {
     const started = getCatalogSession();
-    const recipe = recipes.find((r) => r.id === id);
-    const { data: items } = await supabase.from('recipe_items').select('food_id, grams').eq('recipe_id', id);
-    if (started !== getCatalogSession()) return;
     setEditing(null);
     setRecipes((rs) => rs.filter((r) => r.id !== id));
-    const { error } = await supabase.from('recipes').delete().eq('id', id);
+    const { data, error } = await supabase.rpc('delete_recipe_with_snapshot', { p_recipe_id: id });
     if (started !== getCatalogSession()) return;
-    if (error) {
+    if (error || !data?.recipe || !data.undo) {
       load();
-      showToast(t('Tiene registros asociados, no se puede borrar.'));
+      showToast(error?.code === '23503' ? t('Tiene registros asociados, no se puede borrar.') : t('No se pudo borrar la receta.'));
       return;
     }
+    const { recipe, undo } = data;
     catalogChanged(started, 'recipe', [{ id }]);
     setUndoData((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoData(null), 5000);
-      return { recipe, items: items || [], timer };
+      return { recipe, undo, timer };
     });
   }
 
@@ -218,18 +223,15 @@ export default function Recipes() {
     if (!undoData) return;
     const started = getCatalogSession();
     clearTimeout(undoData.timer);
-    const { recipe, items } = undoData;
+    const { recipe, undo } = undoData;
     setUndoData(null);
-    const { data, error } = await supabase
-      .from('recipes')
-      .insert({ name: recipe.name, cooked_weight_g: recipe.cooked_weight_g, portions: recipe.portions, source: recipe.source })
-      .select()
-      .single();
-    if (error || started !== getCatalogSession()) return;
-    if (items.length > 0) {
-      await supabase.from('recipe_items').insert(items.map((i) => ({ ...i, recipe_id: data.id })));
+    const { error } = await supabase.rpc('restore_recipe', { p_snapshot: undo });
+    if (started !== getCatalogSession()) return;
+    if (error) {
+      showToast(t('No se pudo deshacer.'));
+      return;
     }
-    await updateSearchRecipe(started, data);
+    await updateSearchRecipe(started, recipe);
     if (started !== getCatalogSession()) return;
     load();
   }
@@ -239,6 +241,7 @@ export default function Recipes() {
     return (
       <div className="px-4 py-4">
         <RecipeForm
+          key={editing.editorId}
           recipe={editing}
           favMicros={favMicros}
           onCancel={() => setEditing(null)}
@@ -404,6 +407,7 @@ export default function Recipes() {
         {editing ? (
           <div className="rounded-2xl bg-surface border border-border p-6">
             <RecipeForm
+              key={editing.editorId}
               recipe={editing}
               favMicros={favMicros}
               onCancel={() => setEditing(null)}
@@ -457,6 +461,19 @@ function mergeIngredient(ingredients, food, grams, procedencia, isNew = false, f
   return next;
 }
 
+function stagedFoodPayload(food) {
+  return {
+    id: food.id,
+    name: food.name,
+    kcal: nutritionNumber(food.kcal),
+    protein_g: nutritionNumber(food.protein_g),
+    carbs_g: nutritionNumber(food.carbs_g),
+    fat_g: nutritionNumber(food.fat_g),
+    micros: food.micros || {},
+    source: food.source || 'gemini',
+  };
+}
+
 function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRecipe }) {
   useLang();
   const units = useUnits();
@@ -477,6 +494,10 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
   const [saveError, setSaveError] = useState('');
   const [pasteText, setPasteText] = useState('');
   const [pasteMsg, setPasteMsg] = useState('');
+  const [pastePending, setPastePending] = useState([]);
+  const [pasting, setPasting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   useEffect(() => {
     if (!query.trim()) {
@@ -514,22 +535,36 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
     setForm((f) => ({ ...f, ingredients: f.ingredients.filter((_, i) => i !== index) }));
   }
 
-  // Paste multiple lines ("200 g arroz") and bulk-add the ones that match the
-  // catalog; those without a match are reported so they can be added manually above.
-  async function addPastedIngredients() {
-    const catalog = (await fetchFoodsForImport()).filter((f) => !isWaterSentinel(f));
-    const parsed = parseIngredientLines(pasteText, catalog);
-    const ok = parsed.filter((p) => p.valid);
-    if (ok.length) {
-      setForm((f) => ({ ...f, ingredients: [...f.ingredients, ...ok.map((p) => ({ food: p.food, grams: p.grams, rowId: crypto.randomUUID() }))] }));
+  function acceptPasted(parsed) {
+    const accepted = parsed.filter((row) => row.valid);
+    const pending = parsed.filter((row) => !row.valid);
+    if (accepted.length) {
+      setForm((f) => ({
+        ...f,
+        ingredients: [...f.ingredients, ...accepted.map((row) => ({ food: row.food, grams: row.grams, rowId: crypto.randomUUID() }))],
+      }));
     }
-    const missed = parsed.length - ok.length;
-    setPasteText('');
-    setPasteMsg(
-      missed > 0
-        ? t('%n añadidos · %m sin coincidencia (agrégalos arriba)').replace('%n', ok.length).replace('%m', missed)
-        : t('%n añadidos').replace('%n', ok.length)
-    );
+    setPastePending(pending);
+    setPasteText(pending.map(({ line }) => line).join('\n'));
+    setPasteMsg(t('%n añadidos').replace('%n', accepted.length));
+  }
+
+  async function addPastedIngredients() {
+    setPasting(true);
+    try {
+      const catalog = (await fetchFoodsForImport({ rejectOnError: true })).filter((f) => !isWaterSentinel(f));
+      acceptPasted(parseIngredientLines(pasteText, catalog));
+    } catch {
+      setPasteMsg(t('No se pudo cargar el catálogo. Intenta de nuevo.'));
+    } finally {
+      setPasting(false);
+    }
+  }
+
+  function choosePastedFood(index, food) {
+    const row = pastePending[index];
+    const [parsed] = parseIngredientLines(row.line, [{ ...food, name: row.name }]);
+    acceptPasted(pastePending.map((item, i) => i === index ? { ...parsed, food } : item));
   }
 
   // --- "Datos con IA" (AI data): decomposition into ingredients ---
@@ -681,19 +716,9 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
     return false;
   }
 
-  // Inserts a staged food (no id) and returns the real row. Shared by the individual
-  // save and the recipe save. Null if the insert fails.
   async function persistNewFood(food) {
     const started = getCatalogSession();
-    const payload = {
-      name: food.name,
-      kcal: nutritionNumber(food.kcal),
-      protein_g: nutritionNumber(food.protein_g),
-      carbs_g: nutritionNumber(food.carbs_g),
-      fat_g: nutritionNumber(food.fat_g),
-      micros: food.micros || {},
-      source: food.source || 'gemini',
-    };
+    const payload = stagedFoodPayload(food);
     const { data, error } = await supabase.from('foods').insert(payload).select(FOOD_COLUMNS).single();
     if (!error && data) catalogChanged(started, 'food', [{ id: data.id, row: data }]);
     return error ? null : data;
@@ -765,7 +790,11 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
   const newFoods = form.ingredients.filter((i) => i.isNew);
 
   async function handleSaveClick() {
-    const started = getCatalogSession();
+    if (savingRef.current) return;
+    if (pasteText.trim()) {
+      setSaveError(t('Resuelve o retira las líneas pendientes del texto pegado antes de guardar.'));
+      return;
+    }
     const weight = form.cooked_weight_g ?? '';
     const portions = (form.portions || []).filter((p) => p.name.trim() || p.grams !== '');
     if (!form.name.trim()) {
@@ -794,30 +823,19 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
       return;
     }
     setSaveError('');
-    const resolved = [];
-    for (let idx = 0; idx < form.ingredients.length; idx++) {
-      const ing = form.ingredients[idx];
-      if (!ing.isNew) {
-        resolved.push(ing);
-        continue;
-      }
-      const saved = await persistNewFood(ing.food);
-      if (started !== getCatalogSession()) return;
-      if (!saved) {
-        // Keeps the already-created ones as non-new so that a retry does not duplicate them.
-        setForm((f) => ({ ...f, ingredients: [...resolved, ...f.ingredients.slice(idx)] }));
-        setSaveError(t('No se pudo crear un alimento nuevo. Intenta de nuevo.'));
-        return;
-      }
-      resolved.push({ food: saved, grams: ing.grams, procedencia: ing.procedencia });
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const error = await onSave({ ...form, portions });
+      if (error) setSaveError(error);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
-    if (newFoods.length) setForm((f) => ({ ...f, ingredients: resolved }));
-    const error = await onSave({ ...form, ingredients: resolved, portions });
-    if (error) setSaveError(error);
   }
 
   return (
-    <div className="flex flex-col gap-4">
+    <fieldset disabled={saving} className="min-w-0 flex flex-col gap-4">
       <div className="flex items-center gap-2">
         <button onClick={onCancel} className="p-2 -ml-2 press" aria-label={t('Volver')}>
           <ChevronLeft size={22} />
@@ -944,7 +962,8 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
               <div className="p-3 flex flex-col gap-2">
                 <textarea
                   value={pasteText}
-                  onChange={(e) => setPasteText(e.target.value)}
+                  onChange={(e) => { setPasteText(e.target.value); setPastePending([]); setPasteMsg(''); }}
+                  disabled={pasting}
                   placeholder={'200 g arroz\n15 ml aceite de oliva\npechuga de pollo, 120'}
                   rows={4}
                   className="w-full rounded-xl bg-surface-2 border border-border p-2 text-sm font-mono resize-y"
@@ -952,12 +971,27 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
                 <button
                   type="button"
                   onClick={addPastedIngredients}
-                  disabled={!pasteText.trim()}
+                  disabled={pasting || !pasteText.trim()}
                   className="min-h-[40px] rounded-xl border border-border text-text-2 press disabled:opacity-60"
                 >
                   {t('Añadir del texto')}
                 </button>
-                {pasteMsg && <p className="text-xs text-text-3" style={{ margin: 0 }}>{pasteMsg}</p>}
+                {pasteMsg && <p className="text-xs text-text-3" role="status" style={{ margin: 0 }}>{pasteMsg}</p>}
+                {pastePending.map((row, index) => (
+                  <div key={index} className="flex flex-col gap-1 text-sm">
+                    <p className="text-text-2">{row.line}</p>
+                    <p className="text-xs text-warn">
+                      {row.warnings.includes('ambiguo') ? t('Elige el alimento para esta línea.') :
+                        row.warnings.includes('sin densidad') ? t('Falta densidad. Corrige la cantidad a gramos o elige un alimento con densidad.') :
+                          t('Revisa el nombre y la cantidad de esta línea.')}
+                    </p>
+                    {row.warnings.includes('ambiguo') && row.matches.map((food) => (
+                      <button type="button" key={food.id} onClick={() => choosePastedFood(index, food)} className="min-h-[44px] rounded-lg border border-border px-2 text-left text-text-2 press">
+                        {food.name}{food.brand ? ` · ${food.brand}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                ))}
               </div>
             </details>
           </div>
@@ -1066,6 +1100,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
             <button
               type="button"
               onClick={handleSaveClick}
+              disabled={saving}
               className="min-h-[44px] px-4 rounded-xl bg-accent-deep text-on-accent font-medium press"
             >
               {t('Confirmar y guardar')}
@@ -1085,7 +1120,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
 
       <button
         onClick={handleSaveClick}
-        disabled={!form.name || form.ingredients.length === 0}
+        disabled={saving || !form.name || form.ingredients.length === 0}
         className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-50"
       >
         {t('Guardar')}
@@ -1099,7 +1134,7 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
           {t('Borrar')}
         </button>
       )}
-    </div>
+    </fieldset>
   );
 }
 

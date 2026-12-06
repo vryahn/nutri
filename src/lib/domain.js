@@ -534,7 +534,7 @@ export function weekdayOf(iso) {
 // Target resolution for a date (§4.4): the per-day override if it exists;
 // otherwise, the dow=weekday(F) row with the highest valid_from <= F.
 export function resolveTarget(targets, dateISO) {
-  const exact = targets.find((t) => t.day === dateISO);
+  const exact = targets.find((t) => t.day === dateISO && !targetValueError(t, true));
   if (exact) return exact;
   const dow = weekdayOf(dateISO);
   const candidates = targets.filter((t) => t.dow === dow && t.valid_from <= dateISO);
@@ -586,6 +586,20 @@ export function cleanBounds(b) {
     if (Object.keys(o).length) out[k] = o;
   }
   return out;
+}
+
+// Bounds can be the only target for a specific date. Zero is a value.
+export function targetValueError(row, override = false) {
+  const values = [
+    ...['kcal', 'protein_g', 'carbs_g', 'fat_g'].map((key) => row[key]),
+    ...Object.values(row.micros || {}),
+    ...Object.values(row.bounds || {}).flatMap((bound) => [bound?.min, bound?.max]),
+  ].filter((value) => value != null && value !== '');
+  if (values.some((value) => !Number.isFinite(Number(value)) || Number(value) < 0)) {
+    return 'Los objetivos y límites deben ser números no negativos.';
+  }
+  if (override && !values.length) return 'Añade un objetivo o límite para esta fecha.';
+  return null;
 }
 
 // —— Phase rules (targets.rules, migration 021) ——————————————————————
@@ -1159,6 +1173,21 @@ export function isWaterSentinel(f) {
 
 export function isWaterEntry(entry, waterFoodId) {
   return Boolean(entry.food_id && !entry.recipe_id && (entry.food_id === waterFoodId || isWaterSentinel(entry)));
+}
+
+export function lastWaterEntry(rows) {
+  const time = (row) => {
+    const raw = row.created_at ?? '';
+    const millis = Date.parse(raw);
+    const fraction = raw.match(/\.(\d{4,})(?=Z|[+-])/i)?.[1];
+    return Number.isFinite(millis) ? millis + Number(`0.${fraction?.slice(3) ?? '0'}`) : -Infinity;
+  };
+  return rows.reduce((latest, row) => {
+    if (!latest) return row;
+    const current = time(row);
+    const previous = time(latest);
+    return current > previous || (current === previous && row.id > latest.id) ? row : latest;
+  }, null);
 }
 
 export function round(n, decimals) {

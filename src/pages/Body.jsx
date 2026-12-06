@@ -75,6 +75,7 @@ export default function Body({ userId }) {
   const [loadedValues, setValues] = useState({}); // strings keyed by metric key, for the inputs
   const [loadedNote, setNote] = useState('');
   const dirty = useRef(false);
+  const [invalidInputs, setInvalidInputs] = useState(() => new Set());
   const [loadedPhotos, setPhotos] = useState([]); // paths in the body-photos bucket for the day
   const photoRevision = useRef(0);
   const photoSync = useSyncExternalStore(subscribeBodyPhotos, bodyPhotoState);
@@ -202,6 +203,11 @@ export default function Body({ userId }) {
 
   function persist(nextValues, nextNote) {
     if (!ready || !userId) return;
+    if (invalidInputs.size || Object.values(nextValues).some((value) =>
+      value !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0))) {
+      showToast(t('Revisa las medidas. Usa valores de cero o mayores.'));
+      return;
+    }
     dirty.current = false;
     setSavedFlash(null);
     const metrics = cleanNumericMap(nextValues);
@@ -260,7 +266,15 @@ export default function Body({ userId }) {
     loadHistory();
   }
 
-  const setField = (key, raw) => {
+  const setField = (key, raw, badInput) => {
+    setInvalidInputs((previous) => {
+      const invalid = badInput || Number(raw) < 0;
+      if (previous.has(key) === invalid) return previous;
+      const next = new Set(previous);
+      if (invalid) next.add(key);
+      else next.delete(key);
+      return next;
+    });
     dirty.current = true;
     setValues((v) => ({ ...v, [key]: raw }));
   };
@@ -268,6 +282,8 @@ export default function Body({ userId }) {
   function changeDate(next) {
     if (next === date) return;
     commit();
+    dirty.current = false;
+    setInvalidInputs(new Set());
     setLoaded(null);
     setSavedFlash(null);
     setDate(next);
@@ -392,12 +408,13 @@ export default function Body({ userId }) {
             step="0.1"
             min="0"
             value={raw}
-            onChange={(e) => setField(m.key, e.target.value)}
+            onChange={(e) => setField(m.key, e.target.value, e.target.validity.badInput)}
             onBlur={commit}
             disabled={!ready || !userId}
             placeholder="–"
             className="w-full bg-transparent tabular-nums outline-none"
             aria-label={t(m.label)}
+            aria-invalid={invalidInputs.has(m.key) || undefined}
           />
           <span className="text-xs text-text-3 shrink-0">{m.unit}</span>
         </div>

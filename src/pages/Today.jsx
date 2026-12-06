@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExt
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Plus, X, GlassWater, Settings, Pencil, Trash2, History, Copy, ClipboardPaste, ArrowLeftRight, Upload, Bookmark, CloudOff, Target, ArrowUpToLine } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
-import { cacheGet, cacheSet, cacheSetIfCurrent } from '../lib/cache.js';
+import { getSessionCache } from '../lib/cache.js';
 import { setSectionMenu, useSectionAdd } from '../lib/sectionMenu.js';
 import { openDatePicker } from '../lib/datePicker.js';
 import { outboxOps, onOutbox, queueInsert, queueUpdate, queueDelete, queueDeleteDay, queueReorder, cachedEntryDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
@@ -38,6 +38,7 @@ import {
   entryNutrients,
   isWaterEntry,
   isWaterSentinel,
+  lastWaterEntry,
   microCoverage,
   knownMicros,
   MICROS,
@@ -588,6 +589,7 @@ function MealTemplatesSheet({ templates, canSave, onSave, onAdd, onDelete, onClo
 }
 
 export default function Today({ userId }) {
+  const { cacheGet, cacheSet, cacheSetIfCurrent } = getSessionCache();
   const lang = useLang();
   const location = useLocation();
   useUnits();
@@ -687,7 +689,7 @@ export default function Today({ userId }) {
   // The queue drains on its own (on 'online' and on returning to the app); here we
   // re-render with it, and refetch once something actually lands so the server's
   // numbers replace the locally computed ones.
-  useEffect(() => onOutbox(({ synced, dropped, failedBatches, storageError, deletedDays = [], changedDays }) => {
+  useEffect(() => onOutbox(({ synced, dropped, conflicted, failedBatches, storageError, deletedDays = [], changedDays }) => {
     setPendingOps(outboxOps());
     if (changedDays?.has(date)) {
       setEntries(cacheGet(`entries:${date}`));
@@ -703,7 +705,7 @@ export default function Today({ userId }) {
       setEntries((entries) => entries.filter((entry) => !ids.has(entry.id)));
       showToast(t('%n registros borrados.').replace('%n', ids.size));
     }
-    if (synced || deletedDays.length) loadDay(true);
+    if (synced || conflicted || deletedDays.length) loadDay(true);
     if (storageError) showToast(t('No se pudo actualizar la cola local. La sincronización se reintentará.'));
     else if (failedBatches) showToast(t('Error al borrar.'));
     else if (dropped) showToast(t('No se pudo guardar un registro — se descartó.'));
@@ -873,6 +875,7 @@ export default function Today({ userId }) {
 
   async function addWater(ml) {
     if (!userId || !(ml > 0)) return;
+    const created_at = new Date().toISOString();
     const started = getCatalogSession();
     const food = await getWaterFood();
     if (started !== getCatalogSession()) return;
@@ -880,13 +883,13 @@ export default function Today({ userId }) {
       showToast(t('Error al registrar agua.'));
       return;
     }
-    const payload = { id: crypto.randomUUID(), day: date, grams: ml, meal_label_id: null, food_id: food.id, recipe_id: null };
+    const payload = { id: crypto.randomUUID(), day: date, grams: ml, meal_label_id: null, food_id: food.id, recipe_id: null, created_at };
     if (!queueInsert(payload, entryNutrients(payload, { ...WATER_META, ...food }, { item: 'Agua' }))) showToast(t(QUEUE_ERROR));
   }
 
   function undoWater() {
-    const last = waterEntries[waterEntries.length - 1];
-    if (last && !queueDelete(last.id, last.day)) showToast(t(QUEUE_ERROR));
+    const last = lastWaterEntry(waterEntries);
+    if (last) deleteEntry(last);
   }
 
   async function loadTargets() {
@@ -1030,12 +1033,12 @@ export default function Today({ userId }) {
     return true;
   }
 
-  // Reinserts it as a new row (the original id is gone): same payload, fresh uuid.
+  // Restore the same UUID, capture time and position, even with deletion still queued.
   function handleUndo() {
     if (!undoData) return;
-    const { day, grams, meal_label_id, food_id, recipe_id, sort_order } = undoData.entry;
-    const payload = { id: crypto.randomUUID(), day, grams, meal_label_id, food_id, recipe_id, sort_order };
-    if (!queueInsert(payload, { ...undoData.entry, id: payload.id })) {
+    const { id, day, grams, meal_label_id, food_id, recipe_id, sort_order, created_at, edit_revision } = undoData.entry;
+    const payload = { id, day, grams, meal_label_id, food_id, recipe_id, sort_order: sort_order ?? 0, created_at, edit_revision };
+    if (!queueInsert(payload, undoData.entry)) {
       showToast(t(QUEUE_ERROR));
       return;
     }
@@ -1996,6 +1999,12 @@ function WaterCard({ waterMl, goalMl, bounds, glassMl, onGlass, onUndo, onCustom
         })}
       </div>
 
+      {waterMl > 0 && filled === 0 && (
+        <button type="button" onClick={onUndo} className="min-h-[44px] text-sm text-danger self-start press">
+          {t('Quitar último registro de agua')}
+        </button>
+      )}
+
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -2105,6 +2114,7 @@ const isOnline = () => navigator.onLine;
 
 // The full catalog supplies per-100 g values and portions even on first use offline.
 function useFoodMeta(foodId, recipeId, selected) {
+  const { cacheGet, cacheSet } = getSessionCache();
   const catalog = useSyncExternalStore(subscribeCatalog, getCatalogSnapshot);
   const online = useSyncExternalStore(subscribeConnection, isOnline);
   const session = getCatalogSession();
@@ -2153,7 +2163,7 @@ function useFoodMeta(foodId, recipeId, selected) {
     }
     void load();
     return () => controller.abort();
-  }, [foodId, recipeId, key, session, online]);
+  }, [foodId, recipeId, key, session, online, cacheSet]);
 
   return { meta, loading: online && !current, hasNutrition: usable(meta) };
 }
@@ -2336,6 +2346,7 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
     const payload = {
       id: crypto.randomUUID(),
       day: date,
+      created_at: new Date().toISOString(),
       grams: Number(finalGrams),
       meal_label_id: labelId || null,
       food_id: selected.type === 'food' ? selected.id : null,
@@ -2497,6 +2508,7 @@ function AddEntrySheet({ date, userId, dayEntries, dayEntriesReady, labels, wate
 // Core of "edit entry": amount, label and the "Aporta" panel. Reused
 // by EditEntrySheet (sheet, <lg) and the inline edit panel (rail, lg+).
 function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview }) {
+  const labelInput = useId();
   const [grams, setGrams] = useState('');
   const [labelId, setLabelId] = useState(entry.meal_label_id || '');
   const { meta: foodMeta } = useFoodMeta(entry.food_id, entry.recipe_id);
@@ -2518,10 +2530,17 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview 
   function handleSubmit(e) {
     e.preventDefault();
     const finalGrams = grams === '' ? entry.grams : Number(grams);
-    const patch = { grams: finalGrams, meal_label_id: labelId || null };
+    const patch = {};
+    if (!(Number(finalGrams) > 0 && Number.isFinite(Number(finalGrams)))) return;
+    if (Number(finalGrams) !== Number(entry.grams)) patch.grams = finalGrams;
+    if (labelId !== (entry.meal_label_id || '')) patch.meal_label_id = labelId || null;
+    if (!Object.keys(patch).length) {
+      onSaved();
+      return;
+    }
     const saved = { ...entry, ...patch };
     const row = Number(finalGrams) === Number(entry.grams) ? saved : entryNutrients(saved, foodMeta, entry);
-    if (!queueUpdate(entry.id, patch, row)) {
+    if (!queueUpdate(entry.id, patch, row, entry)) {
       setSaveError(true);
       return;
     }
@@ -2534,8 +2553,9 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview 
         <AmountField grams={grams} onGrams={setGrams} meta={foodMeta} placeholder={String(entry.grams)} required={false} />
 
         <div className="flex flex-col gap-1">
-          <label className="text-sm text-text-2">{t('Etiqueta')}</label>
+          <label htmlFor={labelInput} className="text-sm text-text-2">{t('Etiqueta')}</label>
           <select
+            id={labelInput}
             value={labelId}
             onChange={(e) => setLabelId(e.target.value)}
             className="input"

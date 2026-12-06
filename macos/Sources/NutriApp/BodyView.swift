@@ -1101,6 +1101,11 @@ func checkBodyDraftRecovery() throws {
           recovered.metrics == ["peso_kg": .number(72.8), "grasa_pct": .number(24)], recovered.note == .null else {
         throw FeatureError("Module check failed · recover and reconcile the correct body draft")
     }
+    let invalid = BodyDraft(metrics: ["peso_kg": "-5"])
+    guard (try? invalid.applying(to: server)) == nil,
+          try BodyDraft(metrics: ["peso_kg": ""]).applying(to: server).metrics == ["grasa_pct": .number(24)] else {
+        throw FeatureError("Module check failed · invalid weight must never erase the confirmed weight")
+    }
     var latestEdit = BodyDraft(metrics: ["peso_kg": "73.1"], note: "")
     try disk.write(latestEdit)
     latestEdit = try disk.read()

@@ -3,10 +3,10 @@ import { useModalFocus } from '../lib/useModalFocus.js';
 import { useEffect, useRef, useState } from 'react';
 import { History, ChevronLeft, ChevronDown, Trash2 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
-import { cacheGet, cacheSet } from '../lib/cache.js';
+import { getSessionCache } from '../lib/cache.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
-import { MICROS, microGroups, PHASE_GOALS, goalLabel, todayISO, addDaysISO, resolveTarget, numOrNull, cleanMicros, cleanBounds, cleanRules, draftToRows, impliedBounds, SODIUM_FLOOR_MG } from '../lib/domain.js';
+import { MICROS, microGroups, PHASE_GOALS, goalLabel, todayISO, addDaysISO, resolveTarget, numOrNull, cleanMicros, cleanBounds, cleanRules, draftToRows, targetValueError, impliedBounds, SODIUM_FLOOR_MG } from '../lib/domain.js';
 import { t, useLang, getLang, locale } from '../lib/i18n.js';
 import SwipeToDelete from '../components/SwipeToDelete.jsx';
 import ConfirmSheet from '../components/ConfirmSheet.jsx';
@@ -169,6 +169,9 @@ function sortGroups(groups) {
 function friendly(error, dupMsg) {
   if (!error) return null;
   if (error.code === '23505') return dupMsg;
+  if (error.code === 'PT409') return t('Los objetivos cambiaron en otra sesión. Tu borrador sigue abierto. Cierra el editor y recarga la página para revisar la versión actual.');
+  if (error.code === 'PT422') return t('Añade un objetivo o límite para esta fecha.');
+  if (error.code === '22023') return t('Revisa la fecha y los valores de los objetivos.');
   return error.message || t('No se pudo guardar.');
 }
 
@@ -186,6 +189,7 @@ function useLgUp() {
 
 // ===== Page =====
 export default function Targets() {
+  const { cacheGet, cacheSet } = getSessionCache();
   useLang();
   // SWR: paints the session cache instantly while the background load() refreshes.
   // The 'targets' key is shared with Today (same select('*') query).
@@ -240,7 +244,7 @@ export default function Targets() {
     if (!cacheGet('targets')) setLoading(true);
     const { data: { session } } = await supabase.auth.getSession();
     setUserId(session?.user?.id || null);
-    const { data, error } = await supabase.from('targets').select('*');
+    const { data, error } = await supabase.rpc('target_edit_rows');
     if (error) { showToast(t('No se pudieron cargar los objetivos — revisa tu conexión.')); setLoading(false); return; }
     setTargets(cacheSet('targets', data || []));
     setLoading(false);
@@ -274,44 +278,39 @@ export default function Targets() {
     load();
   }
 
+  async function writePhase(rows, newVf, original = null, baseline = []) {
+    const errorKey = rows.map((row) => targetValueError(row)).find(Boolean);
+    if (errorKey) return t(errorKey);
+    const { error } = await supabase.rpc('save_target_phase_checked', {
+      p_old_valid_from: original, p_new_valid_from: newVf, p_rows: rows, p_expected: baseline.map((row) => row._revision ?? null),
+    });
+    return friendly(error, t('Ya existe una fase que aplica desde esa fecha.'));
+  }
+
   async function corregirFase(draft) {
-    const rows = draftToRows(draft.groups, { validFrom: vigenteVf, label: draft.label, description: draft.description, goal: draft.goal, owner: userId, rules: rulesOf(vigenteVf) });
-    const { error } = await supabase.from('targets').upsert(rows, { onConflict: 'owner,dow,valid_from' });
-    if (error) return friendly(error, t('No se pudo corregir la fase.'));
-    afterVigenteSave();
-    return null;
+    const original = draft.original;
+    const rows = draftToRows(draft.groups, { validFrom: original, label: draft.label, description: draft.description, goal: draft.goal, owner: userId, rules: draft.rules });
+    const error = await writePhase(rows, original, original, draft.baseline);
+    if (!error) afterVigenteSave();
+    return error;
   }
   async function nuevaFaseDesdeHoy(draft) {
     const rows = draftToRows(draft.groups, { validFrom: today, label: draft.label, description: draft.description, goal: draft.goal, owner: userId });
-    const { error } = await supabase.from('targets').insert(rows);
-    if (error) return friendly(error, t('Ya existe una fase que aplica desde hoy.'));
-    afterVigenteSave();
-    return null;
+    const error = await writePhase(rows, today);
+    if (!error) afterVigenteSave();
+    return error;
   }
   async function saveNewPhase(draft) {
-    if (phaseVfs.includes(draft.validFrom)) return t('Ya existe una fase que aplica desde esa fecha.');
     const rows = draftToRows(draft.groups, { validFrom: draft.validFrom, label: draft.label, description: draft.description, goal: draft.goal, owner: userId });
-    const { error } = await supabase.from('targets').insert(rows);
-    if (error) return friendly(error, t('Ya existe una fase que aplica desde esa fecha.'));
-    setSheet(null);
-    load();
-    return null;
+    const error = await writePhase(rows, draft.validFrom);
+    if (!error) { setSheet(null); load(); }
+    return error;
   }
   async function saveProgramada(oldVf, draft) {
-    const newVf = draft.validFrom;
-    if (newVf !== oldVf && phaseVfs.includes(newVf)) return t('Ya existe una fase que aplica desde esa fecha.');
-    const rules = rulesOf(oldVf);
-    const rows = draftToRows(draft.groups, { validFrom: newVf, label: draft.label, description: draft.description, goal: draft.goal, owner: userId, rules });
-    let error;
-    try {
-      ({ error } = await supabase.rpc('replace_phase_atomic', {
-        p_old_valid_from: oldVf, p_new_valid_from: newVf, p_rows: rows,
-      }));
-    } catch (e) { error = e; }
-    if (error) return friendly(error, t('No se pudo guardar la fase.'));
-    setSheet(null);
-    load();
-    return null;
+    const rows = draftToRows(draft.groups, { validFrom: draft.validFrom, label: draft.label, description: draft.description, goal: draft.goal, owner: userId, rules: draft.rules });
+    const error = await writePhase(rows, draft.validFrom, oldVf, draft.baseline);
+    if (!error) { setSheet(null); load(); }
+    return error;
   }
   // The only edit allowed on a past phase: its goal. The values are never
   // touched (rewriting them would recompute historical adherence), but without
@@ -333,7 +332,9 @@ export default function Targets() {
     setSheet(null);
     load();
   }
-  async function saveOverride(draft, id) {
+  async function saveOverride(draft) {
+    const rawError = targetValueError(draft.values, true);
+    if (rawError) return t(rawError);
     const payload = {
       day: draft.day,
       label: draft.label.trim() || null,
@@ -344,37 +345,36 @@ export default function Targets() {
       micros: cleanMicros(draft.values.micros),
       bounds: cleanBounds(draft.values.bounds),
     };
-    const { error } = id
-      ? await supabase.from('targets').update(payload).eq('id', id)
-      : await supabase.from('targets').insert({ owner: userId, ...payload });
+    const errorKey = targetValueError(payload, true);
+    if (errorKey) return t(errorKey);
+    const { error } = await supabase.rpc('save_target_override_checked', {
+      p_row: payload, p_expected: draft.baseline && { id: draft.baseline.id, _revision: draft.baseline._revision },
+    });
     if (error) return friendly(error, t('Ya existe una fecha específica para ese día.'));
     setSheet(null);
     load();
     return null;
   }
   async function deleteOverride(id) {
-    const row = targets.find((tg) => tg.id === id);
-    setTargets((ts) => ts.filter((t) => t.id !== id)); // optimistic, without confirmation (§2.3): the safety net is the "Undo"
-    const { error } = await supabase.from('targets').delete().eq('id', id);
-    if (error) {
+    setTargets((ts) => ts.filter((t) => t.id !== id)); // optimistic, with an undo action
+    const { data: snapshot, error } = await supabase.rpc('delete_target_override', { p_id: id });
+    if (error || !snapshot) {
       load();
       return;
     }
     setUndoOverride((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoOverride(null), 5000);
-      return { row, timer };
+      return { snapshot, timer };
     });
   }
 
-  // Reinserts the override with the same fields saveOverride writes (without id:
-  // the row is recreated; nothing references it).
   async function undoDeleteOverride() {
     if (!undoOverride) return;
     clearTimeout(undoOverride.timer);
-    const { day, label, kcal, protein_g, carbs_g, fat_g, micros, bounds } = undoOverride.row;
+    const { snapshot } = undoOverride;
     setUndoOverride(null);
-    const { error } = await supabase.from('targets').insert({ owner: userId, day, label, kcal, protein_g, carbs_g, fat_g, micros, bounds: bounds || {} });
+    const { error } = await supabase.rpc('restore_target_override', { p_snapshot: snapshot });
     if (error) showToast(t('No se pudo deshacer.'));
     load();
   }
@@ -533,7 +533,7 @@ export default function Targets() {
               initialEditing
               forceCollapse
               onSave={async (d) => {
-                const err = await saveOverride(d, null);
+                const err = await saveOverride(d);
                 if (!err) collapseNewOverride();
                 return err;
               }}
@@ -560,7 +560,7 @@ export default function Targets() {
                       initialEditing
                       forceCollapse
                       onSave={async (d) => {
-                        const err = await saveOverride(d, ov.id);
+                        const err = await saveOverride(d);
                         if (!err) collapseOverride(ov.id);
                         return err;
                       }}
@@ -659,14 +659,14 @@ export default function Targets() {
           if (!ov) return null;
           return (
             <Sheet onClose={() => setSheet(null)}>
-              <OverrideCard variant="override" override={ov} faseFor={faseFor} onSave={(d) => saveOverride(d, ov.id)} onCancel={() => setSheet(null)} />
+              <OverrideCard variant="override" override={ov} faseFor={faseFor} onSave={(d) => saveOverride(d)} onCancel={() => setSheet(null)} />
             </Sheet>
           );
         })()}
 
       {sheet?.type === 'newOverride' && (
         <Sheet onClose={() => setSheet(null)}>
-          <OverrideCard variant="newOverride" override={null} faseFor={faseFor} initialEditing onSave={(d) => saveOverride(d, null)} onCancel={() => setSheet(null)} />
+          <OverrideCard variant="newOverride" override={null} faseFor={faseFor} initialEditing onSave={(d) => saveOverride(d)} onCancel={() => setSheet(null)} />
         </Sheet>
       )}
 
@@ -746,6 +746,9 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
       goal: goal || '',
       validFrom: validFrom || todayISO(),
       groups: week ? draftFromWeek(week) : emptyWeekGroups(),
+      baseline: (week || []).filter(Boolean),
+      original: validFrom,
+      rules: phaseRules,
     };
   }
   function startEdit() {
@@ -761,7 +764,8 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
   }
   async function save() {
     setBusy(true);
-    const err = await onSave(draft);
+    const rawError = draft.groups?.map(({ values }) => targetValueError(values)).find(Boolean);
+    const err = rawError ? t(rawError) : await onSave(draft);
     setBusy(false);
     if (err) setSaveError(typeof err === 'string' ? err : t('No se pudo guardar.'));
   }
@@ -907,12 +911,12 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
 function OverrideCard({ variant, override, faseFor, initialEditing = false, forceCollapse = false, onSave, onCancel }) {
   const today = todayISO();
   const [editing, setEditing] = useState(initialEditing);
-  const [draft, setDraft] = useState(() => ({ day: override?.day || today, label: override?.label || '', values: valuesOf(override) }));
+  const [draft, setDraft] = useState(() => ({ day: override?.day || today, label: override?.label || '', values: valuesOf(override), baseline: override ?? null }));
   const [saveError, setSaveError] = useState('');
   const [busy, setBusy] = useState(false);
 
   function startEdit() {
-    setDraft({ day: override?.day || today, label: override?.label || '', values: valuesOf(override) });
+    setDraft({ day: override?.day || today, label: override?.label || '', values: valuesOf(override), baseline: override ?? null });
     setSaveError('');
     setEditing(true);
   }
