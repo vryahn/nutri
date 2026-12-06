@@ -1805,6 +1805,17 @@ extension NutriUITests {
         try XCTContext.runActivity(named: "Medidas") { _ in
             try app.performAccessibilityAudit(for: .sufficientElementDescription)
         }
+
+        let measurement = app.descendants(matching: .any)["body.derived.ffm_kg"]
+        XCTAssertTrue(measurement.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(measurement.label, "Masa libre de grasa")
+        XCTAssertEqual(measurement.value as? String, "57.24 kg", measurement.debugDescription)
+
+        let formula = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Masa libre de grasa = ")).firstMatch
+        XCTAssertTrue(formula.waitForExistence(timeout: 5), app.debugDescription)
+        let formulaText = formula.label
+        formula.tap()
+        XCTAssertTrue(app.staticTexts[formulaText].waitForExistence(timeout: 5), app.debugDescription)
     }
 
     @objc

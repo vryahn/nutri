@@ -511,20 +511,26 @@ struct BodyView: View {
             Text(store.tr("Derivadas")).font(.nutriSans(12)).foregroundStyle(palette.text3)
             LazyVGrid(columns: grid, spacing: 12) {
                 ForEach(BodyMetric.derived) { metric in
+                    let value = derived.number(metric.key).map { numberText($0) }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) {
                             Text(store.tr(metric.label))
+                                .accessibilityHidden(true)
                             NutriHintButton(text: "\(store.tr(metric.label)) = \(store.tr(formulas[metric.key] ?? ""))") {
                                 NutriIcon("circle-help", size: 12)
                             }
                         }.font(.nutriSans(12)).foregroundStyle(palette.text3)
                         HStack {
-                            Text(derived.number(metric.key).map { numberText($0) } ?? "–").font(.nutriSans(16)).monospacedDigit().foregroundStyle(palette.text2)
+                            Text(value ?? "–").font(.nutriSans(16)).monospacedDigit().foregroundStyle(palette.text2)
                             Spacer()
                             Text(metric.unit).font(.nutriSans(12)).foregroundStyle(palette.text3)
                         }.padding(.horizontal, 12).frame(height: 44)
                             .background(palette.surface2, in: RoundedRectangle(cornerRadius: 12))
                             .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, style: StrokeStyle(dash: [4, 3])) }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(store.tr(metric.label))
+                            .accessibilityValue(value.map { "\($0) \(metric.unit)" } ?? store.tr("Sin datos"))
+                            .accessibilityIdentifier("body.derived.\(metric.key)")
                     }
                 }
             }

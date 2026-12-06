@@ -915,9 +915,6 @@ private struct PhoneContextDock: View {
                 .modifier(PhoneDockGlass(tint: nil))
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(store.tr("Navegación"))
-        .accessibilityIdentifier("context.dock")
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
         .background(alignment: .bottom) {
@@ -928,6 +925,9 @@ private struct PhoneContextDock: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(store.tr("Navegación"))
+        .accessibilityIdentifier("context.dock")
     }
 
     @available(iOS 27, *)

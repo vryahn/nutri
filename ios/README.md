@@ -57,4 +57,6 @@ En el simulador de iPhone SE de 375 puntos con iOS 18.5 pasaron 42 pruebas de la
 
 La compilación 12 se probó en un iPhone Air con iOS 27.2.1. Con el teclado que ofrecía coma decimal se guardaron y reabrieron 12,5 g de ingrediente tecleados y 12,64 g pegados. Al editar el primero a 1,25 oz, se recuperaron 35,4 g y el segundo conservó sus 12,64 g. En Medidas, una interrupción simulada de la respuesta de subida y borrado permitió comprobar la recuperación de la misma foto al cerrar y reabrir, incluida la igualdad de su contenido.
 
+En la demo de la compilación 12, con modo avión activo y Wi‑Fi apagado, se creó una ingesta de 173 g y se arrastró de Desayuno a Comida mientras mostraba ☁️. Al cerrar y reabrir el proceso sin red, la tarjeta seguía pendiente en Comida. Tras recuperar Wi‑Fi, la nube desapareció y la base de datos confirmó una sola ingesta con su identificador original, los 173 g y 133,7 kcal. Se eliminó el registro de prueba y se verificó el borrado en el teléfono y el servidor.
+
 Las pruebas opcionales de datos móviles y rendimiento se ejecutan sobre la copia Release de QA, que usa su propia demo y su propio llavero. [Pruebas en dispositivo](NutriUITests/NutriDeviceTests.swift)
