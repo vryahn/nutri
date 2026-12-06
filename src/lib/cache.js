@@ -32,24 +32,35 @@ function schedulePersist() {
   scheduled = true;
   setTimeout(() => {
     scheduled = false;
-    const obj = {};
-    for (const [k, v] of store) if (persistable(k)) obj[k] = v;
-    try {
-      localStorage.setItem(KEY, JSON.stringify(obj));
-    } catch {
-      // Quota exceeded or storage blocked: give up on persisting for this session
-      // rather than retrying on every set. The cache keeps working in memory.
-      persistOff = true;
-      try { localStorage.removeItem(KEY); } catch { /* nothing else to do */ }
-    }
+    persist();
   }, 0);
 }
 
+function persist() {
+  if (persistOff) return;
+  const obj = {};
+  for (const [k, v] of store) if (persistable(k)) obj[k] = v;
+  try {
+    localStorage.setItem(KEY, JSON.stringify(obj));
+  } catch {
+    // Quota exceeded or storage blocked: the cache keeps working in memory.
+    persistOff = true;
+    try { localStorage.removeItem(KEY); } catch { /* nothing else to do */ }
+  }
+}
+
 export const cacheGet = (key) => store.get(key);
-export const cacheSet = (key, value) => {
+export const cacheSet = (key, value, { immediate = false } = {}) => {
   store.set(key, value);
-  if (persistable(key)) schedulePersist();
+  if (persistable(key)) {
+    if (immediate) persist();
+    else schedulePersist();
+  }
   return value;
+};
+export const cacheSetIfCurrent = (key, previous, value) => {
+  const current = cacheGet(key);
+  return current === previous ? cacheSet(key, value) : current;
 };
 export const cacheClear = () => {
   store.clear();

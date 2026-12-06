@@ -4,10 +4,10 @@ import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExt
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Plus, X, GlassWater, Settings, Pencil, Trash2, History, Copy, ClipboardPaste, ArrowLeftRight, Upload, Bookmark, CloudOff, Target, ArrowUpToLine } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
-import { cacheGet, cacheSet } from '../lib/cache.js';
+import { cacheGet, cacheSet, cacheSetIfCurrent } from '../lib/cache.js';
 import { setSectionMenu, useSectionAdd } from '../lib/sectionMenu.js';
 import { openDatePicker } from '../lib/datePicker.js';
-import { outboxOps, onOutbox, queueInsert, queueUpdate, queueDelete, queueDeleteDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
+import { outboxOps, onOutbox, queueInsert, queueUpdate, queueDelete, queueDeleteDay, queueReorder, cachedEntryDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
 import { prefetchFrequent, refreshFrequent, getFrequent, cachedFrequent, cachedFrequency } from '../lib/frequent.js';
 import {
   prefetchCatalog, searchCatalog, normalizeCatalogQuery, catalogItemKey,
@@ -47,7 +47,7 @@ import {
 } from '../lib/domain.js';
 import { goalBounds, goalScale, goalTone } from '../lib/goalDisplay.js';
 import { todayNutrients, TODAY_MACROS } from '../lib/todayNutrients.js';
-import { DndContext, DragOverlay, MouseSensor, TouchSensor, closestCenter, closestCorners, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
+import { DndContext, DragOverlay, MouseSensor, TouchSensor, closestCenter, closestCorners, pointerWithin, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 
 const ImportSheet = lazy(() => import('../components/ImportSheet.jsx'));
@@ -595,12 +595,12 @@ export default function Today({ userId }) {
   const [date, setDate] = useState(todayISO());
   // SWR: renders the session cache instantly and the background refetch updates it.
   // Entries cached per date; 'targets' is shared with the Metas page.
-  const [entries, setEntries] = useState(() => cacheGet(`entries:${todayISO()}`) || []);
+  const [entries, setEntries] = useState(() => cachedEntryDay(date, userId) ?? []);
   const dayRequest = useRef(0);
-  const [entriesDate, setEntriesDate] = useState(() => cacheGet(`entries:${todayISO()}`) ? todayISO() : null);
+  const [entriesDate, setEntriesDate] = useState(() => cachedEntryDay(date, userId) ? date : null);
   const [labels, setLabels] = useState(() => cacheGet('labels') || []);
   const [targets, setTargets] = useState(() => cacheGet('targets') || []);
-  const [loading, setLoading] = useState(() => !cacheGet(`entries:${todayISO()}`));
+  const [loading, setLoading] = useState(() => !cachedEntryDay(date, userId));
   const [adding, setAdding] = useState(null); // { labelId } | null
   const [importing, setImporting] = useState(false);
   const [editing, setEditing] = useState(null); // entry being edited
@@ -674,10 +674,10 @@ export default function Today({ userId }) {
   useEffect(() => {
     // On date change, render the new day's cache BEFORE the refetch —
     // without this, the previous day's entries would show while loading.
-    const cached = cacheGet(`entries:${date}`);
+    const cached = cachedEntryDay(date, userId);
     // Paints the new day's cache BEFORE the refetch; without it the previous day's rows stay on screen while loading.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (cached) { setEntries(cached); setEntriesDate(date); }
+    if (cached) { setEntries(cached); setEntriesDate(date); setLoading(false); }
     else setEntriesDate(null);
     loadDay();
   // `loadDay` is rebuilt every render: the day is the dependency on purpose.
@@ -687,8 +687,12 @@ export default function Today({ userId }) {
   // The queue drains on its own (on 'online' and on returning to the app); here we
   // re-render with it, and refetch once something actually lands so the server's
   // numbers replace the locally computed ones.
-  useEffect(() => onOutbox(({ synced, dropped, failedBatches, storageError, deletedDays = [] }) => {
+  useEffect(() => onOutbox(({ synced, dropped, failedBatches, storageError, deletedDays = [], changedDays }) => {
     setPendingOps(outboxOps());
+    if (changedDays?.has(date)) {
+      setEntries(cacheGet(`entries:${date}`));
+      setEntriesDate(date);
+    }
     for (const batch of deletedDays) {
       const cached = cacheGet(`entries:${batch.day}`);
       const ids = new Set(batch.ids);
@@ -882,7 +886,7 @@ export default function Today({ userId }) {
 
   function undoWater() {
     const last = waterEntries[waterEntries.length - 1];
-    if (last && !queueDelete(last.id)) showToast(t(QUEUE_ERROR));
+    if (last && !queueDelete(last.id, last.day)) showToast(t(QUEUE_ERROR));
   }
 
   async function loadTargets() {
@@ -910,7 +914,9 @@ export default function Today({ userId }) {
   async function loadDay(silent = false) {
     const started = getCatalogSession();
     const request = ++dayRequest.current;
-    if (!silent && !cacheGet(`entries:${date}`)) setLoading(true);
+    const key = `entries:${date}`;
+    const previous = cacheGet(key);
+    if (!silent && !cachedEntryDay(date, userId)) setLoading(true);
     const { data, error } = await supabase
       .from('entry_nutrients')
       .select('*')
@@ -919,7 +925,8 @@ export default function Today({ userId }) {
       .order('created_at');
     if (request !== dayRequest.current || started !== getCatalogSession()) return;
     if (error) { showToast(t('No se pudo cargar el día — revisa tu conexión.')); setLoading(false); return; }
-    setEntries(cacheSet(`entries:${date}`, data || []));
+    // A queued write can be acknowledged while the diary request is in flight.
+    setEntries(cacheSetIfCurrent(key, previous, data || []) ?? []);
     setEntriesDate(date);
     setLoading(false);
   }
@@ -956,7 +963,7 @@ export default function Today({ userId }) {
     setDragOverSection(labelId == null ? 'none' : labelId);
   }
 
-  async function handleDragEnd({ active, over }) {
+  function handleDragEnd({ active, over }) {
     setActiveEntry(null);
     setDragOverSection(null);
     setDraggingSection(null);
@@ -971,54 +978,34 @@ export default function Today({ userId }) {
       persistLabelOrder(arrayMove(labels, oldIndex, newIndex));
       return;
     }
-    if (data?.type !== 'card') return;
-    const overId = String(over.id);
-    if (overId === active.id) return; // dropped onto itself
-    const moving = entries.find((e) => e.id === data.entryId);
-    if (!moving) return;
-    // Destination label: direct section (container) or that of the card it was dropped onto.
-    const overLabel = overId.startsWith('section-')
-      ? (overId === 'section-none' ? null : overId.slice('section-'.length))
-      : (entries.find((e) => `card-${e.id}` === overId)?.meal_label_id ?? null);
-    // New global order: remove the card and reinsert it at the destination position.
-    // groupByLabel groups by meal_label_id preserving the array order, so the
-    // global order within a group == the section's visual order.
-    const others = entries.filter((e) => e.id !== moving.id);
-    let idx;
-    if (overId.startsWith('section-')) {
-      let last = -1; // insert after the last card of that label (end of section)
-      others.forEach((e, i) => { if ((e.meal_label_id ?? null) === overLabel) last = i; });
-      idx = last + 1;
+    const target = over.data.current;
+    if (data?.type !== 'card' || !target || over.id === active.id) return;
+    const from = groups.find((group) => group.id === data.labelId);
+    const to = groups.find((group) => group.id === target.labelId);
+    const moving = from?.items.find((entry) => entry.id === data.entryId);
+    if (!moving || !to) return;
+
+    const fromIndex = from.items.indexOf(moving);
+    const toIndex = target.type === 'section' ? to.items.length : to.items.findIndex((entry) => entry.id === target.entryId);
+    if (toIndex === -1) return;
+    let sections;
+    if (from === to) {
+      const index = Math.min(toIndex, from.items.length - 1);
+      if (fromIndex === index) return;
+      sections = [arrayMove(from.items, fromIndex, index)];
     } else {
-      idx = others.findIndex((e) => `card-${e.id}` === overId);
-      if (idx === -1) idx = others.length;
-      else {
-        // arrayMove semantics: when dragging downward, the target card has already
-        // shifted one index up within `others` — insert AFTER it, not before
-        // (otherwise an adjacent downward swap ends up equal to the original order).
-        const movingIdx = entries.findIndex((e) => e.id === moving.id);
-        const overIdx = entries.findIndex((e) => `card-${e.id}` === overId);
-        if (movingIdx < overIdx) idx += 1;
-      }
+      const destination = [...to.items];
+      destination.splice(toIndex, 0, moving);
+      sections = [from.items.filter((entry) => entry.id !== moving.id), destination];
     }
-    const movedEntry = { ...moving, meal_label_id: overLabel };
-    const next = [...others.slice(0, idx), movedEntry, ...others.slice(idx)];
-    setEntries(next); // optimistic (render uses the array order + meal_label_id)
-    // Persist: renumber sort_order for the affected sections (origin and destination)
-    // and the moved card's meal_label_id.
-    const affected = new Set([moving.meal_label_id ?? null, overLabel]);
-    const counters = new Map();
-    const updates = [];
-    for (const e of next) {
-      const L = e.meal_label_id ?? null;
-      const so = counters.get(L) ?? 0;
-      counters.set(L, so + 1);
-      if (affected.has(L)) updates.push({ id: e.id, meal_label_id: e.meal_label_id, sort_order: so });
+    const positions = sections.flatMap((rows) => rows.flatMap((entry, index) => {
+      const changedLabel = entry.id === moving.id && from !== to;
+      if (entry.sort_order === index && !changedLabel) return [];
+      return [{ id: entry.id, sort_order: index, ...(changedLabel ? { meal_label_id: to.id } : {}) }];
+    }));
+    if (positions.length && !queueReorder(date, positions, entriesDate === date ? entries : [])) {
+      showToast(t(QUEUE_ERROR));
     }
-    const results = await Promise.all(
-      updates.map((u) => supabase.from('entries').update({ meal_label_id: u.meal_label_id, sort_order: u.sort_order }).eq('id', u.id))
-    );
-    if (results.some((r) => r.error)) loadDay(true);
   }
 
   function handleDragCancel() {
@@ -1031,7 +1018,7 @@ export default function Today({ userId }) {
   // Unified delete (swipe/hover icon in Hoy and the editor's "Borrar" button): optimistic
   // UI + toast with "Deshacer" for 5 s that reinserts the entry exactly as it was.
   function deleteEntry(entry) {
-    if (!queueDelete(entry.id)) {
+    if (!queueDelete(entry.id, entry.day)) {
       showToast(t(QUEUE_ERROR));
       return false;
     }
@@ -1633,7 +1620,8 @@ export default function Today({ userId }) {
 
 // While dragging a section it must only collide with other sections (otherwise,
 // closestCorners would resolve `over` to an inner card and the reorder would fail).
-// While dragging a card, closestCorners resolves to the sibling card or the container.
+// A card can overlap a different section from the pointer, especially when the
+// page scrolls during the drag. Prefer actual destinations under the pointer.
 function collisionDetectionStrategy(args) {
   if (args.active?.data?.current?.type === 'section') {
     return closestCenter({
@@ -1641,7 +1629,10 @@ function collisionDetectionStrategy(args) {
       droppableContainers: args.droppableContainers.filter((c) => String(c.id).startsWith('section-')),
     });
   }
-  return closestCorners(args);
+  if (!args.pointerCoordinates) return closestCorners(args);
+  const hits = pointerWithin(args);
+  const card = hits.find(({ id }) => String(id).startsWith('card-'));
+  return card ? [card] : hits;
 }
 
 // One section per label (even if empty), in the order of `labels`
@@ -1833,7 +1824,6 @@ function SwipeCard({ entry: e, labelId, editing, onEdit, onDelete }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: `card-${e.id}`,
     data: { type: 'card', entryId: e.id, labelId },
-    disabled: e._pending, // reordering writes sort_order by id: pointless before it syncs
   });
   // Sortable's transform → the neighboring cards "make room". The active card is
   // rendered by the DragOverlay, so we do not move it here (!isDragging).

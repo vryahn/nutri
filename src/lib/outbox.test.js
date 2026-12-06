@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { todayISO } from './domain.js';
 
 // The queue is module state: each test re-imports it fresh with its own fake client.
 const calls = [];
@@ -19,6 +20,7 @@ vi.mock('./supabase.js', () => {
   };
   return {
     supabase: {
+      rpc: (name, args) => chain(name)({ ...args }),
       from: () => ({
         insert: (row) => chain('insert')({ ...row }),
         update: (patch) => chain('update')({ ...patch }),
@@ -102,6 +104,181 @@ describe('outbox queue', () => {
     const ob = await fresh();
     const queue = [{ id: 'a', op: 'insert', row: row('a'), payload: {} }];
     expect(ob.applyOutbox([row('a')], '2026-09-05', queue).map((e) => e.id)).toEqual(['a']);
+  });
+
+  it('restores two moves of a pending insert and sends each atomic batch after the insert replay', async () => {
+    const ob = await fresh();
+    const day = '2026-09-05';
+    const base = [{ ...row('b'), meal_label_id: 'dinner', sort_order: 0 }];
+    const incoming = { ...row('a'), meal_label_id: null, sort_order: null, grams: 137.4, kcal: 120.6 };
+    const server = new Map(base.map((entry) => [entry.id, entry]));
+    responder = ({ op }) => {
+      if (op === 'insert') server.set('a', { ...incoming, sort_order: 0 });
+      return { error: new TypeError('response lost') };
+    };
+    ob.queueInsert({ id: 'a', day, meal_label_id: null, grams: 137.4 }, incoming);
+    await ob.flushOutbox();
+    ob.queueReorder(day, [
+      { id: 'a', sort_order: 0, meal_label_id: 'dinner' },
+      { id: 'b', sort_order: 1 },
+    ], base);
+    ob.queueReorder(day, [{ id: 'b', sort_order: 0 }, { id: 'a', sort_order: 1 }], base);
+    await ob.flushOutbox();
+
+    const reloaded = await fresh();
+    const pending = reloaded.applyOutbox(reloaded.cachedEntryDay(day, 'fixture-user'), day);
+    expect(pending.map((entry) => entry.id)).toEqual(['b', 'a']);
+    expect(pending[1]).toMatchObject({ grams: 137.4, kcal: 120.6, meal_label_id: 'dinner', _pending: true });
+    expect(reloaded.cachedEntryDay(day, 'other-user')).toBeUndefined();
+
+    responder = ({ op, payload }) => {
+      if (op === 'insert') return { error: { code: '23505' } };
+      expect(op).toBe('reorder_entries');
+      expect(payload.p_day).toBe(day);
+      for (const { id, ...patch } of payload.p_changes) server.set(id, { ...server.get(id), ...patch });
+      return { error: null };
+    };
+    await reloaded.flushOutbox();
+    await reloaded.flushOutbox();
+    expect(calls.map((call) => call.op)).toEqual(['insert', 'reorder_entries', 'reorder_entries']);
+    expect(reloaded.outboxOps()).toEqual([]);
+    expect(server.size).toBe(2);
+    expect(server.get('a')).toMatchObject({ id: 'a', grams: 137.4, kcal: 120.6, meal_label_id: 'dinner', sort_order: 1 });
+    expect(reloaded.cachedEntryDay(day, 'fixture-user').map((entry) => entry.id)).toEqual(['b', 'a']);
+  });
+
+  it('shows the confirmed insert when the move is still offline, then applies a later edit in order', async () => {
+    const ob = await fresh();
+    const day = '2026-09-05';
+    const incoming = { ...row('a'), meal_label_id: 'breakfast' };
+    responder = ({ op }) => op === 'insert' ? { error: null } : { error: new TypeError('offline') };
+    ob.queueInsert({ id: 'a', day, meal_label_id: 'breakfast', grams: 100 }, incoming);
+    ob.queueReorder(day, [{ id: 'a', sort_order: 0, meal_label_id: null }], []);
+    ob.queueUpdate('a', { grams: 175 }, { ...incoming, grams: 175, meal_label_id: null });
+    await ob.flushOutbox();
+    const reloaded = await fresh();
+    expect(reloaded.outboxOps().map((op) => op.op)).toEqual(['reorder', 'update']);
+    const pending = reloaded.applyOutbox(reloaded.cachedEntryDay(day, 'fixture-user'), day);
+    expect(pending).toEqual([{ ...incoming, grams: 175, meal_label_id: null, sort_order: 0, _pending: true }]);
+    responder = () => ({ error: null });
+    await reloaded.flushOutbox();
+    expect(calls.map((call) => call.op)).toEqual(['reorder_entries', 'update']);
+    expect(calls[1].payload.grams).toBe(175);
+  });
+
+  it.each(['update', 'delete'])('restores a confirmed %s after the move and an offline reload', async (action) => {
+    const ob = await fresh();
+    const day = todayISO();
+    const original = { ...row('a', day), meal_label_id: 'breakfast' };
+    responder = () => ({ error: new TypeError('offline') });
+    ob.queueInsert(original, original);
+    await ob.flushOutbox();
+    ob.queueReorder(day, [{ id: 'a', sort_order: 0, meal_label_id: 'dinner' }], []);
+    if (action === 'update') {
+      const patch = { grams: 175, meal_label_id: 'dinner' };
+      ob.queueUpdate('a', patch, { ...original, ...patch, kcal: 87.5, _pending: true });
+    } else ob.queueDelete('a', day);
+    await ob.flushOutbox();
+
+    responder = () => ({ error: null });
+    await ob.flushOutbox();
+    expect(calls.slice(-3).map(({ op }) => op)).toEqual(['insert', 'reorder_entries', action]);
+    const reloaded = await fresh();
+    expect(reloaded.outboxOps()).toEqual([]);
+    expect(reloaded.cachedEntryDay(day, 'fixture-user')).toEqual(action === 'update'
+      ? [{ ...original, meal_label_id: 'dinner', grams: 175, kcal: 87.5, sort_order: 0 }]
+      : []);
+  });
+
+  it('keeps an edit queued during a confirmed edit without resetting the moved position', async () => {
+    const ob = await fresh();
+    const day = todayISO();
+    const original = { ...row('a', day), meal_label_id: 'breakfast', sort_order: 0 };
+    responder = () => ({ error: new TypeError('offline') });
+    ob.queueReorder(day, [{ id: 'a', sort_order: 1, meal_label_id: 'dinner' }], [original]);
+    await ob.flushOutbox();
+    const moved = { ...original, sort_order: 1, meal_label_id: 'dinner' };
+    ob.queueUpdate('a', { grams: 175 }, { ...moved, grams: 175 });
+    await ob.flushOutbox();
+
+    responder = ({ op, payload }) => {
+      if (op !== 'update') return { error: null };
+      if (payload.grams === 225) return { error: new TypeError('offline again') };
+      ob.queueUpdate('a', { grams: 225 }, { ...moved, grams: 225, sort_order: null, _pending: true });
+      return { error: null };
+    };
+    await ob.flushOutbox();
+    const reloaded = await fresh();
+    const confirmed = reloaded.cachedEntryDay(day, 'fixture-user');
+    expect(confirmed).toEqual([{ ...moved, grams: 175 }]);
+    expect(reloaded.applyOutbox(confirmed, day, reloaded.outboxOps(), 'fixture-user')).toEqual([
+      { ...moved, grams: 225, _pending: true },
+    ]);
+  });
+
+  it('preserves a confirmed move when an older read returns before the next write is acknowledged', async () => {
+    const ob = await fresh();
+    const { cacheGet, cacheSet, cacheSetIfCurrent } = await import('./cache.js');
+    const day = todayISO();
+    const key = `entries:${day}`;
+    const original = { ...row('a', day), meal_label_id: 'breakfast', sort_order: 0 };
+    const previous = cacheSet(key, [original], { immediate: true });
+    const moved = { ...original, sort_order: 1, meal_label_id: 'dinner' };
+    responder = () => ({ error: new TypeError('offline') });
+    ob.queueReorder(day, [{ id: 'a', sort_order: 1, meal_label_id: 'dinner' }], previous);
+    ob.queueUpdate('a', { grams: 175 }, { ...moved, grams: 175 });
+    await ob.flushOutbox();
+
+    let staleRead;
+    responder = ({ op }) => {
+      if (op === 'update') staleRead = cacheSetIfCurrent(key, previous, [original]);
+      return { error: null };
+    };
+    await ob.flushOutbox();
+    expect(staleRead).toEqual([moved]);
+    expect(ob.outboxOps()).toEqual([]);
+    const confirmed = cacheGet(key);
+    expect(confirmed).toEqual([{ ...moved, grams: 175 }]);
+    const freshRows = [{ ...moved, grams: 175, kcal: 87.5 }];
+    expect(cacheSetIfCurrent(key, confirmed, freshRows)).toBe(freshRows);
+    expect(cacheGet(key)).toBe(freshRows);
+  });
+
+  it('keeps a move on lost RPC response and retries the same absolute positions', async () => {
+    const ob = await fresh();
+    const day = '2026-09-05';
+    const base = [{ ...row('a'), meal_label_id: 'breakfast', sort_order: 0 }];
+    const patches = [{ id: 'a', meal_label_id: null, sort_order: 0 }];
+    responder = () => ({ error: new TypeError('response lost') });
+    ob.queueReorder(day, patches, base);
+    await ob.flushOutbox();
+    expect(ob.outboxOps()).toHaveLength(1);
+    responder = () => ({ error: null });
+    await ob.flushOutbox();
+    expect(calls).toEqual([1, 2].map(() => ({
+      op: 'reorder_entries', payload: { p_day: day, p_changes: patches },
+    })));
+    expect(ob.outboxOps()).toEqual([]);
+  });
+
+  it('does not apply a move that cannot be stored or that the server rejects', async () => {
+    const ob = await fresh();
+    const day = '2026-09-05';
+    const base = [{ ...row('a'), meal_label_id: 'breakfast', sort_order: 0 }];
+    const changes = [{ id: 'a', meal_label_id: 'missing-label', sort_order: 0 }];
+    const setItem = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error('quota'); };
+    expect(ob.queueReorder(day, changes, base)).toBe(false);
+    expect(ob.applyOutbox(base, day)).toBe(base);
+    expect(calls).toEqual([]);
+    localStorage.setItem = setItem;
+    const onDrain = vi.fn();
+    ob.onOutbox(onDrain);
+    responder = () => ({ error: { code: '22023' } });
+    expect(ob.queueReorder(day, changes, base)).toBe(true);
+    await ob.flushOutbox();
+    expect(ob.applyOutbox(base, day)).toBe(base);
+    expect(onDrain).toHaveBeenLastCalledWith({ synced: 0, dropped: 1 });
   });
 });
 

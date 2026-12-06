@@ -10,9 +10,10 @@
 // (23505) and is dropped instead of duplicating. An insert already in flight stays
 // ahead of later edits/deletes, including across a reload.
 //
-// Bulk copy/paste, meal templates and sort_order stay online-only. Day deletion
+// Bulk copy/paste and meal templates stay online-only. Day deletion
 // has one queue op with a fixed set of IDs, making remote retries idempotent.
 import { supabase } from './supabase.js';
+import { cacheGet, cacheSet } from './cache.js';
 
 const KEY = 'nutri.outbox';
 const listeners = new Set();
@@ -69,25 +70,29 @@ export function queueInsert(payload, row) {
 
 /** Patches a row. Only an insert never attempted on the network can be rewritten. */
 export function queueUpdate(id, patch, row) {
-  const same = (o) => o.owner === owner && o.id === id;
+  // An edit after a move must stay behind it, including when the insert has
+  // never reached the server. Only compact writes on the same side of the move.
+  const move = ops.findLastIndex((o) => o.owner === owner && o.op === 'reorder'
+    && o.payload.some((position) => position.id === id));
+  const same = (o, i) => i > move && o.owner === owner && o.id === id;
   const at = ops.findIndex(same);
   if (at >= 0 && ops[at].op === 'insert' && !ops[at].attempted && ops[at] !== sending) {
     const next = [...ops];
     next[at] = { ...next[at], payload: { ...next[at].payload, ...patch }, row };
     return enqueue(next);
   }
-  const patches = ops.filter((o) => same(o) && o !== sending && o.op === 'update').map((o) => o.payload);
-  const keep = ops.filter((o) => !same(o) || o === sending || (o.op === 'insert' && o.attempted));
+  const patches = ops.filter((o, i) => same(o, i) && o !== sending && o.op === 'update').map((o) => o.payload);
+  const keep = ops.filter((o, i) => !same(o, i) || o === sending || (o.op === 'insert' && o.attempted));
   return enqueue([...keep, { id, op: 'update', owner, payload: Object.assign({}, ...patches, patch), row }]);
 }
 
 /** Deletes a row. Only an insert never attempted on the network can be dropped. */
-export function queueDelete(id) {
+export function queueDelete(id, day) {
   const same = (o) => o.owner === owner && o.id === id;
   const first = ops.find(same);
   const rest = ops.filter((o) => !same(o) || o === sending || (o.op === 'insert' && o.attempted));
   return enqueue(first?.op === 'insert' && !first.attempted && first !== sending ? rest
-    : [...rest, { id, op: 'delete', owner, payload: null, row: null }]);
+    : [...rest, { id, op: 'delete', owner, day, payload: null, row: null }]);
 }
 
 // Keep attempted writes ahead of the batch so an insert cannot arrive after
@@ -102,6 +107,29 @@ export function queueDeleteDay(day, ids) {
   return enqueue([...ops.slice(0, index), batch, ...ops.slice(index)]);
 }
 
+export function cachedEntryDay(day, uid) {
+  return cacheGet(`entries:${day}`) ?? ops.find((o) => o.op === 'reorder' && o.owner === uid && o.day === day)?.baseRows;
+}
+
+/** One durable write per gesture. The base makes an uncached day available during a reload. */
+export function queueReorder(day, positions, baseRows) {
+  return enqueue([...ops, { op: 'reorder', owner, day, payload: positions, baseRows }]);
+}
+
+function sortEntries(rows) {
+  return [...rows].sort((a, b) => {
+    const byOrder = (a.sort_order ?? Infinity) - (b.sort_order ?? Infinity);
+    return byOrder || (a.created_at ?? '\uffff').localeCompare(b.created_at ?? '\uffff');
+  });
+}
+
+function applyPositions(rows, positions, pending) {
+  for (const { id, ...patch } of positions) {
+    const row = rows.get(id);
+    if (row) rows.set(id, pending ? { ...row, ...patch, _pending: true } : { ...row, ...patch });
+  }
+}
+
 /**
  * Server rows for `day` with the queue applied on top: pending inserts appended,
  * pending updates overlaid, pending single or batch deletes removed. Pending rows carry _pending so the
@@ -111,21 +139,22 @@ export function queueDeleteDay(day, ids) {
 export function applyOutbox(serverRows, day, queue = ops, uid) {
   if (uid !== undefined) queue = queue.filter((o) => o.owner === uid);
   if (!queue.length) return serverRows;
-  const serverIds = new Set(serverRows.map((r) => r.id));
   const deleting = new Set(queue.filter((o) => o.op === 'delete-many' && o.day === day).flatMap((o) => o.ids));
-  const byId = new Map(queue.filter((o) => o.op !== 'delete-many').map((o) => [o.id, o]));
-  const merged = [];
-  for (const r of serverRows) {
-    const o = byId.get(r.id);
-    if (deleting.has(r.id) || o?.op === 'delete') continue;
-    merged.push(o?.op === 'update' && o.row ? { ...o.row, _pending: true } : r);
+  const merged = new Map(serverRows.filter((r) => !deleting.has(r.id)).map((r) => [r.id, r]));
+  let reordered = false;
+  for (const o of queue) {
+    if (o.op === 'reorder' && o.day === day) {
+      applyPositions(merged, o.payload, true);
+      reordered = true;
+    } else if (o.op === 'delete') merged.delete(o.id);
+    else if (o.op === 'insert' && o.row?.day === day && !deleting.has(o.id) && !merged.has(o.id)) {
+      merged.set(o.id, { ...o.row, _pending: true });
+    } else if (o.op === 'update' && o.row && merged.has(o.id)) {
+      const prior = merged.get(o.id);
+      merged.set(o.id, { ...prior, ...o.row, sort_order: prior.sort_order, ...o.payload, _pending: true });
+    }
   }
-  for (const o of byId.values()) {
-    if (deleting.has(o.id) || serverIds.has(o.id) || o.op === 'delete' || o.row?.day !== day) continue;
-    if (o.op === 'update' && !queue.some((prior) => prior.id === o.id && prior.op === 'insert')) continue;
-    merged.push({ ...o.row, _pending: true });
-  }
-  return merged;
+  return reordered ? sortEntries(merged.values()) : [...merged.values()];
 }
 
 // A 5-character SQLSTATE, or a PostgREST PGRSTnnn code, means the server rejected the
@@ -141,11 +170,39 @@ const isPermanent = (error) => PERMANENT_CODE.test(error.code || '') && !TRANSIE
 async function send(op) {
   if (op.op === 'insert') return supabase.from('entries').insert({ ...op.payload, owner: op.owner });
   if (op.op === 'update') return supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner);
+  if (op.op === 'reorder') return supabase.rpc('reorder_entries', { p_day: op.day, p_changes: op.payload });
   if (op.op === 'delete-many') {
     const request = supabase.from('entries').delete().in('id', op.ids).eq('day', op.day);
     return request.eq('owner', op.owner);
   }
   return supabase.from('entries').delete().eq('id', op.id).eq('owner', op.owner);
+}
+
+// Advance the base before removing a confirmed move, a write it depends on, or
+// a later edit or deletion of a cached row. The diary may go offline before it refetches.
+function acknowledgePositions(op, remaining, changedDays) {
+  const laterMoves = remaining.filter((o) => o.op === 'reorder' && o.owner === op.owner);
+  const day = op.day ?? op.row?.day ?? laterMoves.find((o) => o.baseRows.some((row) => row.id === op.id))?.day;
+  const move = laterMoves.find((o) => o.day === day);
+  const key = `entries:${day}`;
+  const cached = cacheGet(key);
+  const affectsCachedRow = (op.op === 'update' || op.op === 'delete') && cached?.some((row) => row.id === op.id);
+  if (op.op !== 'reorder' && !move && !affectsCachedRow) return remaining;
+  const rows = new Map((cached ?? op.baseRows ?? move.baseRows).map((row) => [row.id, row]));
+  if (op.op === 'reorder') applyPositions(rows, op.payload, false);
+  else if (op.op === 'insert') {
+    // A replayed insert may already be in the server snapshot, possibly edited.
+    if (!rows.has(op.id)) rows.set(op.id, { ...op.row, sort_order: op.payload.sort_order ?? 0 });
+  } else if (op.op === 'update' && rows.has(op.id)) {
+    const prior = rows.get(op.id);
+    const confirmed = { ...prior, ...op.row, sort_order: prior.sort_order, ...op.payload };
+    delete confirmed._pending;
+    rows.set(op.id, confirmed);
+  } else if (op.op === 'delete') rows.delete(op.id);
+  else if (op.op === 'delete-many') for (const id of op.ids) rows.delete(id);
+  const baseRows = cacheSet(key, sortEntries(rows.values()), { immediate: true });
+  changedDays.add(day);
+  return remaining.map((o) => o.op === 'reorder' && o.owner === op.owner && o.day === day ? { ...o, baseRows } : o);
 }
 
 // Drains the queue in order, stopping at the first transient failure (whatever is
@@ -157,6 +214,7 @@ async function drain() {
   let storageError = false;
   let failedBatches = 0;
   const deletedDays = [];
+  const changedDays = new Set();
   const started = owner;
   while (started && owner === started) {
     const at = ops.findIndex((op) => op.owner === started);
@@ -191,6 +249,7 @@ async function drain() {
       remaining = remaining.filter((queued) => queued.owner !== started || queued.id !== op.id);
     }
     const removed = ops.length - remaining.length;
+    if (!failed && started === owner) remaining = acknowledgePositions(op, remaining, changedDays);
     if (!write(remaining)) { storageError = true; break; }
     if (batch && failed) failedBatches++;
     else if (batch) deletedDays.push({ day: op.day, ids: op.ids });
@@ -198,7 +257,7 @@ async function drain() {
     else synced++;
   }
   if (started === owner && (synced || dropped || failedBatches || deletedDays.length || storageError)) {
-    emit({ synced, dropped, ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}), ...(storageError ? { storageError } : {}) });
+    emit({ synced, dropped, ...(changedDays.size ? { changedDays } : {}), ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}), ...(storageError ? { storageError } : {}) });
   }
   return started === owner && (stopped || storageError);
 }
