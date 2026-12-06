@@ -2475,17 +2475,25 @@ private struct JournalNutrient: Identifiable {
         target = point.flatMap { $0 > 0 ? $0 : nil }
         explicit = row?.object("bounds").object(key) ?? [:]
         implied = Domain.impliedBounds(key, target: row, bands: bands)
-        bounds = Domain.bounds(key, target: row, bands: bands)
+        let limits = Domain.bounds(key, target: row, bands: bands)
+        bounds = limits
         coupled = (key == "carbs_g" || key == "fat_g") && row?.object("rules").object("transition").text("kind") == "coupled_band"
         self.hasFood = hasFood
         hasTarget = row != nil
-        if let value, !coupled, coverage == .complete { status = Domain.classify(key, value: value, target: row, hasFood: hasFood, bands: bands) }
-        else { status = key == "sodio_mg" && hasFood && value.map { $0 < Domain.sodiumFloor } == true ? .danger : nil }
+        if let value, !coupled, coverage == .complete {
+            status = Domain.classify(key, value: value, target: row, hasFood: hasFood, bands: bands)
+        } else if let value, !coupled, hasFood, coverage == .partial,
+                  (limits.max.map { value > $0 } == true || (key == "sodio_mg" && value < Domain.sodiumFloor)) {
+            status = .danger
+        } else { status = nil }
     }
 
     var hasExplicit: Bool { explicit.number("min") != nil || explicit.number("max") != nil }
     var lowSodium: Bool { id == "sodio_mg" && hasFood && value.map { $0 < Domain.sodiumFloor } == true }
     var highSodium: Bool { id == "sodio_mg" && hasFood && value.map { $0 > (bounds.max ?? Domain.sodiumCeiling) } == true }
+    var partialAboveCeiling: Bool {
+        coverage == .partial && hasFood && !coupled && value.map { observed in bounds.max.map { observed > $0 } == true } == true
+    }
     var met: Bool { coverage == .complete && hasFood && !coupled && status == .ok }
 
     var goalBounds: (min: Double?, max: Double?) {
@@ -2499,7 +2507,7 @@ private struct JournalNutrient: Identifiable {
     }
 
     var deviation: (delta: Double, base: Double)? {
-        guard !coupled, let value, coverage == .complete || id == "sodio_mg" else { return nil }
+        guard !coupled, let value, coverage == .complete else { return nil }
         let limit: Double?
         if hasExplicit || id == "sodio_mg" {
             if let min = bounds.min, value < min { limit = min }
@@ -2511,7 +2519,9 @@ private struct JournalNutrient: Identifiable {
     }
 
     var pending: Bool {
-        guard hasFood, !coupled, let status, status != .ok, let deviation else { return false }
+        guard hasFood, !coupled, let status, status != .ok else { return false }
+        if coverage == .partial { return status == .danger }
+        guard let deviation else { return false }
         return abs(floor(deviation.delta + 0.5)) >= 1
     }
 
@@ -2531,7 +2541,7 @@ private struct JournalNutrient: Identifiable {
 
     func color(_ p: NutriPalette) -> Color {
         if coverage != .complete { return status == .danger ? p.danger : p.text3 }
-        if ["sodio_mg","potasio_mg"].contains(id), let value, let min = bounds.min, value < min { return p.text3 }
+        if id == "potasio_mg", !hasExplicit, let value, let min = bounds.min, value < min { return p.text3 }
         if let status {
             switch status {
             case .ok: return p.ok
@@ -2852,15 +2862,17 @@ private struct JournalSummary: View {
     }
 
     private func accessibleStatus(_ s: JournalNutrient) -> String {
-        if s.coverage == .partial && Domain.macroKeys.contains(s.id) { return store.tr("Datos parciales") }
+        if s.coverage == .partial {
+            return store.tr("Datos parciales") + (s.partialAboveCeiling ? " · " + store.tr("sobre el techo") : "")
+        }
         guard s.coverage == .complete, !s.coupled, let status = s.statusLabel else { return "" }
         return store.tr(status)
     }
 
     @ViewBuilder
     private func nutrientDetail(_ s: JournalNutrient, showRanges: Bool, hideCoupled: Bool = false) -> some View {
-        if s.coverage == .partial && Domain.macroKeys.contains(s.id) {
-            Text(store.tr("Datos parciales")).font(.nutriSans(12)).foregroundStyle(palette.text2)
+        if s.coverage == .partial {
+            Text(accessibleStatus(s)).font(.nutriSans(12)).foregroundStyle(palette.text2)
         }
         if s.coupled && hasFood && !hideCoupled {
             Text(store.tr("Según energía")).font(.nutriSans(12)).foregroundStyle(palette.text2)
@@ -3578,12 +3590,17 @@ func checkJournalCatalog() async throws {
     let unknownTotals = journalTotals([unknown], foodRows: [unknown])
     let mixed = journalTotals([scaled, unknown], foodRows: [scaled, unknown])
     let unknownEnergy = JournalNutrient("kcal", totals: unknownTotals, target: ["kcal": .number(200)], hasFood: true, bands: [:])
-    let partialEnergy = JournalNutrient("kcal", totals: mixed, target: ["kcal": .number(200)], hasFood: true, bands: [:])
+    let partialEnergy = JournalNutrient("kcal", totals: mixed, target: ["kcal": .number(400)], hasFood: true, bands: [:])
+    let partialOverCeiling = JournalNutrient("kcal", totals: mixed, target: ["kcal": .number(200)], hasFood: true, bands: [:])
     try check(unknown.number("kcal") == nil && Domain.coverage(unknown, "potasio_mg") == .unknown
               && unknownEnergy?.value == nil && unknownEnergy?.coverage == .unknown && unknownEnergy?.status == nil,
               "changing grams on a historical row without meta cannot reuse the old contribution")
-    try check(partialEnergy?.value == 300 && partialEnergy?.coverage == .partial && partialEnergy?.status == nil,
-              "partial day total sums observed energy without classifying adherence")
+    try check(partialEnergy?.value == 300 && partialEnergy?.coverage == .partial && partialEnergy?.status == nil
+              && partialEnergy?.deviation == nil && partialEnergy?.met == false,
+              "partial day below the ceiling sums observed energy without classifying adherence")
+    try check(partialOverCeiling?.value == 300 && partialOverCeiling?.coverage == .partial && partialOverCeiling?.status == .danger
+              && partialOverCeiling?.partialAboveCeiling == true && partialOverCeiling?.deviation == nil && partialOverCeiling?.met == false,
+              "partial day already above the ceiling warns without quantifying a deviation")
 
     let entryID = UUID().uuidString
     let day = "2026-12-04"
@@ -3752,7 +3769,16 @@ func checkJournalFidelity() throws {
     let sodium = JournalNutrient("sodio_mg", totals: ["micros": .object(["sodio_mg": .number(250)])],
                                  target: target, hasFood: true, bands: [:])
     try check(sodium?.coverage == .partial && sodium?.lowSodium == true && sodium?.pending == true
-              && sodium?.deviation?.base == Domain.sodiumFloor && sodium?.scaleEnd == nil, "partial sodium under floor remains visible")
+              && sodium?.deviation == nil && sodium?.scaleEnd == nil, "partial sodium under floor remains visible without a deficit")
+    let highSodium = JournalNutrient("sodio_mg", totals: ["micros": .object(["sodio_mg": .number(2500)])],
+                                     target: target, hasFood: true, bands: [:])
+    try check(highSodium?.partialAboveCeiling == true && highSodium?.pending == true
+              && highSodium?.deviation == nil, "known sodium already exceeds the ceiling despite partial coverage")
+    let zeroSodium = JournalNutrient("sodio_mg", totals: ["micros": .object(["sodio_mg": .number(0)]),
+        "micros_complete": .object(["sodio_mg": .bool(true)])], target: ["bounds": .object([
+            "sodio_mg": .object(["min": .number(1500), "max": .number(2300)])])], hasFood: true, bands: [:])
+    try check(zeroSodium?.coverage == .complete && zeroSodium?.value == 0 && zeroSodium?.status == .danger
+              && zeroSodium?.deviation?.base == Domain.sodiumFloor, "complete sodium zero evaluates against an explicit floor")
 }
 #endif
 

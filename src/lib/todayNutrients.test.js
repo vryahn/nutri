@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { todayNutrients, TODAY_MACROS } from './todayNutrients.js';
+import { todayNutrientAssessment, todayNutrients, TODAY_MACROS } from './todayNutrients.js';
 
 const KEYS = [...TODAY_MACROS, 'sodio_mg', 'potasio_mg'];
 const KNOWN = { id: 'known', kcal: 150, protein_g: 12, carbs_g: 0, fat_g: 8,
@@ -7,6 +7,22 @@ const KNOWN = { id: 'known', kcal: 150, protein_g: 12, carbs_g: 0, fat_g: 8,
 const UNKNOWN = { id: 'offline-recipe', kcal: null, protein_g: null, carbs_g: null, fat_g: null, micros: {}, micros_complete: {} };
 
 describe('Hoy nutrient coverage', () => {
+  it('evaluates a complete zero against a floor and keeps partial sums from implying deficits', () => {
+    const limits = { hasFood: true, bounds: { min: 1500, max: 2300 } };
+    expect(todayNutrientAssessment('sodio_mg', 0, 'complete', 2300, limits)).toEqual({
+      status: 'danger', aboveCeiling: false, showDeviation: true,
+    });
+    expect(todayNutrientAssessment('potasio_mg', 0, 'complete', 2300, limits).status).toBe('danger');
+    expect(todayNutrientAssessment('sodio_mg', 0, 'partial', 2300, limits)).toEqual({
+      status: 'danger', aboveCeiling: false, showDeviation: false,
+    });
+    expect(todayNutrientAssessment('sodio_mg', 2400, 'partial', 2300, limits)).toEqual({
+      status: 'danger', aboveCeiling: true, showDeviation: false,
+    });
+    expect(todayNutrientAssessment('potasio_mg', 0, 'partial', 2300, limits)).toEqual({
+      status: null, aboveCeiling: false, showDeviation: false,
+    });
+  });
   it('distinguishes an empty day, a day with no known macros, and explicit zero', () => {
     expect(todayNutrients(KEYS, [])).toMatchObject({
       kcal: 0, protein_g: 0, __coverage: { kcal: 'complete', protein_g: 'complete' },

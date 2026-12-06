@@ -891,17 +891,29 @@ final class NutriUITests: XCTestCase {
         let editor = app.textViews["recipes.ingredient.paste"].firstMatch
         catalogReveal(editor, in: app)
         editor.tap()
-        editor.typeText("12,64 g Yogur natural\n30 g Ingrediente inexistente")
+        let unmatched = "3 g X"
+        editor.typeText("12,64 g Yogur natural\n" + unmatched)
         let add = app.buttons["Añadir del texto"]
         catalogReveal(add, in: app)
         add.tap()
-        XCTAssertTrue(app.staticTexts["1 añadidos · 1 sin coincidencia (agrégalos arriba)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["1 añadidos"].waitForExistence(timeout: 5))
+        XCTAssertEqual(editor.value as? String, unmatched)
+        XCTAssertTrue(app.staticTexts["Revisa el nombre y la cantidad de esta línea."].exists)
+
+        let save = app.buttons["Guardar"]
+        catalogReveal(save, in: app)
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Resuelve o retira las líneas pendientes del texto pegado antes de guardar."].waitForExistence(timeout: 5))
+        catalogReveal(editor, in: app)
+        editor.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.18)).tap()
+        editor.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: unmatched.count))
+        XCTAssertFalse(add.isEnabled)
+
         let preview = app.staticTexts["Preview por 100 g"]
         catalogReveal(preview, in: app)
         XCTAssertTrue(preview.isHittable)
         let kcal = app.staticTexts.matching(NSPredicate(format: "label IN %@", ["228,6", "228.6"])).firstMatch
         XCTAssertTrue(kcal.exists, app.debugDescription)
-        let save = app.buttons["Guardar"]
         catalogReveal(save, in: app)
         save.tap()
         let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Receta de prueba")).firstMatch

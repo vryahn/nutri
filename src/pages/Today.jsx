@@ -1,4 +1,4 @@
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { useModalFocus } from '../lib/useModalFocus.js';
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
@@ -25,7 +25,6 @@ import {
   resolveTarget,
   coupledBandMacros,
   nutrientKind,
-  classifyNutrient,
   effectiveBound,
   impliedBounds,
   sodiumIsLow,
@@ -47,7 +46,7 @@ import {
   evalRules,
 } from '../lib/domain.js';
 import { goalBounds, goalScale, goalTone } from '../lib/goalDisplay.js';
-import { todayNutrients, TODAY_MACROS } from '../lib/todayNutrients.js';
+import { todayNutrientAssessment, todayNutrients, TODAY_MACROS } from '../lib/todayNutrients.js';
 import { DndContext, DragOverlay, MouseSensor, TouchSensor, closestCenter, closestCorners, pointerWithin, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 
@@ -141,12 +140,11 @@ function itemState(key, totals, target, hasFood) {
   const explicitBound = target?.bounds?.[key];
   const bound = effectiveBound(key, tgt, goal, explicitBound);
   const pct = coverage === 'complete' && tgt ? Math.round((value / tgt) * 100) : null;
-  const status = coupled ? null : coverage === 'complete'
-    ? classifyNutrient(key, value, tgt, { goal, hasFood, bounds: bound })
-    : key === 'sodio_mg' && value != null && sodiumIsLow(value, hasFood) ? 'danger' : null;
+  const assessment = todayNutrientAssessment(key, value, coverage, tgt, { goal, hasFood, bounds: bound });
+  const status = coupled ? null : assessment.status;
   let color;
   if (coverage !== 'complete') color = status === 'danger' ? 'text-danger' : 'text-text-3';
-  else if ((key === 'sodio_mg' || key === 'potasio_mg') && value < (bound || impliedBounds(key, tgt, goal))?.min) color = 'text-text-3';
+  else if (key === 'potasio_mg' && !bound && value < impliedBounds(key, tgt, goal)?.min) color = 'text-text-3';
   else if (meta.kind === 'sodio') color = statusColor[status] || 'text-text';
   else if (meta.kind !== 'meta' || bound) color = statusColor[status] || meta.color;
   else if (meta.color) color = meta.color;
@@ -156,7 +154,9 @@ function itemState(key, totals, target, hasFood) {
   let met = false;
   if (coverage === 'complete' && hasFood && !coupled && (bound || meta.kind === 'sodio')) met = status === 'ok';
   else if (coverage === 'complete' && hasFood && !coupled && tgt != null) met = meta.kind === 'techo' ? value <= tgt : meta.kind === 'diana' || meta.kind === 'rango' ? status === 'ok' : value >= tgt;
-  return { meta, value, tgt, bound, explicitBound, pct, color, goal, status, met, coupled, coverage };
+  return { meta, value, tgt, bound, explicitBound, pct, color, goal, status, met, coupled, coverage,
+    aboveCeiling: !coupled && assessment.aboveCeiling, showDeviation: assessment.showDeviation,
+  };
 }
 
 // "1,900–2,100" / "≥ 150" / "≤ 20": explicit bound of a nutrient, for the labels.
@@ -178,7 +178,7 @@ function rangeLabel(state, includeContext = true) {
 }
 
 function deviation(state, mode) {
-  if (state.coupled || state.value == null || (state.coverage !== 'complete' && state.meta.kind !== 'sodio')) return null;
+  if (state.coupled || state.value == null || !state.showDeviation) return null;
   const { value, tgt, bound, meta } = state;
   const limit = bound ? value < bound.min ? bound.min : value > bound.max ? bound.max : null
     : meta.kind === 'sodio' ? value < SODIUM_FLOOR_MG ? SODIUM_FLOOR_MG : SODIUM_CEILING_MG : tgt;
@@ -241,6 +241,7 @@ function pendingFor(items, totals, target, hasFood) {
   const sodiumState = itemState('sodio_mg', totals, target, hasFood);
   const sodViolation = sodiumState?.status && sodiumState.status !== 'ok';
   const sodPending = () => {
+    if (!sodiumState.showDeviation) return { key: 'sodio_mg', critical: true };
     const b = sodiumState.bound;
     const limit = b ? sodium < b.min ? b.min : b.max : sodLow ? SODIUM_FLOOR_MG : SODIUM_CEILING_MG;
     return { key: 'sodio_mg', critical: sodLow || sodiumState.status === 'danger', delta: sodium - limit, base: limit };
@@ -250,8 +251,11 @@ function pendingFor(items, totals, target, hasFood) {
     const s = itemState(key, totals, target, hasFood);
     if (!s) continue;
     const { meta, value, tgt, bound, status } = s;
-    if (s.coverage !== 'complete' && !(key === 'sodio_mg' && status === 'danger')) continue;
     if (s.coupled) continue;
+    if (s.coverage !== 'complete') {
+      if (status === 'danger') pending.push({ key, critical: true });
+      continue;
+    }
     if (meta.kind === 'sodio') {
       if (sodViolation) pending.push(sodPending());
     } else if (bound) {
@@ -271,7 +275,7 @@ function pendingFor(items, totals, target, hasFood) {
   if (sodViolation && !items.includes('sodio_mg')) pending.push(sodPending());
   // A delta that rounds to 0 counts as met: showing "−0" as pending
   // (worse still, as critical) would contradict the displayed figure.
-  return pending.filter((s) => Math.abs(round(s.delta, 0)) >= 1);
+  return pending.filter((s) => s.delta == null || Math.abs(round(s.delta, 0)) >= 1);
 }
 
 // Today's summary, layout selectable by the user (prefs.today_view) and applied
@@ -354,7 +358,7 @@ function NutrientDetail({ state, mode, showRanges, hasFood, hideCoupled = false 
   const diff = !met && hasFood && mode !== 'meta' ? deviation(state, mode) : null;
   return (
     <span className="text-xs text-text-2">
-      {coverage === 'partial' && <span className="block">{t('Parcial')}</span>}
+      {coverage === 'partial' && <span className="block">{t('Parcial')}{state.aboveCeiling && ` · ${t('sobre el techo')}`}</span>}
       {status && coverage !== 'partial' && !hideCoupled && (state.coupled
         ? <span>{status}</span>
         : <span className="sr-only">{status}</span>)}
@@ -484,7 +488,7 @@ function MiniStat({ state, mode, showRanges, hasFood, fixed }) {
     return <span className="text-xs text-text-2 whitespace-nowrap">
       <span className={`font-mono tabular-nums ${state.color}`}>{state.value == null ? t('Sin dato') : round(state.value, state.meta.decimals)}</span> {shortLabel(state.meta.key)}
       {status && (state.coupled || state.coverage === 'partial'
-        ? <span> · {state.coverage === 'partial' ? t('Parcial') : status}</span> : <span className="sr-only">{status}</span>)}
+        ? <span> · {state.coverage === 'partial' ? t('Parcial') : status}{state.aboveCeiling && ` · ${t('sobre el techo')}`}</span> : <span className="sr-only">{status}</span>)}
     </span>;
   }
   return (
@@ -520,71 +524,67 @@ function MiniSummary({ visible, top, cfg, totals, target, hasFood, onTap }) {
 
 // Meal templates sheet: lists the saved ones (add / delete) and allows saving
 // the current day as a new one. Glass + close on scrim tap (BIBLIA).
-function MealTemplatesSheet({ templates, canSave, onSave, onAdd, onDelete, onClose }) {
+function MealTemplatesSheet({ templates, canSave, onSave, onAdd, onDelete, onClose, undo, onUndo }) {
   const [name, setName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   return (
-    <div
-      onClick={(e) => {
-        e.stopPropagation();
-        onClose();
-      }}
-      className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center backdrop-in"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="glass w-full sm:max-w-sm border border-border rounded-t-2xl sm:rounded-2xl p-4 flex flex-col gap-3 sheet-in max-h-[80vh] overflow-y-auto"
-      >
-        <h2 className="font-display text-[19px]">{t('Plantillas de comida')}</h2>
-        {templates.length === 0 && (
-          <p className="text-sm text-text-2" style={{ margin: 0 }}>
-            {t('Aún no tienes plantillas. Guarda el día actual como una para reutilizarla en cualquier fecha.')}
+    <DraftSheet title={t('Plantillas de comida')} onClose={onClose} hasDraft={!!name.trim()} showClose>
+      {templates.length === 0 && (
+        <p className="text-sm text-text-2" style={{ margin: 0 }}>
+          {t('Aún no tienes plantillas. Guarda el día actual como una para reutilizarla en cualquier fecha.')}
+        </p>
+      )}
+      {templates.map((tp) => (
+        <div key={tp.id} className="flex items-center gap-2 rounded-xl border border-border p-2">
+          <div className="flex-1 min-w-0">
+            <p className="text-sm truncate">{tp.name}</p>
+            <p className="text-xs text-text-3">{t('%n alimentos').replace('%n', tp.items.length)}</p>
+          </div>
+          <button
+            onClick={() => onAdd(tp)}
+            className="px-3 min-h-[40px] rounded-lg bg-accent-deep text-on-accent text-sm font-medium press"
+          >
+            {t('Añadir')}
+          </button>
+          <button onClick={() => onDelete(tp.id)} aria-label={t('Borrar')} className="p-2 min-h-[40px] text-text-3 press">
+            <Trash2 size={18} />
+          </button>
+        </div>
+      ))}
+      <div className="border-t border-border pt-3 flex flex-col gap-2">
+        <input
+          value={name}
+          onChange={(e) => { setName(e.target.value); setSaveError(false); }}
+          placeholder={t('Nombre de la plantilla')}
+          disabled={saving}
+          data-initial-focus
+          className="rounded-xl border border-border bg-surface-2 px-3 min-h-[44px] outline-none"
+        />
+        <button
+          disabled={!canSave || !name.trim() || saving}
+          onClick={async () => {
+            setSaving(true);
+            try {
+              const saved = await onSave(name);
+              setSaveError(!saved);
+              if (saved) setName('');
+            }
+            finally { setSaving(false); }
+          }}
+          className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-60"
+        >
+          {t('Guardar el día actual como plantilla')}
+        </button>
+        {saveError && <p className="text-sm text-danger" role="alert">{t('Error al guardar.')}</p>}
+        {!canSave && (
+          <p className="text-xs text-text-3" style={{ margin: 0 }}>
+            {t('Este día no tiene alimentos que guardar.')}
           </p>
         )}
-        {templates.map((tp) => (
-          <div key={tp.id} className="flex items-center gap-2 rounded-xl border border-border p-2">
-            <div className="flex-1 min-w-0">
-              <p className="text-sm truncate">{tp.name}</p>
-              <p className="text-xs text-text-3">{t('%n alimentos').replace('%n', tp.items.length)}</p>
-            </div>
-            <button
-              onClick={() => onAdd(tp)}
-              className="px-3 min-h-[40px] rounded-lg bg-accent-deep text-on-accent text-sm font-medium press"
-            >
-              {t('Añadir')}
-            </button>
-            <button onClick={() => onDelete(tp.id)} aria-label={t('Borrar')} className="p-2 min-h-[40px] text-text-3 press">
-              <Trash2 size={18} />
-            </button>
-          </div>
-        ))}
-        <div className="border-t border-border pt-3 flex flex-col gap-2">
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder={t('Nombre de la plantilla')}
-            className="rounded-xl border border-border bg-surface-2 px-3 min-h-[44px] outline-none"
-          />
-          <button
-            disabled={!canSave || !name.trim()}
-            onClick={() => {
-              onSave(name);
-              setName('');
-            }}
-            className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-60"
-          >
-            {t('Guardar el día actual como plantilla')}
-          </button>
-          {!canSave && (
-            <p className="text-xs text-text-3" style={{ margin: 0 }}>
-              {t('Este día no tiene alimentos que guardar.')}
-            </p>
-          )}
-        </div>
-        <button onClick={onClose} className="min-h-[44px] rounded-xl border border-border text-text-2 press">
-          {t('Cerrar')}
-        </button>
       </div>
-    </div>
+      {undo && <UndoToast message={t('Plantilla borrada')} onUndo={onUndo} />}
+    </DraftSheet>
   );
 }
 
@@ -812,8 +812,8 @@ export default function Today({ userId }) {
     // merge_prefs (migration 014): writes ONLY the patch's keys server-side.
     // The previous upsert replaced the entire jsonb from this partial local
     // state and could clobber unrelated keys (e.g. the Dashboard's dashboards).
-    await supabase.rpc('merge_prefs', { patch });
-    return next;
+    const { error } = await supabase.rpc('merge_prefs', { patch });
+    return !error;
   }
 
   function toggleTodayView() {
@@ -1080,7 +1080,7 @@ export default function Today({ userId }) {
   // Water is not included (foodEntries already excludes it).
   async function saveTemplate(name) {
     const nm = name.trim();
-    if (!nm) return;
+    if (!nm) return false;
     const items = foodEntries.map((e) => ({
       meal_label_id: e.meal_label_id ?? null,
       food_id: e.food_id ?? null,
@@ -1089,11 +1089,17 @@ export default function Today({ userId }) {
     }));
     if (!items.length) {
       showToast(t('Este día no tiene alimentos.'));
-      return;
+      return false;
     }
-    const next = [...(prefs.meal_templates || []), { id: crypto.randomUUID(), name: nm, items }];
-    await savePrefs({ meal_templates: next });
+    const previous = prefs.meal_templates || [];
+    const next = [...previous, { id: crypto.randomUUID(), name: nm, items }];
+    if (!await savePrefs({ meal_templates: next })) {
+      setPrefs((current) => ({ ...current, meal_templates: previous }));
+      showToast(t('Error al guardar.'));
+      return false;
+    }
     showToast(t('Plantilla guardada.'));
+    return true;
   }
 
   async function deleteTemplate(id) {
@@ -1533,6 +1539,8 @@ export default function Today({ userId }) {
           onAdd={addTemplate}
           onDelete={deleteTemplate}
           onClose={() => setTemplatesOpen(false)}
+          undo={!!undoTpl}
+          onUndo={undoDeleteTemplate}
         />
       )}
 
@@ -1547,15 +1555,17 @@ export default function Today({ userId }) {
       )}
 
       {waterSettingsOpen && (
-        <Sheet title={t('Ajustes de agua')} onClose={() => setWaterSettingsOpen(false)}>
-          <WaterSettingsForm
-            glassMl={prefs.water_glass_ml}
-            onSave={(ml) => {
-              savePrefs({ water_glass_ml: ml });
-              setWaterSettingsOpen(false);
-            }}
-          />
-        </Sheet>
+        <WaterSettingsSheet
+          glassMl={prefs.water_glass_ml}
+          onClose={() => setWaterSettingsOpen(false)}
+          onSave={async (ml) => {
+            const previous = prefs.water_glass_ml;
+            const saved = await savePrefs({ water_glass_ml: ml });
+            if (saved) setWaterSettingsOpen(false);
+            else setPrefs((current) => ({ ...current, water_glass_ml: previous }));
+            return saved;
+          }}
+        />
       )}
 
       {adding && (
@@ -1610,7 +1620,7 @@ export default function Today({ userId }) {
         </div>
       )}
 
-      {undoTpl && <UndoToast message={t('Plantilla borrada')} onUndo={undoDeleteTemplate} />}
+      {undoTpl && !templatesOpen && <UndoToast message={t('Plantilla borrada')} onUndo={undoDeleteTemplate} />}
 
       {!undoData && !undoTpl && toast && (
         <div role="status" aria-live="polite" className="fixed bottom-24 left-4 right-4 mx-auto max-w-sm rounded-xl bg-surface-3 border border-border px-4 py-3 text-center text-sm lg:left-auto lg:right-6 lg:bottom-6">
@@ -2037,41 +2047,54 @@ function WaterCard({ waterMl, goalMl, bounds, glassMl, onGlass, onUndo, onCustom
   );
 }
 
-function WaterSettingsForm({ glassMl, onSave }) {
+function WaterSettingsSheet({ glassMl, onSave, onClose }) {
+  const inputId = useId();
   const units = useUnits();
   const isUS = units === 'us';
-  const initialAmount = String(isUS ? round(mlToFlOz(glassMl), 1) : glassMl);
+  const [originalMl] = useState(glassMl);
+  const initialAmount = String(isUS ? round(mlToFlOz(originalMl), 1) : originalMl);
   const [editedAmount, setEditedAmount] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const amount = editedAmount ?? initialAmount;
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        const n = Number(amount);
-        if (n > 0) onSave(editedAmount == null ? glassMl : isUS ? flOzToMl(n) : n);
-      }}
-      className="flex flex-col gap-4"
-    >
-      <div className="flex flex-col gap-1">
-        <label className="text-sm text-text-2">{isUS ? t('Tamaño de vaso (fl oz)') : t('Tamaño de vaso (ml)')}</label>
-        <input
-          type="number"
-          inputMode="decimal"
-          min="1"
-          step="any"
-          required
-          value={amount}
-          onChange={(e) => setEditedAmount(e.target.value)}
-          className="min-h-[44px] rounded-xl bg-surface-2 border border-border px-3 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent"
-        />
-      </div>
-      <button
-        type="submit"
-        className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press"
+    <DraftSheet title={t('Ajustes de agua')} onClose={onClose} hasDraft={amount !== initialAmount}>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const n = Number(amount);
+          if (!(n > 0) || saving) return;
+          setSaving(true);
+          try { setSaveError(!await onSave(amount === initialAmount ? originalMl : isUS ? flOzToMl(n) : n)); }
+          finally { setSaving(false); }
+        }}
+        className="flex flex-col gap-4"
       >
-        {t('Guardar')}
-      </button>
-    </form>
+        <div className="flex flex-col gap-1">
+          <label htmlFor={inputId} className="text-sm text-text-2">{isUS ? t('Tamaño de vaso (fl oz)') : t('Tamaño de vaso (ml)')}</label>
+          <input
+            id={inputId}
+            type="number"
+            inputMode="decimal"
+            min="1"
+            step="any"
+            required
+            disabled={saving}
+            value={amount}
+            onChange={(e) => { setEditedAmount(e.target.value); setSaveError(false); }}
+            className="min-h-[44px] rounded-xl bg-surface-2 border border-border px-3 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent"
+          />
+        </div>
+        {saveError && <p className="text-sm text-danger" role="alert">{t('Error al guardar.')}</p>}
+        <button
+          type="submit"
+          disabled={saving}
+          className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press"
+        >
+          {t('Guardar')}
+        </button>
+      </form>
+    </DraftSheet>
   );
 }
 
@@ -2174,7 +2197,7 @@ function useFoodMeta(foodId, recipeId, selected) {
 const SEARCH_PAGE_SIZE = 16;
 const frequentKey = (row) => row.food_id ? `food:${row.food_id}` : `recipe:${row.recipe_id}`;
 
-function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, waterFoodId, initialLabelId, initialItem, onAdded, inputRef, autoFocus, onPreview }) {
+function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, waterFoodId, initialLabelId, initialItem, onAdded, inputRef, autoFocus, onPreview, onDraftChange }) {
   const navigate = useNavigate();
   const labelSelectorId = useId();
   const searchId = useId();
@@ -2187,6 +2210,8 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
   const [grams, setGrams] = useState('');
   const [presetGrams, setPresetGrams] = useState(null);
   const [labelId, setLabelId] = useState(initialLabelId || '');
+  const hasDraft = !!(query.trim() || selected || grams !== '' || labelId !== (initialLabelId || ''));
+  useEffect(() => { onDraftChange?.(hasDraft); }, [hasDraft, onDraftChange]);
   const historyScope = `${date}:${labelId}`;
   const history = { userId, date, labelId, waterFoodId, dayEntries, dayEntriesReady };
   const [suggestions, setSuggestions] = useState(() => ({ scope: historyScope, items: cachedFrequent(history) }));
@@ -2487,8 +2512,9 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
 }
 
 function AddEntrySheet({ date, userId, dayEntries, dayEntriesReady, labels, waterFoodId, initialLabelId, initialItem, subheader, onClose, onAdded, onPreview }) {
+  const [hasDraft, setHasDraft] = useState(!!initialItem);
   return (
-    <Sheet title={t('Añadir registro')} onClose={onClose} subheader={subheader} keepHeight>
+    <DraftSheet title={t('Añadir registro')} onClose={onClose} hasDraft={hasDraft} subheader={subheader} keepHeight>
       <AddEntryForm
         date={date}
         userId={userId}
@@ -2500,17 +2526,20 @@ function AddEntrySheet({ date, userId, dayEntries, dayEntriesReady, labels, wate
         initialItem={initialItem}
         onPreview={onPreview}
         onAdded={onAdded}
+        onDraftChange={setHasDraft}
       />
-    </Sheet>
+    </DraftSheet>
   );
 }
 
 // Core of "edit entry": amount, label and the "Aporta" panel. Reused
 // by EditEntrySheet (sheet, <lg) and the inline edit panel (rail, lg+).
-function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview }) {
+function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview, onDraftChange }) {
   const labelInput = useId();
   const [grams, setGrams] = useState('');
   const [labelId, setLabelId] = useState(entry.meal_label_id || '');
+  const hasDraft = (grams !== '' && Number(grams) !== Number(entry.grams)) || labelId !== (entry.meal_label_id || '');
+  useEffect(() => { onDraftChange?.(hasDraft); }, [hasDraft, onDraftChange]);
   const { meta: foodMeta } = useFoodMeta(entry.food_id, entry.recipe_id);
   const [saveError, setSaveError] = useState(false);
 
@@ -2588,10 +2617,11 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview 
 }
 
 function EditEntrySheet({ entry, labels, favMicros, subheader, onClose, onDelete, onSaved, onPreview }) {
+  const [hasDraft, setHasDraft] = useState(false);
   return (
-    <Sheet title={<>{entry.item}{entry.brand && <span className="text-text-3 text-sm font-normal ml-1.5">{entry.brand}</span>}</>} onClose={onClose} subheader={subheader}>
-      <EditEntryForm entry={entry} labels={labels} favMicros={favMicros} onPreview={onPreview} onDelete={onDelete} onSaved={onSaved} />
-    </Sheet>
+    <DraftSheet title={<>{entry.item}{entry.brand && <span className="text-text-3 text-sm font-normal ml-1.5">{entry.brand}</span>}</>} onClose={onClose} hasDraft={hasDraft} subheader={subheader}>
+      <EditEntryForm entry={entry} labels={labels} favMicros={favMicros} onPreview={onPreview} onDelete={onDelete} onSaved={onSaved} onDraftChange={setHasDraft} />
+    </DraftSheet>
   );
 }
 
@@ -2781,6 +2811,31 @@ function CfgToggle({ label, checked, onChange }) {
         <span className={`block w-4 h-4 rounded-full transition-transform motion-reduce:transition-none ${checked ? 'bg-on-accent translate-x-4' : 'bg-text-3'}`} />
       </span>
     </button>
+  );
+}
+
+function DraftSheet({ onClose, hasDraft, showClose, children, ...props }) {
+  const [confirming, setConfirming] = useState(false);
+  function requestClose() {
+    if (hasDraft) setConfirming(true);
+    else onClose();
+  }
+  function discardDraft() {
+    // Restore focus to the underlying sheet before dismissing that sheet too.
+    flushSync(() => setConfirming(false));
+    onClose();
+  }
+  return (
+    <>
+      <Sheet {...props} onClose={requestClose}>
+        {children}
+        {showClose && <button type="button" onClick={requestClose} className="min-h-[44px] rounded-xl border border-border text-text-2 press">{t('Cerrar')}</button>}
+      </Sheet>
+      {confirming && (
+        <ConfirmSheet title={t('¿Descartar los cambios?')} body={t('Hay cambios sin guardar. Si cierras, se perderán.')}
+          confirmLabel={t('Descartar')} onConfirm={discardDraft} onClose={() => setConfirming(false)} />
+      )}
+    </>
   );
 }
 
