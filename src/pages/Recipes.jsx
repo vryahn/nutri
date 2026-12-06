@@ -3,7 +3,7 @@ import { ChevronLeft, Trash2, Search, X, Save } from 'lucide-react';
 import { useSectionAdd } from '../lib/sectionMenu.js';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
-import { FOOD_COLUMNS, RECIPE_NUTRIENTS, catalogChanged, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
+import { FOOD_COLUMNS, RECIPE_NUTRIENTS, catalogChanged, getCatalogSession, getCatalogSnapshot, searchCatalog } from '../lib/catalog.js';
 import { computeRecipePer100g, groupRecipeIngredients, MICROS, MICROS_DEFAULT, round, isWaterSentinel, nutritionNumber, recipeWeightFromEstimate } from '../lib/domain.js';
 import { useToast } from '../lib/useToast.js';
 import { AI_AVAILABLE, estimateRecipe, parseAmount, snapDensity } from '../lib/ai.js';
@@ -63,9 +63,14 @@ export default function Recipes() {
   const [filterSource, setFilterSource] = useState('');
   const searchRef = useRef(null);
   const editorRequest = useRef(0);
+  const baseLoad = useRef(null);
   useSectionAdd('/recipes', () => openEditor({}), !editing);
 
   useEffect(() => {
+    if (!query.trim()) {
+      baseLoad.current = load();
+      return;
+    }
     const t = setTimeout(load, 250);
     return () => clearTimeout(t);
   // `load` is rebuilt every render: the debounce must follow the query, not the closure's identity.
@@ -248,6 +253,7 @@ export default function Recipes() {
           onSave={handleSave}
           onDelete={editing.id ? () => handleDelete(editing.id) : null}
           onSelectRecipe={openEditor}
+          waitForBaseRecipes={() => baseLoad.current}
         />
       </div>
     );
@@ -414,6 +420,7 @@ export default function Recipes() {
               onSave={handleSave}
               onDelete={editing.id ? () => handleDelete(editing.id) : null}
               onSelectRecipe={openEditor}
+              waitForBaseRecipes={() => baseLoad.current}
             />
           </div>
         ) : (
@@ -474,7 +481,7 @@ function stagedFoodPayload(food) {
   };
 }
 
-function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRecipe }) {
+function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRecipe, waitForBaseRecipes }) {
   useLang();
   const units = useUnits();
   const nameId = useId();
@@ -575,10 +582,28 @@ function RecipeForm({ recipe, favMicros, onCancel, onSave, onDelete, onSelectRec
     setDupMatches([]);
     setAiResult(null);
     const dedupQuery = stripAmountText(aiText);
-    if (dedupQuery) {
-      const { data: matches } = await supabase.from('recipes').select('*').ilike('name', `%${dedupQuery}%`).limit(5);
-      if (matches && matches.length > 0) {
+    const started = getCatalogSession();
+    if (dedupQuery && started) {
+      if (!getCatalogSnapshot().complete && !getSessionCache().cacheGet('recipes')) {
+        setAiLoading(true);
+        await waitForBaseRecipes();
+        setAiLoading(false);
+      }
+      if (started !== getCatalogSession()) return;
+      const snapshot = getCatalogSnapshot();
+      const cached = snapshot.complete ? [] : getSessionCache().cacheGet('recipes') || [];
+      const owned = [...cached, ...snapshot.recipes].filter((row) => row.owner === started.owner);
+      const recipes = [...new Map(owned.map((row) => [row.id, row])).values()];
+      const matches = searchCatalog(dedupQuery, { recipes, foods: [] }, new Map()).slice(0, 5);
+      if (matches.length > 0) {
         setDupMatches(matches);
+        return;
+      }
+      const { data } = await supabase.from('recipes').select('id,name')
+        .eq('owner', started.owner).ilike('name', `%${dedupQuery}%`).limit(5);
+      if (started !== getCatalogSession()) return;
+      if (data?.length) {
+        setDupMatches(data);
         return;
       }
     }
@@ -1215,7 +1240,7 @@ function StagedIngredientCard({ ing, onFood, onGrams, onSave, onRemove, onSwapCa
           onGrams={onGrams}
           aria-label={isUS ? 'Oz' : t('Gramos')}
           placeholder={isUS ? 'oz' : 'g'}
-          className="w-16 min-h-[44px] rounded-lg bg-surface-3 border border-border px-2 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent"
+          className="w-24 shrink-0 min-h-[44px] rounded-lg bg-surface-3 border border-border px-2 text-text font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-accent"
         />
         <button
           type="button"
@@ -1233,7 +1258,7 @@ function StagedIngredientCard({ ing, onFood, onGrams, onSave, onRemove, onSwapCa
       </div>
 
       <p className="text-xs text-text-3">{ing.procedencia || t('IA')} · {t('sin guardar')} · {t('valores por 100 g')}</p>
-      <div className="grid grid-cols-4 gap-2">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {[
           ['kcal', t('Kcal')],
           ['protein_g', t('Prot')],
