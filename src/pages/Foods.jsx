@@ -1000,7 +1000,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
             </span>
           )}
         </div>
-        <div className="grid grid-cols-2 gap-3 lg:hidden">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] sm:grid-cols-2 gap-3 lg:hidden">
           <NumberField
             label={t('Kcal')}
             value={form.kcal}
@@ -1155,7 +1155,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
           {microGroups(hiddenMicros.filter((m) => !favs.includes(m.key))).map(({ cat, items }) => (
             <div key={cat}>
               <p className="text-xs uppercase tracking-wide text-text-3 pt-4 pb-1">{t(cat)}</p>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] sm:grid-cols-2 gap-3">
                 {items.map((m) => (
                   <MicroField
                     key={m.key}
@@ -1296,11 +1296,12 @@ function MicroField({ m, fav, value, onChange, onToggleFav, placeholder }) {
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between min-h-[24px]">
-        <label htmlFor={id} className="text-sm text-text-2 truncate">{label} ({m.unit})</label>
+        <label htmlFor={id} className="min-w-0 text-sm text-text-2 [overflow-wrap:anywhere]">{label} ({m.unit})</label>
         <button
           type="button"
           onClick={onToggleFav}
-          className="p-3 -my-3 -mr-2 shrink-0 press"
+          aria-pressed={fav}
+          className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center press"
           aria-label={fav ? `${t('Quitar')} ${label} ${t('de favoritos')}` : `${t('Marcar')} ${label} ${t('como favorito')}`}
         >
           <Star size={16} className={fav ? 'text-accent' : 'text-text-3'} fill={fav ? 'currentColor' : 'none'} />

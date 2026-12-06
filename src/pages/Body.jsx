@@ -385,13 +385,15 @@ export default function Body({ userId }) {
   // Function that returns JSX (NOT a component): using it as <Field/> would remount it
   // on every keystroke (new function identity per render) and the input would lose focus.
   const fieldFor = (m, showStar = false) => {
+    const id = `body-metric-${m.key}`;
     const raw = values[m.key] ?? '';
     const isFav = favs.includes(m.key);
     const star = showStar && (
       <button
         type="button"
         onClick={(e) => { e.preventDefault(); toggleFav(m.key); }}
-        className="p-2 -m-2 shrink-0 press"
+        aria-pressed={isFav}
+        className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center press"
         aria-label={isFav ? `${t('Quitar')} ${t(m.label)} ${t('de favoritos')}` : `${t('Marcar')} ${t(m.label)} ${t('como favorito')}`}
       >
         <Star size={14} className={isFav ? 'text-accent' : 'text-text-3'} fill={isFav ? 'currentColor' : 'none'} />
@@ -422,16 +424,18 @@ export default function Body({ userId }) {
 
     const over = raw !== '' && Number(raw) > (BODY_METRIC_MAX[m.key] ?? Infinity);
     return (
-      <label key={m.key} className="flex flex-col gap-1">
+      <div key={m.key} className="flex min-w-0 flex-col gap-1">
         <span className="text-xs text-text-3 flex items-center justify-between gap-1">
-          <span className="flex items-center gap-1">
+          <label htmlFor={id} className="min-w-0 [overflow-wrap:anywhere]">
             {t(m.label)}
             {over && <span className="text-danger" title={t('Valor fuera de rango — revísalo')}>⚠</span>}
-          </span>
+          </label>
           {star}
         </span>
-        <div className="flex items-center gap-1 rounded-xl border border-border bg-surface-2 px-3 min-h-[44px]">
+        <label className="flex items-center gap-1 rounded-xl border border-border bg-surface-2 px-3 min-h-[44px]">
           <input
+            id={id}
+            aria-describedby={`${id}-unit`}
             ref={m.key === 'peso_kg' ? weightInput : null}
             type="number"
             inputMode="decimal"
@@ -442,13 +446,13 @@ export default function Body({ userId }) {
             onBlur={commit}
             disabled={!ready || !userId}
             placeholder="–"
-            className="w-full bg-transparent tabular-nums outline-none"
+            className="min-w-0 w-full bg-transparent tabular-nums outline-none"
             aria-label={t(m.label)}
             aria-invalid={invalidInputs.has(m.key) || undefined}
           />
-          <span className="text-xs text-text-3 shrink-0">{m.unit}</span>
-        </div>
-      </label>
+          <span id={`${id}-unit`} className="text-xs text-text-3 shrink-0">{m.unit}</span>
+        </label>
+      </div>
     );
   };
 
@@ -519,7 +523,7 @@ export default function Body({ userId }) {
               : <button type="button" onClick={() => persist()} className="min-h-[44px] px-2 underline press">{t('Reintentar')}</button>}
           </div>
         )}
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] sm:grid-cols-3 gap-3">
           {defaults.map((m) => fieldFor(m))}
           {favMetrics.map((m) => fieldFor(m, true))}
         </div>
@@ -528,7 +532,7 @@ export default function Body({ userId }) {
         {showDerived && (
           <div className="flex flex-col gap-2">
             <p className="text-xs text-text-3 pt-1">{t('Derivadas')}</p>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] sm:grid-cols-3 gap-3">
               {DERIVED_BODY.map((d) => (
                 <div key={d.key} className="flex flex-col gap-1">
                   <span className="text-xs text-text-3 flex items-center gap-1">
@@ -566,7 +570,7 @@ export default function Body({ userId }) {
               return (
                 <div key={cat} className="flex flex-col gap-2">
                   <p className="text-xs text-text-3 pt-1">{t(cat)}</p>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">{items.map((m) => fieldFor(m, true))}</div>
+                  <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] sm:grid-cols-3 gap-3">{items.map((m) => fieldFor(m, true))}</div>
                 </div>
               );
             })}
