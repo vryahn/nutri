@@ -197,9 +197,12 @@ struct NutriChecks {
         try require(rawTie?.object("micros").number("hierro_mg") == 0.012 &&
                     rawTie.map { Domain.coverage($0, "hierro_mg") } == .partial,
                     "SQL rounds the reciprocal of the summed weight and retains partial coverage")
-        let recurring: Record = ["dow": .number(0), "valid_from": .string("2026-11-09")]
-        let override: Record = ["day": .string("2026-11-16"), "valid_from": .string("2026-11-16")]
-        let future: Record = ["dow": .number(0), "valid_from": .string("2026-11-23")]
+        let recurring: Record = ["dow": .number(1), "valid_from": .string("2026-11-09"), "kcal": .number(2000)]
+        let emptyOverride: Record = ["day": .string("2026-11-16"), "valid_from": .string("2026-11-16")]
+        let override = emptyOverride.merging(["kcal": .number(2200)]) { _, new in new }
+        try require(Domain.resolveTarget([recurring, emptyOverride], "2026-11-16") == recurring,
+                    "A legacy empty override preserves the recurring target")
+        let future: Record = ["dow": .number(1), "valid_from": .string("2026-11-23"), "kcal": .number(2300)]
         let candidates = [recurring, override, future]
         try require(Domain.resolveTarget(candidates, "2026-11-16") == override &&
                     Domain.activePhase(candidates, day: "2026-11-16") == [recurring], "Daily override leaves active review phase intact")
