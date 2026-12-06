@@ -743,7 +743,9 @@ export default function Body({ userId }) {
         />
       )}
       {undoRow && <UndoToast message={t('Medida borrada')} onUndo={undoDeleteRow} />}
-      {toast}
+      <div role="status" aria-live="polite" aria-atomic="true" className={`pointer-events-none fixed left-4 right-4 z-50 mx-auto max-w-sm lg:left-auto lg:right-6 ${undoRow ? 'bottom-40 lg:bottom-24' : 'bottom-24 lg:bottom-6'}`}>
+        {toast && <p className="rounded-xl bg-surface-3 border border-border px-4 py-3 text-center text-sm">{toast}</p>}
+      </div>
     </div>
   );
 }
