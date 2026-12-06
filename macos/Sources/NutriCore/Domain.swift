@@ -364,13 +364,18 @@ public enum Domain {
     public static func lastWaterEntry(_ rows: [Record]) -> Record? {
         let iso = Date.ISO8601FormatStyle()
         let precise = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
-        return rows.map { row in
+        var last: Record?
+        var lastTime = Date.distantPast
+        for row in rows {
             let value = row.text("created_at")
-            let timestamp = (try? precise.parse(value)) ?? (try? iso.parse(value)) ?? .distantPast
-            return (row: row, timestamp: timestamp)
-        }.max { a, b in
-            a.timestamp == b.timestamp ? a.row.text("id") < b.row.text("id") : a.timestamp < b.timestamp
-        }?.row
+            let fractional: Date? = try? precise.parse(value)
+            let timestamp: Date = fractional ?? (try? iso.parse(value)) ?? Date.distantPast
+            if last == nil || timestamp > lastTime || (timestamp == lastTime && row.text("id") > (last?.text("id") ?? "")) {
+                last = row
+                lastTime = timestamp
+            }
+        }
+        return last
     }
 
     public static func kcalFromMacros(_ food: Record) -> Double {
