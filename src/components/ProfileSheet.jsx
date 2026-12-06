@@ -1,4 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { getSessionCache } from '../lib/cache.js';
+import { confirmBodyPhotoStorage } from '../lib/bodyPhotos.js';
 import { Camera, Trash2, ZoomIn, KeyRound } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { loadImage } from '../lib/ai.js';
@@ -109,80 +111,132 @@ function Cropper({ img, onCancel, onDone }) {
 
 export default function ProfileSheet({ avatarUrl, onClose }) {
   const [form, setForm] = useState(() => ({ ...getProfile() }));
-  const [localUrl, setLocalUrl] = useState(avatarUrl); // immediate preview after uploading
-  const [uploading, setUploading] = useState(false);
-  const [trash, setTrash] = useState([]); // storage paths to delete ON SAVE (deleting them earlier broke the avatar if the user cancelled)
-  const [cropImg, setCropImg] = useState(null); // Image being edited, or null
+  const [session] = useState(getSessionCache);
+  const [originalAvatar] = useState(form.avatar_path);
+  const [pendingPhoto, setPendingPhoto] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [cropImg, setCropImg] = useState(null);
   const [showPwd, setShowPwd] = useState(false);
+  const attemptedUploads = useRef(new Set());
+  const confirmedUpload = useRef(null);
+  const localUrl = pendingPhoto?.url || (form.avatar_path ? avatarUrl : null);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
+  useEffect(() => () => { if (cropImg) URL.revokeObjectURL(cropImg.src); }, [cropImg]);
+  useEffect(() => () => { if (pendingPhoto) URL.revokeObjectURL(pendingPhoto.url); }, [pendingPhoto]);
+
+  function checkSession() {
+    if (!session.owner || session !== getSessionCache()) throw new Error('Session changed');
+  }
   async function onPickFile(fileList) {
     const file = Array.from(fileList || [])[0];
-    if (!file || !file.type.startsWith('image/')) return;
-    setCropImg(await loadImage(URL.createObjectURL(file))); // opens the cropper
-  }
-
-  async function uploadBlob(blob) {
-    if (!blob) return;
-    setCropImg(null);
-    setUploading(true);
+    if (!file) return;
+    const url = URL.createObjectURL(file);
     try {
-      const { data: u } = await supabase.auth.getUser();
-      const uid = u.user?.id;
-      if (!uid) return;
-      const path = `${uid}/avatar/${crypto.randomUUID()}.jpg`;
-      const { error } = await supabase.storage.from('body-photos').upload(path, blob, { contentType: 'image/jpeg' });
-      if (error) return;
-      if (form.avatar_path) setTrash((ts) => [...ts, form.avatar_path]); // the previous one is cleaned up on save
-      set('avatar_path', path);
-      const { data } = await supabase.storage.from('body-photos').createSignedUrl(path, 3600);
-      setLocalUrl(data?.signedUrl || null);
-    } finally {
-      setUploading(false);
+      const image = await loadImage(url);
+      checkSession();
+      setError('');
+      setCropImg(image);
+    } catch {
+      URL.revokeObjectURL(url);
+      setError(t('No se pudieron preparar todas las fotos.'));
     }
   }
 
+  function stagePhoto(blob) {
+    if (!blob) { setError(t('No se pudieron preparar todas las fotos.')); return; }
+    const path = `${session.owner}/avatar/${crypto.randomUUID()}.jpg`;
+    setPendingPhoto({ path, blob, url: URL.createObjectURL(blob) });
+    set('avatar_path', path);
+    setCropImg(null);
+  }
   function removePhoto() {
-    if (form.avatar_path) setTrash((ts) => [...ts, form.avatar_path]);
+    setPendingPhoto(null);
     set('avatar_path', null);
-    setLocalUrl(null);
   }
 
-  const save = () => {
-    // Only clean strings/values; empty/null fields are discarded so '' is never saved.
-    // avatar_path=null is discarded here, and since setProfile REPLACES the profile, removing the photo persists.
-    const clean = {};
-    for (const [k, v] of Object.entries(form)) if (v !== '' && v != null) clean[k] = v;
-    setProfile(clean);
-    // ponytail: replaced or removed JPEGs are deleted only on confirm. If the
-    // user uploads a new one and cancels the sheet, that file is left orphaned in the
-    // bucket (accepted leak: deleting the old one before saving left the avatar broken).
-    if (trash.length) supabase.storage.from('body-photos').remove(trash);
-    onClose();
-  };
+  async function removeUnused(paths, keep) {
+    const obsolete = [...paths].filter(path => path !== keep && path?.startsWith(`${session.owner}/avatar/`));
+    if (obsolete.length && getSessionCache() === session) await supabase.storage.from('body-photos').remove(obsolete);
+  }
+  async function close() {
+    if (saving) return;
+    if (!attemptedUploads.current.size || getSessionCache() !== session) return onClose();
+    setSaving(true);
+    try {
+      // A failed response may have followed a successful profile write.
+      const { data, error } = await supabase.from('prefs').select('data').maybeSingle();
+      if (!error && getSessionCache() === session) {
+        const saved = data?.data?.profile;
+        const paths = [...attemptedUploads.current];
+        if (attemptedUploads.current.has(saved?.avatar_path)) {
+          setProfile(saved, { persist: false });
+          paths.push(originalAvatar);
+        }
+        await removeUnused(paths, saved?.avatar_path);
+      }
+    } finally {
+      onClose();
+    }
+  }
+  async function save() {
+    if (saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      checkSession();
+      if (pendingPhoto && confirmedUpload.current !== pendingPhoto.path) {
+        attemptedUploads.current.add(pendingPhoto.path);
+        await confirmBodyPhotoStorage({ kind: 'add', path: pendingPhoto.path, blob: pendingPhoto.blob }, checkSession);
+        confirmedUpload.current = pendingPhoto.path;
+      }
+      checkSession();
+      const clean = Object.fromEntries(Object.entries(form).filter(([, value]) => value !== '' && value != null));
+      const { error } = await supabase.rpc('merge_prefs', { patch: { profile: clean } });
+      if (error) {
+        checkSession();
+        const { data, error: readError } = await supabase.from('prefs').select('data').maybeSingle();
+        const saved = data?.data?.profile;
+        if (readError || !saved || Object.keys(saved).length !== Object.keys(clean).length ||
+          !Object.entries(clean).every(([key, value]) => saved[key] === value)) throw error;
+      }
+      checkSession();
+      setProfile(clean, { persist: false });
+      await removeUnused([originalAvatar, ...attemptedUploads.current], clean.avatar_path);
+      onClose();
+    } catch {
+      setError(t('No se pudo guardar.'));
+    } finally {
+      setSaving(false);
+    }
+  }
 
-  const footer = cropImg
-    ? null
-    : <button onClick={save} className="w-full min-h-[46px] rounded-xl bg-accent-deep text-on-accent font-medium press">{t('Guardar perfil')}</button>;
+  const footer = cropImg ? null : (
+    <button onClick={save} disabled={saving} className="w-full min-h-[46px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-60">
+      {saving ? t('Guardando…') : t('Guardar perfil')}
+    </button>
+  );
 
   return (
-    <Sheet title={t('Perfil')} onClose={onClose} footer={footer}>
+    <Sheet title={t('Perfil')} onClose={close} footer={footer}>
+      {error && <p role="alert" className="text-sm text-danger">{error}</p>}
       {cropImg ? (
-        <Cropper img={cropImg} onCancel={() => setCropImg(null)} onDone={uploadBlob} />
+        <Cropper img={cropImg} onCancel={() => setCropImg(null)} onDone={stagePhoto} />
       ) : (
-        <>
+        <fieldset disabled={saving} className="contents">
           <div className="flex items-center gap-4">
-            <label className="relative cursor-pointer">
+            <label className="relative cursor-pointer rounded-full focus-within:ring-2 focus-within:ring-accent">
               <Avatar url={localUrl} size={66} />
               <span className="absolute -right-1 -bottom-1 w-7 h-7 rounded-full bg-accent-deep border-2 border-surface flex items-center justify-center">
                 <Camera size={14} className="text-on-accent" />
               </span>
-              <input type="file" accept="image/*" className="hidden" onChange={(e) => onPickFile(e.target.files)} />
+              <input type="file" accept="image/*" aria-label={t('Foto de perfil')} className="sr-only" onChange={(e) => { onPickFile(e.target.files); e.target.value = ''; }} />
             </label>
             <div className="min-w-0">
               <p className="font-display font-semibold text-[15px]">{t('Foto de perfil')}</p>
-              <p className="text-xs text-text-3 mt-0.5">{uploading ? t('Subiendo…') : t('Se usa como avatar del menú.')}</p>
-              {localUrl && !uploading && (
+              <p className="text-xs text-text-3 mt-0.5">{t('Se usa como avatar del menú.')}</p>
+              {localUrl && (
                 <button onClick={removePhoto} className="mt-1.5 inline-flex items-center gap-1 text-xs text-danger press">
                   <Trash2 size={13} />{t('Quitar foto')}
                 </button>
@@ -224,7 +278,7 @@ export default function ProfileSheet({ avatarUrl, onClose }) {
           </button>
 
           {showPwd && <PasswordSheet onClose={() => setShowPwd(false)} />}
-        </>
+        </fieldset>
       )}
     </Sheet>
   );
