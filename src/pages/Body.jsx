@@ -4,9 +4,10 @@ import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContai
 import { supabase, isDemo } from '../lib/supabase.js';
 import { toJpegBlob } from '../lib/ai.js';
 import {
-  bodyPhotoSession, bodyPhotoState, matchBodyRow, queueBodyPhotos, readBodyDay,
+  bodyPhotoSession, bodyPhotoState, queueBodyPhotos, readBodyDay,
   retryBodyPhotos, subscribeBodyPhotos,
 } from '../lib/bodyPhotos.js';
+import { BodyDraftConflict, bodyFields, readBodyDraft, sameBodyFields, saveBodyDraft, writeBodyDraft } from '../lib/bodyDraft.js';
 import { setSectionMenu, useSectionAdd } from '../lib/sectionMenu.js';
 import { openDatePicker } from '../lib/datePicker.js';
 import { useToast } from '../lib/useToast.js';
@@ -19,7 +20,6 @@ import {
   todayISO,
   addDaysISO,
   round,
-  cleanNumericMap,
   BODY_METRICS,
   BODY_METRICS_DEFAULT,
   BODY_METRIC_MAX,
@@ -50,22 +50,7 @@ function usePersistentState(key, initial) {
 
 const GROUPS = ['Composición', 'Circunferencias', 'Segmental'];
 
-async function clearMeasurements(owner, day, fields) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const { data: row, error } = await readBodyDay(owner, day);
-    if (error) throw error;
-    if (!row) return null;
-    const hasPhotos = row.photo_paths.length > 0;
-    const table = supabase.from('body_metrics');
-    const query = hasPhotos ? table.update(fields) : table.delete();
-    const { data: written, error: writeError } = await matchBodyRow(
-      query, owner, day, row, ['metrics', 'note', 'photo_paths'],
-    ).select('metrics, note');
-    if (writeError) throw writeError;
-    if (written.length) return hasPhotos ? null : written[0];
-  }
-  throw new Error('Measurements changed concurrently');
-}
+const fieldStrings = (fields) => Object.fromEntries(Object.entries(fields.metrics).map(([key, value]) => [key, String(value)]));
 
 export default function Body({ userId }) {
   useLang();
@@ -75,6 +60,10 @@ export default function Body({ userId }) {
   const [loadedValues, setValues] = useState({}); // strings keyed by metric key, for the inputs
   const [loadedNote, setNote] = useState('');
   const dirty = useRef(false);
+  const baselines = useRef(new Map());
+  const drafts = useRef(new Map());
+  const [draftStatus, setDraftStatus] = useState(null);
+  const [draftWriter] = useState(() => crypto.randomUUID());
   const [invalidInputs, setInvalidInputs] = useState(() => new Set());
   const [loadedPhotos, setPhotos] = useState([]); // paths in the body-photos bucket for the day
   const photoRevision = useRef(0);
@@ -148,13 +137,18 @@ export default function Body({ userId }) {
       const revision = photoRevision.current;
       const { data, error } = await readBodyDay(userId, date);
       if (!alive) return;
-      if (!error) {
-        const m = data?.metrics || {};
-        setValues(Object.fromEntries(Object.entries(m).map(([k, v]) => [k, String(v)])));
-        setNote(data?.note || '');
+      const draft = drafts.current.get(date) ?? readBodyDraft(userId, date);
+      if (!error || draft) {
+        const baseline = draft?.base ?? bodyFields(data);
+        const fields = draft?.fields ?? baseline;
+        baselines.current.set(date, baseline);
+        if (draft) drafts.current.set(date, draft);
+        setValues(fieldStrings(fields));
+        setNote(fields.note || '');
+        setDraftStatus(draft ? { day: date, kind: 'pending' } : null);
         if (photoRevision.current === revision) setPhotos(data?.photo_paths || []);
       }
-      setLoaded({ key: loadKey, error: !!error });
+      setLoaded({ key: loadKey, error: !!error && !draft });
     }
     void load();
     return () => { alive = false; };
@@ -201,42 +195,68 @@ export default function Body({ userId }) {
   }
   useEffect(loadHistory, []);
 
-  function persist(nextValues, nextNote) {
+  function stageDraft(change) {
     if (!ready || !userId) return;
-    if (invalidInputs.size || Object.values(nextValues).some((value) =>
-      value !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0))) {
+    setSavedFlash(null);
+    const base = baselines.current.get(date);
+    const prior = drafts.current.get(date);
+    const fields = change(prior?.fields ?? base);
+    const draft = sameBodyFields(base, fields) && !writes.current.has(date)
+      ? null : { owner: userId, day: date, base, fields, writer: draftWriter };
+    if (draft) drafts.current.set(date, draft);
+    else drafts.current.delete(date);
+    const persisted = writeBodyDraft(userId, date, draft);
+    setDraftStatus(draft ? { day: date, kind: persisted ? 'pending' : 'storage' } : null);
+  }
+
+  function stageMetric(key, value) {
+    stageDraft((prior) => {
+      const metrics = { ...prior.metrics };
+      if (value === '') delete metrics[key];
+      else metrics[key] = Number(value);
+      return { ...prior, metrics };
+    });
+  }
+
+  function persist(invalid = invalidInputs.size > 0) {
+    if (!ready || !userId) return;
+    if (invalid) {
       showToast(t('Revisa las medidas. Usa valores de cero o mayores.'));
       return;
     }
     dirty.current = false;
+    if (!drafts.current.has(date)) return;
     setSavedFlash(null);
-    const metrics = cleanNumericMap(nextValues);
-    const noteTrim = (nextNote ?? '').trim();
     const pending = (writes.current.get(date) || Promise.resolve()).then(async () => {
-      const fields = { metrics, note: noteTrim || null };
-      if (!Object.keys(metrics).length && !noteTrim) {
-        const deleted = await clearMeasurements(userId, date, fields);
-        if (deleted) {
-          setUndoRow((prev) => {
-            if (prev?.timer) clearTimeout(prev.timer);
-            const timer = setTimeout(() => setUndoRow(null), 5000);
-            return { day: date, row: deleted, timer };
-          });
-        }
-      } else {
-        const { error } = await supabase.from('body_metrics').upsert(
-          { owner: userId, day: date, ...fields },
-          { onConflict: 'owner,day' },
-        );
-        if (error) throw error;
+      const draft = drafts.current.get(date);
+      if (!draft) return;
+      const { fields, deleted } = await saveBodyDraft(draft);
+      baselines.current.set(date, fields);
+      const latest = drafts.current.get(date);
+      const next = latest && !sameBodyFields(latest.fields, fields) ? { ...latest, base: fields } : null;
+      if (next) drafts.current.set(date, next);
+      else drafts.current.delete(date);
+      const stored = readBodyDraft(userId, date);
+      const persisted = stored && stored.writer !== draft.writer ? true : writeBodyDraft(userId, date, next);
+      setDraftStatus((status) => status?.day === date ? (next ? { day: date, kind: persisted ? 'pending' : 'storage' } : null) : status);
+      if (deleted) {
+        setUndoRow((prev) => {
+          if (prev?.timer) clearTimeout(prev.timer);
+          const timer = setTimeout(() => setUndoRow(null), 5000);
+          return { day: date, row: deleted, timer };
+        });
       }
-      if (writes.current.get(date) === pending) {
+      if (!next && writes.current.get(date) === pending) {
         const flash = { date };
         setSavedFlash(flash);
         setTimeout(() => setSavedFlash((saved) => saved === flash ? null : saved), 1200);
       }
       loadHistory();
-    }).catch(() => showToast(t('Error al guardar.')));
+    }).catch((error) => {
+      if (error instanceof BodyDraftConflict) {
+        setDraftStatus((status) => status?.day === date ? { day: date, kind: 'conflict' } : status);
+      } else showToast(t('Error al guardar.'));
+    });
     writes.current.set(date, pending);
     pending.then(() => {
       if (writes.current.get(date) === pending) writes.current.delete(date);
@@ -251,34 +271,43 @@ export default function Body({ userId }) {
     clearTimeout(undoRow.timer);
     const { day, row } = undoRow;
     setUndoRow(null);
-    const { error } = await supabase.from('body_metrics').upsert(
-      { owner: userId, day, metrics: row.metrics || {}, note: row.note || null },
-      { onConflict: 'owner,day' },
-    );
+    const fields = bodyFields(row);
+    const { error } = await supabase.from('body_metrics').insert({ id: row.id, owner: userId, day, ...fields });
     if (error) {
       showToast(t('No se pudo deshacer.'));
       return;
     }
-    if (day === date) {
-      setValues(Object.fromEntries(Object.entries(row.metrics || {}).map(([k, v]) => [k, String(v)])));
-      setNote(row.note || '');
+    if (day === date && !drafts.current.has(day)) {
+      baselines.current.set(day, fields);
+      setValues(fieldStrings(fields));
+      setNote(fields.note || '');
     }
     loadHistory();
   }
 
   const setField = (key, raw, badInput) => {
+    const invalid = badInput || !Number.isFinite(Number(raw)) || Number(raw) < 0;
     setInvalidInputs((previous) => {
-      const invalid = badInput || Number(raw) < 0;
       if (previous.has(key) === invalid) return previous;
       const next = new Set(previous);
       if (invalid) next.add(key);
       else next.delete(key);
       return next;
     });
+    if (!invalid) stageMetric(key, raw);
+    else setSavedFlash(null);
     dirty.current = true;
     setValues((v) => ({ ...v, [key]: raw }));
   };
-  const commit = () => { if (dirty.current) persist(values, note); };
+  const commit = () => { if (dirty.current) persist(); };
+  function discardDraft() {
+    if (!writeBodyDraft(userId, date, null)) return showToast(t('No se pudo guardar el borrador en este dispositivo.'));
+    drafts.current.delete(date);
+    dirty.current = false;
+    setInvalidInputs(new Set());
+    setDraftStatus(null);
+    setReloadKey((key) => key + 1);
+  }
   function changeDate(next) {
     if (next === date) return;
     commit();
@@ -291,7 +320,7 @@ export default function Body({ userId }) {
   // Leaving the app (iOS PWA, tab switch) does not blur the focused input: save typed
   // edits on hide. Only dirty edits — a form still loading must never delete the row.
   useEffect(() => {
-    const onHide = () => { if (document.hidden && dirty.current) persist(values, note); };
+    const onHide = () => { if (document.hidden && dirty.current) persist(); };
     document.addEventListener('visibilitychange', onHide);
     return () => document.removeEventListener('visibilitychange', onHide);
   });
@@ -302,8 +331,9 @@ export default function Body({ userId }) {
   const toggleCheck = (m) => {
     const on = !((values[m.key] ?? '') !== '' && Number(values[m.key]) > 0);
     const next = { ...values, [m.key]: on ? String(sleepH) : '' };
+    stageMetric(m.key, next[m.key]);
     setValues(next);
-    persist(next, note);
+    persist();
   };
 
   async function uploadPhotos(fileList) {
@@ -479,6 +509,16 @@ export default function Body({ userId }) {
             <button onClick={() => setReloadKey((key) => key + 1)} className="min-h-[44px] px-2 underline press">{t('Reintentar')}</button>
           </div>
         ) : <p className="text-sm text-text-3" role="status">{t('Cargando…')}</p>)}
+        {ready && draftStatus?.day === date && (
+          <div className="flex flex-wrap items-center gap-x-2 text-sm text-warn" role="status">
+            <span>{t(draftStatus.kind === 'conflict' ? 'Las medidas cambiaron en otra sesión. Tu borrador sigue disponible.'
+              : draftStatus.kind === 'storage' ? 'No se pudo guardar el borrador en este dispositivo.'
+                : 'Borrador de medidas pendiente de guardar.')}</span>
+            {draftStatus.kind === 'conflict'
+              ? <button type="button" onClick={discardDraft} className="min-h-[44px] px-2 underline press">{t('Descartar borrador y recargar')}</button>
+              : <button type="button" onClick={() => persist()} className="min-h-[44px] px-2 underline press">{t('Reintentar')}</button>}
+          </div>
+        )}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
           {defaults.map((m) => fieldFor(m))}
           {favMetrics.map((m) => fieldFor(m, true))}
@@ -545,7 +585,12 @@ export default function Body({ userId }) {
           <textarea
             value={note}
             disabled={!ready || !userId}
-            onChange={(e) => { dirty.current = true; setNote(e.target.value); }}
+            onChange={(e) => {
+              const next = e.target.value;
+              stageDraft((prior) => ({ ...prior, note: next.trim() || null }));
+              dirty.current = true;
+              setNote(next);
+            }}
             onBlur={commit}
             rows={2}
             placeholder={t('Contexto del día (opcional)')}
