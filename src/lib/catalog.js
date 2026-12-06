@@ -1,5 +1,5 @@
 import { supabase } from './supabase.js';
-import { cacheGet } from './cache.js';
+import { cacheGet, cacheSet } from './cache.js';
 import { isWaterSentinel } from './domain.js';
 
 export const FOOD_COLUMNS =
@@ -144,12 +144,17 @@ export function catalogChanged(started, type, changes) {
   request = null;
   if (changes.length) {
     const key = type === 'food' ? 'foods' : 'recipes';
-    const rows = new Map(snapshot[key].map((item) => [item.id, item]));
-    for (const { id, row } of changes) {
-      rows.delete(id);
-      if (row && (type === 'recipe' ? row.owner === session.owner : visibleFood(row, session.owner))) rows.set(id, row);
+    function applyChanges(list) {
+      const rows = new Map(list.map((item) => [item.id, item]));
+      for (const { id, row } of changes) {
+        rows.delete(id);
+        if (row && (type === 'recipe' ? row.owner === session.owner : visibleFood(row, session.owner))) rows.set(id, row);
+      }
+      return [...rows.values()];
     }
-    const next = { ...snapshot, [key]: [...rows.values()] };
+    const cachedFoods = type === 'food' && cacheGet('foods');
+    if (cachedFoods) cacheSet('foods', applyChanges(cachedFoods));
+    const next = { ...snapshot, [key]: applyChanges(snapshot[key]) };
     if (next.complete && !persist(next)) next.status = 'storage-error';
     publish(next);
   }
@@ -170,6 +175,14 @@ export function appendCatalogResults(results, more) {
 
 export function normalizeCatalogQuery(value) {
   return value?.normalize('NFD').replace(/\p{M}/gu, '').trim().toLowerCase() || '';
+}
+
+export function filterCachedFoods(rows, recentRows, query, owner) {
+  if (!owner) return [];
+  const needle = normalizeCatalogQuery(query);
+  const combined = new Map([...rows, ...recentRows].filter((food) => visibleFood(food, owner)).map((food) => [food.id, food]));
+  return [...combined.values()].filter((food) => normalizeCatalogQuery(food.name).includes(needle))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function searchCatalog(query, catalog, frequency, waterFoodId) {

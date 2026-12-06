@@ -54,6 +54,18 @@ async function fresh(storage = fakeStorage()) {
 }
 
 describe('local catalog search', () => {
+  it('filters the Alimentos fallback by the new query and retains only the current account and shared foods', async () => {
+    const { catalog } = await fresh();
+    const rows = [...FOODS, { ...FOODS[0], id: 'private-b', owner: 'b' },
+      { id: 'water', name: 'Huevo agua', owner: 'a', kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0, micros: { agua_ml: 100 } }];
+    expect(catalog.filterCachedFoods(rows, [], ' HUEVO ', 'a').map(({ id }) => id)).toEqual(['f1', 'f2']);
+    expect(catalog.filterCachedFoods(rows, [], 'yogur', 'a').map(({ id }) => id)).toEqual(['f3']);
+    expect(catalog.filterCachedFoods(rows, [], 'Huevo', 'b').map(({ id }) => id)).toEqual(['private-b', 'f2']);
+    expect(catalog.filterCachedFoods(rows, [], 'sin coincidencia', 'a')).toEqual([]);
+    expect(catalog.filterCachedFoods(rows, [], '', null)).toEqual([]);
+    expect(catalog.filterCachedFoods(rows, [{ ...FOODS[0], name: 'Huevo renombrado' }], 'renombrado', 'a'))
+      .toEqual([{ ...FOODS[0], name: 'Huevo renombrado' }]);
+  });
   it('ranks accent and case-insensitive exact matches first, then frequency, for both item types', async () => {
     const { catalog } = await fresh();
     const snapshot = { foods: FOODS, recipes: [RECIPE] };
@@ -153,10 +165,11 @@ describe('catalog snapshots', () => {
   });
 
   it('reflects saved and deleted rows synchronously and cancels a prior refresh', async () => {
-    const { catalog } = await fresh();
+    const { cache, catalog } = await fresh();
     serve({ foods: FOODS });
     catalog.setCatalogOwner('a');
     await catalog.prefetchCatalog();
+    cache.cacheSet('foods', FOODS);
     let finish;
     remote.fetch = ({ table }) => table === 'foods' ? new Promise((resolve) => { finish ||= resolve; }) : { data: [] };
     const refreshing = catalog.prefetchCatalog();
@@ -165,6 +178,7 @@ describe('catalog snapshots', () => {
     const started = catalog.getCatalogSession();
     catalog.catalogChanged(started, 'food', [{ id: created.id, row: created }, { id: FOODS[0].id }]);
     expect(catalog.getCatalogSnapshot().foods).toEqual([FOODS[1], FOODS[2], created]);
+    expect(cache.cacheGet('foods')).toEqual([FOODS[1], FOODS[2], created]);
     finish({ data: FOODS });
     await refreshing;
     expect(catalog.getCatalogSnapshot().foods).toEqual([FOODS[1], FOODS[2], created]);

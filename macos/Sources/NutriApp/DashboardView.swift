@@ -2883,7 +2883,7 @@ private struct DashboardReportSection: View {
                     Day.key(addingDays(-((Calendar.current.component(.weekday, from: day.date) + 5) % 7), to: day.date))
                 }
                 let ordered = weeks.keys.sorted()
-                ForEach(Array(stride(from: 0, to: ordered.count, by: 40)), id: .self) { offset in
+                ForEach(Array(stride(from: 0, to: ordered.count, by: 40)), id: \.self) { offset in
                     let strip = ordered.dropFirst(offset).prefix(40).flatMap { weeks[$0] ?? [] }
                     DashboardHeatmap(days: strip, bands: report.bands, square: 14, spacing: 2, translate: store.tr)
                 }

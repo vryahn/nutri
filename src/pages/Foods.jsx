@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
-import { FOOD_COLUMNS, catalogChanged, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
+import { FOOD_COLUMNS, catalogChanged, filterCachedFoods, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
 import {
@@ -88,6 +88,7 @@ export default function Foods() {
   const searchTerm = useRef('');
   const loadRequest = useRef(null);
   const searchEmbedding = useRef(null);
+  const showingCachedSearch = useRef(false);
   const deleting = useRef(new Set());
   const mounted = useRef(false);
   useSectionAdd('/foods', () => setEditing(EMPTY_FOOD), !editing && !importing);
@@ -107,8 +108,8 @@ export default function Foods() {
   }
 
   async function load(silent = false) {
-    if (!mounted.current) return;
     const started = getCatalogSession();
+    if (!mounted.current || !started) return;
     // Only the base list (no search) is cached: it is the view shown when landing
     // on the tab. The skeleton only appears when there is nothing to paint.
     const term = searchTerm.current;
@@ -116,8 +117,20 @@ export default function Foods() {
     loadRequest.current?.abort();
     const request = new AbortController();
     loadRequest.current = request;
-    if (!silent && !(isBase && cacheGet('foods'))) setLoading(true);
+    const showCachedFoods = () => {
+      const snapshot = getCatalogSnapshot();
+      const recentRows = cacheGet('foods') ?? [];
+      const rows = filterCachedFoods(snapshot.foods, recentRows, term, started.owner);
+      showingCachedSearch.current = true;
+      setFoods(rows.filter((food) => !deleting.current.has(food.id)));
+      return snapshot.complete || snapshot.foods.length > 0 || recentRows.length > 0;
+    };
     try {
+      if (navigator.onLine === false) {
+        if (!showCachedFoods() && !silent) showToast(t('No se pudieron cargar los alimentos — revisa tu conexión.'));
+        return;
+      }
+      if (!silent && !(isBase && cacheGet('foods'))) setLoading(true);
       let req = supabase.from('foods').select(FOOD_COLUMNS).order('name');
       if (!isBase) req = req.ilike('name', `%${term}%`);
       const { data, error } = await req.abortSignal(request.signal);
@@ -143,13 +156,16 @@ export default function Foods() {
         }
       }
       if (request.signal.aborted || started !== getCatalogSession()) return;
+      showingCachedSearch.current = false;
       const list = hits.filter((f) => !isWaterSentinel(f) && !deleting.current.has(f.id));
       setFoods(isBase ? cacheSet('foods', list) : list);
     } catch {
-      if (!silent && !request.signal.aborted) showToast(t('No se pudieron cargar los alimentos — revisa tu conexión.'));
+      if (request.signal.aborted || started !== getCatalogSession()) return;
+      showCachedFoods();
+      if (!silent && navigator.onLine !== false) showToast(t('No se pudieron cargar los alimentos — revisa tu conexión.'));
     } finally {
       if (loadRequest.current === request) loadRequest.current = null;
-      if (!request.signal.aborted) setLoading(false);
+      if (!request.signal.aborted && started === getCatalogSession()) setLoading(false);
     }
   }
 
@@ -157,11 +173,13 @@ export default function Foods() {
     mounted.current = true;
     // The listener and timer stay installed while Alimentos is mounted. `load` reads the latest term.
     function refresh() {
-      if (document.visibilityState === 'visible' && navigator.onLine && !loadRequest.current) load(true);
+      if (document.visibilityState === 'visible' && navigator.onLine && !loadRequest.current) load(!showingCachedSearch.current);
     }
+    const disconnect = () => { if (document.visibilityState === 'visible') load(true); };
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('focus', refresh);
     window.addEventListener('online', refresh);
+    window.addEventListener('offline', disconnect);
     const interval = setInterval(() => { if (document.hasFocus()) refresh(); }, 30_000);
     return () => {
       mounted.current = false;
@@ -169,6 +187,7 @@ export default function Foods() {
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('focus', refresh);
       window.removeEventListener('online', refresh);
+      window.removeEventListener('offline', disconnect);
       loadRequest.current?.abort();
       loadRequest.current = null;
     };
@@ -416,7 +435,7 @@ export default function Foods() {
 
         {!loading && foods.length === 0 && (
           <div className="flex flex-col items-center gap-3 py-12 text-center">
-            {query.trim() && cacheGet('foods')?.length > 0 ? (
+            {query.trim() && (cacheGet('foods')?.length > 0 || getCatalogSnapshot().foods.length > 0) ? (
               <p className="text-text-2">{t('Sin coincidencias con tu búsqueda')}</p>
             ) : (
               <>
