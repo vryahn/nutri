@@ -483,10 +483,11 @@ function MiniGrid({ cfg, totals, target, hasFood, fixed = false }) {
 
 // Fixed mini-summary (<lg) uses the same renderer and preferences as the card.
 function MiniStat({ state, mode, showRanges, hasFood, fixed }) {
+  const label = shortLabel(state.meta.key);
   if (fixed) {
     const status = statusText(state, hasFood);
     return <span className="text-xs text-text-2 whitespace-nowrap">
-      <span className={`font-mono tabular-nums ${state.color}`}>{state.value == null ? t('Sin dato') : round(state.value, state.meta.decimals)}</span> {shortLabel(state.meta.key)}
+      <span className={`font-mono tabular-nums ${state.color}`}>{state.value == null ? t('Sin dato') : round(state.value, state.meta.decimals)}</span> {label}
       {status && (state.coupled || state.coverage === 'partial'
         ? <span> · {state.coverage === 'partial' ? t('Parcial') : status}{state.aboveCeiling && ` · ${t('sobre el techo')}`}</span> : <span className="sr-only">{status}</span>)}
     </span>;
@@ -495,7 +496,7 @@ function MiniStat({ state, mode, showRanges, hasFood, fixed }) {
     <span className="flex flex-col min-w-0">
       <span className="flex items-baseline gap-1">
         <span className={`font-mono tabular-nums text-sm ${state.color}`}>{state.value == null ? t('Sin dato') : round(state.value, state.meta.decimals)}</span>
-        <span className="text-[11px] text-text-3">{shortLabel(state.meta.key)} {state.meta.unit}</span>
+        <span className="text-[11px] text-text-3">{label}{label !== state.meta.unit && ` ${state.meta.unit}`}</span>
       </span>
       <NutrientDetail state={state} mode={mode} showRanges={showRanges} hasFood={hasFood} />
     </span>

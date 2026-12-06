@@ -2844,7 +2844,8 @@ private struct JournalSummary: View {
                                 Text(s.amount(store)).font(.nutriMono(fixed ? 12 : 14)).foregroundStyle(s.color(palette))
                                 let label = store.tr(s.short)
                                 let energy = s.coupled ? " · \(store.tr("Según energía"))" : ""
-                                let suffix = fixed ? energy : " \(s.unit)"
+                                let unitSuffix = label == s.unit ? "" : " \(s.unit)"
+                                let suffix = fixed ? energy : unitSuffix
                                 Text(verbatim: "\(label)\(suffix)")
                                     .font(.nutriSans(fixed ? 12 : 11)).foregroundStyle(fixed ? palette.text2 : palette.text3)
                             }

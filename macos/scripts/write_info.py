@@ -40,7 +40,7 @@ def main():
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "1.1.8",
-        "CFBundleVersion": "10",
+        "CFBundleVersion": "11",
         "CFBundleIconFile": "Nutri.icns",
         "LSApplicationCategoryType": "public.app-category.healthcare-fitness",
         "LSMinimumSystemVersion": "14.0",
