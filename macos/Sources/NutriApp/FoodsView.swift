@@ -953,7 +953,10 @@ private struct FoodEditor: View {
         let label = store.tr(micro.label) + " (" + micro.unit + ")"
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
-                Text(label).lineLimit(1).help(label).foregroundStyle(palette.text2)
+                Text(label)
+                    .lineLimit(desktop ? 1 : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(label).foregroundStyle(palette.text2)
                 Spacer(minLength: 0)
                 if star {
                     Button {

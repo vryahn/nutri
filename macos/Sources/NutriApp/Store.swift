@@ -137,9 +137,12 @@ final class Store: ObservableObject {
 
     #if os(iOS)
     init(catalogFixture arguments: [String]) {
-        let root = URL.temporaryDirectory.appendingPathComponent("nutri.ios-ui-catalog", isDirectory: true)
+        let journalRoot = DemoCatalogHTTP.journalRoot
+        let root = DemoCatalogHTTP.bodyPhotoRoot ?? journalRoot?.appendingPathComponent(
+            arguments.contains("--ios-ui-catalog-order-readback") ? "readback" : "local", isDirectory: true)
+            ?? URL.temporaryDirectory.appendingPathComponent("nutri.ios-ui-catalog", isDirectory: true)
         self.root = root
-        if arguments.contains("--ios-ui-catalog-reset") { try? FileManager.default.removeItem(at: root) }
+        if arguments.contains("--ios-ui-catalog-reset") { try? FileManager.default.removeItem(at: journalRoot ?? root) }
         let url = URL(string: "https://nutri-ui-catalog.invalid")!
         let options = URLSessionConfiguration.ephemeral
         options.protocolClasses = [DemoCatalogHTTP.self]
@@ -738,6 +741,13 @@ final class Store: ObservableObject {
         flush()
     }
 
+    func reorderEntries(_ changes: [Record], day: String) throws {
+        guard outbox != nil else { throw NutriError("La cola local no está disponible.") }
+        try outbox?.reorder(day: day, changes: changes)
+        changedEntries()
+        flush()
+    }
+
     func removeEntry(_ id: String, row: Record? = nil) throws {
         guard outbox != nil else { throw NutriError("La cola local no está disponible.") }
         try outbox?.delete(id, row: row)
@@ -783,6 +793,15 @@ final class Store: ObservableObject {
     }
 
     private func acknowledge(_ operation: EntryOperation) throws {
+        if operation.kind == .reorder {
+            let day = operation.payload.text("day")
+            let key = AccountCache.key("entry_nutrients", Self.entriesQuery(day))
+            if let rows = cache?.read(key) {
+                try cache?.write(key, operation.applyingOrder(to: rows, day: day, pending: false))
+            }
+            dayCacheVersion[key, default: 0] += 1
+            return
+        }
         if let ids = operation.clearedIDs {
             let key = AccountCache.key("entry_nutrients", Self.entriesQuery(operation.payload.text("day")))
             let cleared = Set(ids)
@@ -815,6 +834,7 @@ final class Store: ObservableObject {
                 let query = ["id": "eq." + operation.entryID]
                 switch operation.kind {
                 case .clearDay: try await applyDayDeletion(operation, owner: uid)
+                case .reorder: _ = try await rpc("reorder_entries", operation.orderRequest)
                 case .insert:
                     do { _ = try await insert("entries", operation.payload) }
                     catch let error as NutriError where error.code == "23505" {

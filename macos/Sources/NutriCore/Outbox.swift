@@ -1,7 +1,7 @@
 import Foundation
 
 public struct EntryOperation: Codable, Equatable, Identifiable, Sendable {
-    public enum Kind: String, Codable, Sendable { case insert, update, delete, clearDay }
+    public enum Kind: String, Codable, Sendable { case insert, update, delete, clearDay, reorder }
     public let id: UUID
     public let owner: String
     public let entryID: String
@@ -19,6 +19,26 @@ public struct EntryOperation: Codable, Equatable, Identifiable, Sendable {
         self.payload = payload
         self.row = row
         attempted = false
+    }
+
+    fileprivate var orderChanges: [Record] { payload.array("changes").compactMap(\.object) }
+
+    public var orderRequest: Record {
+        ["p_day": .string(payload.text("day")), "p_changes": .array(orderChanges.map { change in
+            .object(change.filter { ["id", "sort_order", "meal_label_id"].contains($0.key) })
+        })]
+    }
+
+    public func applyingOrder(to rows: [Record], day: String, pending: Bool) -> [Record] {
+        guard kind == .reorder, payload.text("day") == day else { return rows }
+        let changes = orderChanges
+        return rows.map { row in
+            guard row.text("day") == day,
+                  let change = changes.first(where: { $0.text("id") == row.text("id") }) else { return row }
+            var updated = row.merging(change) { _, new in new }
+            if pending { updated["_pending"] = .bool(true) }
+            return updated
+        }
     }
 }
 
@@ -49,14 +69,21 @@ public struct EntryOutbox {
 
     public mutating func update(_ id: String, patch: Record, row: Record) throws {
         var next = operations
-        // Like web: merge into the LAST op for this entry (any queue position) while it is unattempted.
-        if let last = next.lastIndex(where: { $0.entryID == id }), next[last].kind != .delete, !next[last].attempted {
+        // Merge only if a later reorder will not overwrite the edit.
+        if let last = next.lastIndex(where: { $0.entryID == id || $0.orderChanges.contains { $0.text("id") == id } }),
+           next[last].kind == .insert || next[last].kind == .update, !next[last].attempted {
             next[last].payload.merge(patch) { _, new in new }
             next[last].row = row
         } else {
             next.append(EntryOperation(owner: owner, entryID: id, kind: .update, payload: patch, row: row))
         }
         try persist(next)
+    }
+
+    public mutating func reorder(day: String, changes: [Record]) throws {
+        guard !changes.isEmpty else { return }
+        let payload: Record = ["day": .string(day), "changes": .array(changes.map(JSONValue.object))]
+        try persist(operations + [EntryOperation(owner: owner, entryID: "", kind: .reorder, payload: payload, row: nil)])
     }
 
     public mutating func delete(_ id: String, row: Record? = nil) throws {
@@ -101,6 +128,10 @@ public struct EntryOutbox {
     public func overlay(_ server: [Record], day: String) -> [Record] {
         var result = server
         for operation in operations {
+            if operation.kind == .reorder {
+                result = operation.applyingOrder(to: result, day: day, pending: true)
+                continue
+            }
             let index = result.firstIndex { $0.text("id") == operation.entryID }
             if operation.kind == .delete {
                 if let index { result.remove(at: index) }

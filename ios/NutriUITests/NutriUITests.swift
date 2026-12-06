@@ -814,8 +814,8 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
-    func testRecipeCatalogSearchPasteSaveAndReopen() {
-        let app = launch(demo: true)
+    func testRecipeCatalogSearchPasteSaveAndReopen() throws {
+        let app = launch(demo: true, locale: "es_ES")
         selectTab("recipes", in: app)
         let create = app.buttons["Nueva receta"]
         XCTAssertTrue(create.waitForExistence(timeout: 10))
@@ -843,8 +843,18 @@ final class NutriUITests: XCTestCase {
         let amount = app.textFields["recipes.ingredient.amount." + oatID]
         catalogReveal(amount, in: app)
         amount.tap()
-        amount.typeText("100")
-        app.buttons["keyboard.done"].tap()
+        let separator = keyboard.keys.matching(NSPredicate(format: "label IN %@", [".", ","])).firstMatch
+        XCTAssertTrue(separator.waitForExistence(timeout: 5), app.debugDescription)
+        let keyboardSeparator = separator.label
+        keyboard.keys["1"].tap()
+        keyboard.keys["2"].tap()
+        separator.tap()
+        keyboard.keys["5"].tap()
+        XCTAssertEqual((amount.value as? String)?.replacingOccurrences(of: ",", with: "."), "12.5")
+        let done = app.buttons["keyboard.done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        done.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
 
         let paste = app.buttons["Pegar lista de ingredientes"]
         catalogReveal(paste, in: app)
@@ -852,7 +862,7 @@ final class NutriUITests: XCTestCase {
         let editor = app.textViews["recipes.ingredient.paste"].firstMatch
         catalogReveal(editor, in: app)
         editor.tap()
-        editor.typeText("100 g Yogur natural\n30 g Ingrediente inexistente")
+        editor.typeText("12,64 g Yogur natural\n30 g Ingrediente inexistente")
         let add = app.buttons["Añadir del texto"]
         catalogReveal(add, in: app)
         add.tap()
@@ -860,6 +870,8 @@ final class NutriUITests: XCTestCase {
         let preview = app.staticTexts["Preview por 100 g"]
         catalogReveal(preview, in: app)
         XCTAssertTrue(preview.isHittable)
+        let kcal = app.staticTexts.matching(NSPredicate(format: "label IN %@", ["228,6", "228.6"])).firstMatch
+        XCTAssertTrue(kcal.exists, app.debugDescription)
         let save = app.buttons["Guardar"]
         catalogReveal(save, in: app)
         save.tap()
@@ -869,9 +881,115 @@ final class NutriUITests: XCTestCase {
         card.tap()
         XCTAssertTrue(app.staticTexts["Editar receta"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.textFields["Nombre"].value as? String, "Receta de prueba")
-        XCTAssertEqual(amount.value as? String, "100")
+        XCTAssertEqual(amount.value as? String, "12.5")
         let yogurt = app.textFields["recipes.ingredient.amount." + yogurtID]
-        XCTAssertEqual(yogurt.value as? String, "100")
+        XCTAssertEqual(yogurt.value as? String, "12.64")
+
+        let back = app.buttons["Volver"]
+        catalogReveal(back, in: app)
+        back.tap()
+        let account = app.buttons["account.menu"]
+        account.tap()
+        app.buttons["account.region"].tap()
+        app.buttons["Imperial · oz · fl oz"].tap()
+        app.buttons["sheet.close"].tap()
+        catalogReveal(card, in: app)
+        card.tap()
+        XCTAssertTrue(yogurt.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(yogurt.value as? String, "0.45")
+        catalogReveal(amount, in: app)
+        amount.tap()
+        XCTAssertTrue(separator.waitForExistence(timeout: 5), app.debugDescription)
+        let original = try XCTUnwrap(amount.value as? String)
+        amount.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: original.count))
+        keyboard.keys["1"].tap()
+        separator.tap()
+        keyboard.keys["2"].tap()
+        keyboard.keys["5"].tap()
+        done.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        catalogReveal(save, in: app)
+        save.tap()
+        XCTAssertTrue(amount.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+
+        account.tap()
+        app.buttons["account.region"].tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Métrico")).firstMatch.tap()
+        app.buttons["sheet.close"].tap()
+        catalogReveal(card, in: app)
+        card.tap()
+        XCTAssertTrue(yogurt.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(try XCTUnwrap(Double(amount.value as? String ?? "")), 35.4, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(Double(yogurt.value as? String ?? "")), 12.64, accuracy: 0.1)
+        print("R-03 | keyboard separator \(keyboardSeparator) | 12.5 g and pasted 12,64 g | 1.25 oz saved as 35.4 g, 12.64 g retained")
+    }
+
+    @MainActor
+    func testBodyPhotoQueueRecoversAmbiguousWritesAfterRelaunch() throws {
+        let fixture = "--ios-ui-body-photos=" + UUID().uuidString
+        let fault = "--ios-ui-body-photo-lose-ack"
+        func openPhotos(_ arguments: [String]) -> XCUIApplication {
+            let app = launch(demo: true, arguments: [fixture] + arguments)
+            openProgress("Medidas", in: app)
+            catalogReveal(app.staticTexts["body.photos.fixture"], in: app)
+            return app
+        }
+        func status(_ prefix: String, in app: XCUIApplication) throws -> String {
+            let heading = app.staticTexts["body.photos.fixture"]
+            let condition = NSPredicate(format: "value BEGINSWITH %@", prefix + " ")
+            let observed = XCTNSPredicateExpectation(predicate: condition, object: heading)
+            XCTAssertEqual(XCTWaiter.wait(for: [observed], timeout: 10), .completed, app.debugDescription)
+            return String(try XCTUnwrap(heading.value as? String).dropFirst(prefix.count + 1))
+        }
+        func waitForPending(_ label: String, in app: XCUIApplication) {
+            XCTAssertTrue(app.staticTexts[label].waitForExistence(timeout: 5), app.debugDescription)
+            XCTAssertTrue(app.buttons["Reintentar"].firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        }
+
+        let initial = openPhotos([fault])
+        let add = initial.buttons["Añadir fotos"]
+        catalogReveal(add, in: initial)
+        add.tap()
+        let upload = "Subidas de fotos pendientes (1)"
+        waitForPending(upload, in: initial)
+        let identity = try status("staged", in: initial)
+        XCTAssertTrue(identity.contains("00000000-0000-4000-8000-000000000001/"))
+        XCTAssertEqual(identity.split(separator: " ").last?.count, 64)
+        XCTAssertFalse(initial.buttons["Abrir foto"].exists)
+        initial.terminate()
+
+        let recovered = openPhotos([])
+        XCTAssertEqual(try status("linked", in: recovered), identity)
+        XCTAssertTrue(recovered.staticTexts[upload].waitForNonExistence(timeout: 5))
+        let photo = recovered.buttons["Abrir foto"]
+        XCTAssertTrue(photo.waitForExistence(timeout: 5), recovered.debugDescription)
+        XCTAssertEqual(recovered.buttons.matching(identifier: "Abrir foto").count, 1)
+        catalogReveal(photo, in: recovered)
+        photo.tap()
+        XCTAssertTrue(recovered.images["Foto de progreso"].waitForExistence(timeout: 5), recovered.debugDescription)
+        recovered.terminate()
+
+        let deleting = openPhotos([fault])
+        let remove = deleting.buttons["Eliminar foto"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), deleting.debugDescription)
+        catalogReveal(remove, in: deleting)
+        remove.tap()
+        let confirm = deleting.staticTexts["¿Eliminar la foto?"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), deleting.debugDescription)
+        let confirmButton = try XCTUnwrap(deleting.buttons.matching(identifier: "Eliminar foto").allElementsBoundByIndex.last)
+        confirmButton.tap()
+        let removal = "Borrados de fotos pendientes (1)"
+        waitForPending(removal, in: deleting)
+        XCTAssertEqual(try status("removing", in: deleting), identity)
+        deleting.terminate()
+
+        let cleared = openPhotos([])
+        XCTAssertEqual(try status("deleted", in: cleared), identity)
+        XCTAssertTrue(cleared.staticTexts[removal].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(cleared.buttons["Abrir foto"].exists)
+        print("M-06 | same synthetic Storage path and SHA-256 through upload and delete recovery | \(identity)")
+        cleared.terminate()
     }
 
     @MainActor
@@ -978,7 +1096,7 @@ final class NutriUITests: XCTestCase {
 
     @MainActor
     private func catalogReveal(_ element: XCUIElement, in app: XCUIApplication, scroll region: XCUIElement? = nil,
-                               aboveKeyboard: Bool = false) {
+                               aboveKeyboard: Bool = false, maximumDrags: Int = 10) {
         let keyboard = app.keyboards.firstMatch
         func reachable() -> Bool {
             guard element.isHittable else { return false }
@@ -996,7 +1114,7 @@ final class NutriUITests: XCTestCase {
             scroll = app.scrollViews.firstMatch
         }
 
-        for _ in 0..<10 where !reachable() {
+        for _ in 0..<maximumDrags where !reachable() {
             let frame = scroll.frame.intersection(app.frame)
             let tabs = dock(in: app)
             let keyboardTop = keyboard.exists ? keyboard.frame.minY - 50 : frame.maxY
@@ -1433,6 +1551,116 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
+    func testOfflineDragMovesPendingAndConfirmedIntakesAcrossMeals() {
+        let fixture = ["--ios-ui-catalog", "--ios-ui-catalog-order=\(UUID().uuidString)"]
+        let offline = "--ios-ui-catalog-offline"
+        let confirmedID = "today.intake.00000000-0000-4000-8000-000000000100"
+        let raspberriesID = "today.intake.00000000-0000-4000-8000-000000000101"
+        let pendingState = "Pendiente de sincronizar"
+        let warm = launch(demo: true, arguments: fixture + ["--ios-ui-catalog-reset"])
+        let confirmed = warm.buttons[confirmedID]
+        XCTAssertTrue(confirmed.waitForExistence(timeout: 10))
+        XCTAssertNotEqual(confirmed.value as? String, pendingState)
+        let confirmedNutrients = confirmed.label
+        XCTAssertTrue(warm.buttons["Contraer Cena"].waitForExistence(timeout: 5))
+        warm.terminate()
+
+        let app = launch(demo: true, arguments: fixture + [offline])
+        let add = app.buttons["Añadir a Desayuno"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        reveal(add, in: app)
+        add.tap()
+        let search = app.textFields["entryEditor.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Yogur natural")
+        let choice = app.buttons["entryEditor.choice.f:00000000-0000-4000-8000-000000000012"]
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        catalogReveal(choice, in: app, aboveKeyboard: true)
+        choice.tap()
+        let amount = app.textFields["entryEditor.amount"]
+        XCTAssertTrue(amount.waitForExistence(timeout: 5))
+        amount.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        for digit in ["1", "0", "0"] { keyboard.keys[digit].tap() }
+        app.buttons["entryEditor.save"].tap()
+        XCTAssertTrue(amount.waitForNonExistence(timeout: 5))
+
+        let yogurtMatch = NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "today.intake.", "Yogur natural")
+        let added = app.buttons.matching(yogurtMatch).firstMatch
+        XCTAssertTrue(added.waitForExistence(timeout: 5))
+        XCTAssertEqual(added.value as? String, pendingState)
+        let addedID = added.identifier
+        let addedNutrients = added.label
+        XCTAssertTrue(addedNutrients.contains("100 g"))
+        XCTAssertTrue(addedNutrients.contains("70 kcal"))
+
+        func drag(_ source: XCUIElement, onto destination: XCUIElement, in app: XCUIApplication) {
+            reveal(source, in: app)
+            reveal(destination, in: app)
+            XCTAssertTrue(source.isHittable)
+            let from = source.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let to = destination.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5))
+            from.press(forDuration: 1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.7)
+        }
+        func assertDinner(_ app: XCUIApplication, contains ids: [String]) {
+            let dinner = app.buttons["Contraer Cena"]
+            reveal(dinner, in: app)
+            dinner.tap()
+            for id in ids {
+                XCTAssertTrue(app.buttons[id].waitForNonExistence(timeout: 5), "Cena debe contener \(id)")
+            }
+            app.buttons["Expandir Cena"].tap()
+            for id in ids { XCTAssertTrue(app.buttons[id].waitForExistence(timeout: 5)) }
+        }
+        func assertRows(_ app: XCUIApplication, pending: Bool) {
+            for (id, nutrients) in [(confirmedID, confirmedNutrients), (addedID, addedNutrients)] {
+                let row = app.buttons[id]
+                XCTAssertTrue(row.waitForExistence(timeout: 5))
+                XCTAssertEqual(row.label, nutrients)
+                XCTAssertEqual(row.value as? String == pendingState, pending)
+            }
+            XCTAssertEqual(app.buttons.matching(yogurtMatch).count, 1)
+        }
+
+        drag(app.buttons[addedID], onto: app.buttons["Contraer Cena"], in: app)
+        assertDinner(app, contains: [addedID])
+        drag(app.buttons[addedID], onto: app.buttons[raspberriesID], in: app)
+        XCTAssertLessThan(app.buttons[addedID].frame.minY, app.buttons[raspberriesID].frame.minY)
+        drag(app.buttons[confirmedID], onto: app.buttons["Contraer Cena"], in: app)
+        assertDinner(app, contains: [addedID, confirmedID])
+        drag(app.buttons[confirmedID], onto: app.buttons[raspberriesID], in: app)
+        XCTAssertLessThan(app.buttons[confirmedID].frame.minY, app.buttons[raspberriesID].frame.minY)
+        assertRows(app, pending: true)
+        app.terminate()
+
+        let reopened = launch(demo: true, arguments: fixture + [offline])
+        assertRows(reopened, pending: true)
+        assertDinner(reopened, contains: [addedID, confirmedID])
+        XCTAssertLessThan(reopened.buttons[addedID].frame.minY, reopened.buttons[confirmedID].frame.minY)
+        XCTAssertLessThan(reopened.buttons[confirmedID].frame.minY, reopened.buttons[raspberriesID].frame.minY)
+        reopened.terminate()
+
+        let reconnected = launch(demo: true, arguments: fixture)
+        let sync = reconnected.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Sincronizando")).firstMatch
+        XCTAssertTrue(reconnected.buttons[addedID].waitForExistence(timeout: 10))
+        let settled = NSPredicate(format: "value != %@", pendingState)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: reconnected.buttons[addedID])],
+                                       timeout: 10), .completed)
+        XCTAssertFalse(sync.exists)
+        assertRows(reconnected, pending: false)
+        reconnected.terminate()
+
+        // Read from the test server with an independent, empty client cache.
+        let readback = launch(demo: true, arguments: fixture + ["--ios-ui-catalog-order-readback"])
+        assertRows(readback, pending: false)
+        assertDinner(readback, contains: [addedID, confirmedID])
+        XCTAssertLessThan(readback.buttons[addedID].frame.minY, readback.buttons[confirmedID].frame.minY)
+        XCTAssertLessThan(readback.buttons[confirmedID].frame.minY, readback.buttons[raspberriesID].frame.minY)
+    }
+
+    @MainActor
     func testSoftwareDecimalKeyboardDonePreservesWaterAmount() {
         let app = launch(demo: true)
         openWater(in: app)
@@ -1538,10 +1766,11 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
-    private func launch(demo: Bool = false, theme: String = "dark", textSize: String? = nil,
-                        longJournal: Bool = false, arguments: [String] = []) -> XCUIApplication {
+    func launch(demo: Bool = false, theme: String = "dark", textSize: String? = nil,
+                        longJournal: Bool = false, arguments: [String] = [], locale: String = "es_MX",
+                        language: String = "es") -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(es)", "-AppleLocale", "es_MX",
+        app.launchArguments = ["-AppleLanguages", "(\(language))", "-AppleLocale", locale,
                                "-nutri.loginLanguage", "es", "-nutri.theme", theme]
         app.launchArguments.append(demo ? "--ios-ui-demo" : "--ios-ui-login")
         app.launchArguments += arguments
@@ -1559,5 +1788,73 @@ final class NutriUITests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+}
+
+extension NutriUITests {
+    @MainActor
+    func testTodayAndBodyControlsHaveAccessibleDescriptions() throws {
+        let app = launch(demo: true)
+        XCTAssertTrue(dock(in: app).buttons["module.today"].waitForExistence(timeout: 10))
+        try XCTContext.runActivity(named: "Hoy") { _ in
+            try app.performAccessibilityAudit(for: .sufficientElementDescription)
+        }
+
+        openProgress("Medidas", in: app)
+        XCTAssertTrue(app.textFields["body.metric.peso_kg"].waitForExistence(timeout: 10))
+        try XCTContext.runActivity(named: "Medidas") { _ in
+            try app.performAccessibilityAudit(for: .sufficientElementDescription)
+        }
+    }
+
+    @objc
+    @MainActor
+    func testEnglishXXXLFoodMicronutrientFavoriteIsReachable() {
+        let app = launch(demo: true, textSize: "UICTContentSizeCategoryAccessibilityXXXL", locale: "en_US", language: "en")
+        let menu = app.buttons["account.menu"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        menu.tap()
+        app.buttons["account.region"].tap()
+        let english = app.buttons["region.language.en"]
+        XCTAssertTrue(english.waitForExistence(timeout: 5))
+        english.tap()
+        XCTAssertTrue(app.staticTexts["Language and units"].waitForExistence(timeout: 5))
+        app.buttons["sheet.close"].tap()
+        XCTAssertTrue(app.buttons["sheet.close"].waitForNonExistence(timeout: 5))
+
+        selectTab("foods", in: app)
+        let create = dock(in: app).buttons["context.add"]
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        XCTAssertEqual(create.label, "New food")
+        create.tap()
+        let editor = app.scrollViews.firstMatch
+        let moreMicros = app.buttons["More micros (optional)"]
+        catalogReveal(moreMicros, in: app, scroll: editor, maximumDrags: 32)
+        moreMicros.tap()
+
+        let nutrient = "B5 Pantothenic acid"
+        let field = app.textFields["\(nutrient) (mg)"]
+        let favorite = app.buttons["Add to Favorites · \(nutrient)"]
+        catalogReveal(field, in: app, scroll: editor, maximumDrags: 32)
+        catalogReveal(favorite, in: app, scroll: editor, maximumDrags: 32)
+        XCTAssertTrue(field.isHittable)
+        XCTAssertEqual(field.label, "\(nutrient) (mg)")
+        let visibleLabel = app.staticTexts["\(nutrient) (mg)"]
+        XCTAssertGreaterThan(visibleLabel.frame.height, 44, "La etiqueta larga debe ocupar varias líneas en XXXL")
+        XCTAssertGreaterThanOrEqual(favorite.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(favorite.frame.height, 44)
+        XCTAssertFalse(favorite.frame.intersects(field.frame))
+        capture("Food micronutrient in English at accessibility XXXL")
+
+        favorite.tap()
+        XCTAssertTrue(favorite.waitForNonExistence(timeout: 5))
+        let back = app.buttons["Back"].firstMatch
+        catalogReveal(back, in: app, scroll: editor, maximumDrags: 32)
+        back.tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.tap()
+        let promoted = app.buttons["Remove from Favorites · \(nutrient)"]
+        catalogReveal(promoted, in: app, scroll: editor, maximumDrags: 32)
+        XCTAssertTrue(promoted.isHittable)
     }
 }

@@ -231,6 +231,13 @@ struct DemoData {
 
     mutating func rpc(_ name: String, _ body: Record) throws -> JSONValue {
         switch name {
+        case "reorder_entries":
+            for change in body.array("p_changes").compactMap(\.object) {
+                let patch = change.filter { ["sort_order", "meal_label_id"].contains($0.key) }
+                _ = mutate("PATCH", "entries", query: ["id": "eq." + change.text("id"),
+                    "day": "eq." + body.text("p_day"), "owner": "eq." + owner], body: .object(patch))
+            }
+            return .null
         case "merge_prefs":
             prefs.merge(body.object("patch")) { _, new in new }
             return .object(prefs)
@@ -321,6 +328,8 @@ struct DemoData {
 }
 
 #if os(iOS)
+import UIKit
+
 final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var fixture = DemoData()
@@ -328,6 +337,28 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
     {"access_token":"fixture","refresh_token":"fixture","expires_in":3600,
      "user":{"id":"00000000-0000-4000-8000-000000000001","email":"demo@nutri.invalid"}}
     """.utf8))
+    static let journalRoot: URL? = {
+        let arguments = ProcessInfo.processInfo.arguments
+        let prefix = "--ios-ui-catalog-order="
+        guard arguments.contains("--ios-ui-demo"), let argument = arguments.first(where: { $0.hasPrefix(prefix) }),
+              let id = UUID(uuidString: String(argument.dropFirst(prefix.count))) else { return nil }
+        return URL.temporaryDirectory.appendingPathComponent("nutri.ios-ui-catalog-order-" + id.uuidString, isDirectory: true)
+    }()
+    static let bodyPhotoRoot: URL? = {
+        let arguments = ProcessInfo.processInfo.arguments
+        let prefix = "--ios-ui-body-photos="
+        guard arguments.contains("--ios-ui-demo"), let argument = arguments.first(where: { $0.hasPrefix(prefix) }),
+              let id = UUID(uuidString: String(argument.dropFirst(prefix.count))) else { return nil }
+        return URL.temporaryDirectory.appendingPathComponent("nutri.ios-ui-body-photos-" + id.uuidString, isDirectory: true)
+    }()
+
+    @MainActor
+    static func syntheticBodyPhoto() -> FeatureImage {
+        .camera(UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24)).pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        })
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "nutri-ui-catalog.invalid" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -335,28 +366,179 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         do {
             if ProcessInfo.processInfo.arguments.contains("--ios-ui-catalog-offline") { throw URLError(.notConnectedToInternet) }
-            guard let url = request.url, let method = request.httpMethod,
-                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-                                                 headerFields: ["Content-Type": "application/json"]) else {
-                throw URLError(.badURL)
-            }
+            guard let url = request.url, let method = request.httpMethod else { throw URLError(.badURL) }
             let table = url.lastPathComponent
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let query = Dictionary(items.compactMap { item in item.value.map { (item.name, $0) } }, uniquingKeysWith: { _, last in last })
-            let rows = try Self.lock.withLock {
+            let (status, data) = try Self.lock.withLock { () -> (Int, Data) in
+                if let root = Self.bodyPhotoRoot, let response = try bodyPhotoResponse(method, url, query, root: root) {
+                    return response
+                }
+                if let root = Self.journalRoot {
+                    return try journalResponse(method, url, query, root: root)
+                }
+                let rows: [Record]
                 switch (method, table) {
-                case ("GET", _): return Self.fixture.read(table, query)
+                case ("GET", _): rows = Self.fixture.read(table, query)
                 case ("POST", "entries"):
                     let body = try JSONDecoder().decode(JSONValue.self, from: requestBody())
-                    return Self.fixture.mutate(method, table, query: query, body: body)
+                    rows = Self.fixture.mutate(method, table, query: query, body: body)
                 default: throw URLError(.unsupportedURL)
                 }
+                return (200, try JSONEncoder().encode(rows))
             }
-            let data = try JSONEncoder().encode(rows)
+            guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                                 headerFields: ["Content-Type": "application/json"]) else {
+                throw URLError(.badServerResponse)
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+
+    private func journalResponse(_ method: String, _ url: URL, _ query: [String: String], root: URL) throws -> (Int, Data) {
+        guard request.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.auth.access_token else {
+            return (401, Data("{}".utf8))
+        }
+        let file = root.appendingPathComponent("fixture-entries.json")
+        var fixture = Self.fixture
+        if FileManager.default.fileExists(atPath: file.path) {
+            let saved = try JSONDecoder().decode([Record].self, from: Data(contentsOf: file))
+            _ = fixture.mutate("POST", "entries", query: ["on_conflict": "id"], body: .array(saved.map(JSONValue.object)))
+        }
+        func persist() throws {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try JSONEncoder().encode(fixture.read("entries", [:])).write(to: file, options: .atomic)
+        }
+        let table = url.lastPathComponent
+        switch (method, url.path) {
+        case ("POST", "/rest/v1/entries"):
+            let payload = try JSONDecoder().decode(JSONValue.self, from: requestBody())
+            let id = payload.object?.text("id") ?? ""
+            guard fixture.read("entries", ["id": "eq." + id]).isEmpty else {
+                return (409, Data(#"{"code":"23505","message":"Duplicate entry"}"#.utf8))
+            }
+            let result = fixture.mutate(method, table, query: query, body: payload)
+            try persist()
+            return (200, try JSONEncoder().encode(result))
+        case ("POST", "/rest/v1/rpc/reorder_entries"):
+            let payload = try JSONDecoder().decode(Record.self, from: requestBody())
+            guard Set(payload.keys) == ["p_day", "p_changes"],
+                  payload.array("p_changes").allSatisfy({ value in
+                      guard let change = value.object else { return false }
+                      return change.number("sort_order") != nil && UUID(uuidString: change.text("id")) != nil
+                          && Set(change.keys).isSubset(of: ["id", "sort_order", "meal_label_id"])
+                  }) else {
+                return (400, Data(#"{"message":"Invalid reorder payload"}"#.utf8))
+            }
+            _ = try fixture.rpc(table, payload)
+            try persist()
+            return (204, Data())
+        case ("GET", _): return (200, try JSONEncoder().encode(fixture.read(table, query)))
+        default: throw URLError(.unsupportedURL)
+        }
+    }
+
+    private struct BodyPhotoServer: Codable {
+        var path = ""
+        var bytes = Data()
+        var stored = false
+        var readBack = false
+        var absentOnReadBack = false
+        var referenceDay: String?
+
+        static func load(_ file: URL) throws -> Self {
+            guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+        }
+    }
+
+    static var bodyPhotoStatus: String {
+        guard let root = bodyPhotoRoot,
+              let state = try? BodyPhotoServer.load(root.appendingPathComponent("fixture-storage.json")),
+              !state.path.isEmpty else { return "" }
+        let hash = SHA256.hash(data: state.bytes).map { String(format: "%02x", $0) }.joined()
+        let identity = state.path + " " + hash
+        switch (state.stored, state.readBack, state.absentOnReadBack, state.referenceDay) {
+        case (true, true, false, .some): return "linked " + identity
+        case (false, true, true, .none): return "deleted " + identity
+        case (true, false, false, .none): return "staged " + identity
+        case (false, true, false, .some): return "removing " + identity
+        default: return ""
+        }
+    }
+
+    private func bodyPhotoResponse(_ method: String, _ url: URL, _ query: [String: String], root: URL) throws -> (Int, Data)? {
+        let bucket = "/storage/v1/object"
+        let isRow = url.path == "/rest/v1/body_metrics"
+        guard isRow || url.path.hasPrefix(bucket + "/") else { return nil }
+        let file = root.appendingPathComponent("fixture-storage.json")
+        var state = try BodyPhotoServer.load(file)
+        let loseAck = ProcessInfo.processInfo.arguments.contains("--ios-ui-body-photo-lose-ack")
+        let ownerPrefix = Self.auth.user.id + "/"
+        let upload = bucket + "/body-photos/"
+        let download = bucket + "/authenticated/body-photos/"
+        let info = bucket + "/info/body-photos/"
+        func save() throws { try JSONEncoder().encode(state).write(to: file, options: .atomic) }
+        func require(_ condition: Bool) throws {
+            guard condition else { throw URLError(.cannotParseResponse) }
+        }
+        try require(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.auth.access_token)
+
+        if method == "POST", url.path.hasPrefix(upload + ownerPrefix) {
+            let path = String(url.path.dropFirst(upload.count))
+            let bytes = try requestBody()
+            try require(bytes.starts(with: [0xff, 0xd8]) && request.value(forHTTPHeaderField: "x-upsert") == nil)
+            if !state.path.isEmpty {
+                try require(path == state.path && bytes == state.bytes && state.stored)
+                return (409, Data("{}".utf8))
+            }
+            state.path = path
+            state.bytes = bytes
+            state.stored = true
+            try save()
+            if loseAck { throw URLError(.networkConnectionLost) }
+            return (200, Data("{}".utf8))
+        }
+        if method == "DELETE", url.path == bucket + "/body-photos" {
+            let body = try JSONDecoder().decode([String: [String]].self, from: requestBody())
+            try require(!state.path.isEmpty && body["prefixes"] == [state.path])
+            state.stored = false
+            try save()
+            if loseAck { throw URLError(.networkConnectionLost) }
+            return (200, Data("[]".utf8))
+        }
+        if method == "GET", !state.path.isEmpty, url.path == info + state.path {
+            if loseAck { throw URLError(.networkConnectionLost) }
+            if state.stored { return (200, Data("{}".utf8)) }
+            state.absentOnReadBack = true
+            try save()
+            return (404, Data(#"{"message":"Object not found"}"#.utf8))
+        }
+        if method == "GET", state.stored, url.path == download + state.path {
+            if let nonce = query["cacheNonce"], UUID(uuidString: nonce) != nil {
+                state.readBack = true
+                try save()
+            }
+            return (200, state.bytes)
+        }
+        guard isRow else { throw URLError(.unsupportedURL) }
+        var demo = Self.fixture
+        if let day = state.referenceDay {
+            _ = demo.mutate("PATCH", "body_metrics", query: ["day": "eq." + day], body: .object(["photo_paths": .array([.string(state.path)])]))
+        }
+        if method == "GET" { return (200, try JSONEncoder().encode(demo.read("body_metrics", query))) }
+        try require(method == "PATCH")
+        let payload = try JSONDecoder().decode(JSONValue.self, from: requestBody())
+        let paths = payload.object?.array("photo_paths")
+        try require(state.stored ? state.readBack && paths == [.string(state.path)] : state.absentOnReadBack && paths == [])
+        let rows = demo.mutate(method, "body_metrics", query: query, body: payload)
+        if let row = rows.first {
+            state.referenceDay = state.stored ? row.text("day") : nil
+            try save()
+        }
+        return (200, try JSONEncoder().encode(rows))
     }
 
     private func requestBody() throws -> Data {

@@ -40,7 +40,7 @@ struct NutriApp: App {
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--ios-ui-demo") {
             UserDefaults(suiteName: Self.fixtureDefaultsName)?.removePersistentDomain(forName: Self.fixtureDefaultsName)
-            if arguments.contains("--ios-ui-catalog") {
+            if arguments.contains("--ios-ui-catalog") || DemoCatalogHTTP.bodyPhotoRoot != nil {
                 _store = StateObject(wrappedValue: Store(catalogFixture: arguments))
                 return
             }
@@ -916,6 +916,7 @@ private struct PhoneContextDock: View {
             }
         }
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(store.tr("Navegación"))
         .accessibilityIdentifier("context.dock")
         .padding(.horizontal, 12)
         .padding(.bottom, 6)

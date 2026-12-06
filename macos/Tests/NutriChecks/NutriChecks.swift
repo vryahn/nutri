@@ -316,6 +316,58 @@ struct NutriChecks {
         try restarted.insert(unsent, row: unsent)
         try restarted.delete(second, row: unsent)
         try require(!restarted.operations.contains { $0.entryID == second }, "Never-sent insert can be canceled")
+        let orderDirectory = root.appendingPathComponent("order")
+        let label = UUID().uuidString
+        let existing = UUID().uuidString
+        let existingRow: Record = ["id": .string(existing), "day": .string(day), "grams": .number(50), "sort_order": .number(3)]
+        var order = try EntryOutbox(directory: orderDirectory, owner: owner)
+        try order.insert(original, row: original)
+        guard let firstInsert = try order.begin() else { throw CheckError.failure("Missing attempted insert") }
+        try order.reorder(day: day, changes: [
+            ["id": .string(entry), "sort_order": .number(0), "meal_label_id": .string(label), "meal": .string("Cena")],
+            ["id": .string(existing), "sort_order": .number(1)]
+        ])
+        try order.reorder(day: day, changes: [
+            ["id": .string(entry), "sort_order": .number(0), "meal_label_id": .null, "meal": .null]
+        ])
+        order = try EntryOutbox(directory: orderDirectory, owner: owner)
+        let pendingRows = order.overlay([existingRow], day: day)
+        let pendingMove = pendingRows.first { $0.text("id") == entry }
+        try require(pendingRows.count == 2 && pendingMove?["meal_label_id"] == .null
+                    && pendingMove?.number("grams") == 150 && pendingMove?["_pending"] == .bool(true)
+                    && pendingRows.first?.number("sort_order") == 1, "Both reorders survive relaunch without changing grams")
+        let otherAccount = try EntryOutbox(directory: orderDirectory, owner: other)
+        try require(otherAccount.operations.isEmpty && order.overlay([], day: "2026-11-17").isEmpty, "Reorder restricted to owner and day")
+        try require(order.operations.first == firstInsert, "Drag after lost ACK never changes the attempted insert")
+        try order.finish(firstInsert)
+        guard let firstOrder = try order.begin() else { throw CheckError.failure("Missing reorder after insert") }
+        let changes = firstOrder.orderRequest.array("p_changes").compactMap(\.object)
+        try require(firstOrder.orderRequest.text("p_day") == day && changes.count == 2 && changes.first?["meal"] == nil,
+                    "Both sections serialized in one RPC with only persisted fields")
+        order = try EntryOutbox(directory: orderDirectory, owner: owner)
+        try require(order.operations.first == firstOrder, "Replaying the order after lost ACK sends the same batch")
+        let serverAfterFirst = firstOrder.applyingOrder(to: [original, existingRow], day: day, pending: false)
+        try order.finish(firstOrder)
+        try require(order.overlay(serverAfterFirst, day: day).first?["meal_label_id"] == .null,
+                    "Later move still overlays the acknowledged move")
+        let latestOrder = order.operations[0]
+        let serverAfterLast = latestOrder.applyingOrder(to: serverAfterFirst, day: day, pending: false)
+        try order.finish(latestOrder)
+        try require(order.operations.isEmpty && serverAfterLast.first?.number("grams") == 150
+                    && serverAfterLast.first?["meal_label_id"] == .null, "Replayed orders expose the same, updated entry")
+
+        var editAfterOrder = try EntryOutbox(directory: nil, owner: owner)
+        try editAfterOrder.insert(original, row: original)
+        try editAfterOrder.reorder(day: day, changes: [
+            ["id": .string(entry), "sort_order": .number(0), "meal_label_id": .string(label)]
+        ])
+        let editPatch: Record = ["grams": .number(225), "meal_label_id": .null]
+        try editAfterOrder.update(entry, patch: editPatch, row: original.merging(editPatch) { _, new in new })
+        let editing = editAfterOrder.overlay([], day: day)
+        try require(editAfterOrder.operations.map(\.kind) == [.insert, .reorder, .update]
+                    && editing.first?.number("grams") == 225 && editing.first?["meal_label_id"] == .null,
+                    "Later edit cannot merge into an unattempted insert before a reorder")
+
         let batchDirectory = root.appendingPathComponent("clear-day")
         var mixed = try EntryOutbox(directory: batchDirectory, owner: owner)
         try mixed.insert(original, row: original)

@@ -298,6 +298,11 @@ struct BodyView: View {
     private var pending: Bool { !edits.isEmpty }
 
     private func draftFile(owner: String, day: String) throws -> BodyDraftFile? {
+        #if DEBUG && os(iOS)
+        if let fixtureDirectory = DemoCatalogHTTP.bodyPhotoRoot {
+            return try BodyDraftFile(directory: fixtureDirectory, owner: owner, day: day)
+        }
+        #endif
         var directory = URL.applicationSupportDirectory.appendingPathComponent("NutriNative", isDirectory: true)
         if store.demoActive {
             #if DEBUG
@@ -594,9 +599,19 @@ struct BodyView: View {
         let confirmed = photosDay == key ? photos.filter { !pendingPaths.contains($0) } : []
         let uploads = operations.filter { $0.kind == .upload }.count
         let deletes = operations.count - uploads
+        let title = Text(store.tr("Fotos de progreso")).foregroundStyle(palette.text3)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(store.tr("Fotos de progreso")).foregroundStyle(palette.text3)
+                #if DEBUG && os(iOS)
+                if DemoCatalogHTTP.bodyPhotoRoot != nil {
+                    title.accessibilityIdentifier("body.photos.fixture")
+                        .accessibilityValue(DemoCatalogHTTP.bodyPhotoStatus)
+                } else {
+                    title
+                }
+                #else
+                title
+                #endif
                 Spacer()
                 if preparingPhotos { Text(store.tr("Preparando fotos…")).font(.nutriSans(12)).foregroundStyle(palette.accent) }
             }
@@ -646,11 +661,8 @@ struct BodyView: View {
             if store.anonymous || store.demoActive {
                 Text(store.tr("En la demo no se pueden subir fotos de progreso.")).font(.nutriSans(12)).foregroundStyle(palette.text3)
             } else {
-                FeaturePhotoPicker(onPick: { result in
-                    Task { await uploadPhotos(result, day: key, current: current) }
-                }) {
-                    HStack(spacing: 8) { NutriIcon("camera", size: 18); Text(store.tr("Añadir fotos")) }.frame(minHeight: 44)
-                }.buttonStyle(.plain).foregroundStyle(palette.accent).disabled(preparingPhotos)
+                photoPicker(day: key, current: current)
+                    .buttonStyle(.plain).foregroundStyle(palette.accent).disabled(preparingPhotos)
             }
         }.padding(16).nutriCard()
             .overlay { if photoDrag { RoundedRectangle(cornerRadius: 16).strokeBorder(palette.accentDeep, lineWidth: 2).allowsHitTesting(false) } }
@@ -660,6 +672,25 @@ struct BodyView: View {
                 Task { await uploadPhotos(.success(supported), day: key, current: current) }
                 return true
             } isTargeted: { photoDrag = $0 && !store.anonymous && !store.demoActive && !preparingPhotos }
+    }
+
+    @ViewBuilder
+    private func photoPicker(day: String, current: UUID) -> some View {
+        let label = HStack(spacing: 8) { NutriIcon("camera", size: 18); Text(store.tr("Añadir fotos")) }.frame(minHeight: 44)
+        let realPicker = FeaturePhotoPicker(onPick: { result in
+            Task { await uploadPhotos(result, day: day, current: current) }
+        }) { label }
+        #if DEBUG && os(iOS)
+        if DemoCatalogHTTP.bodyPhotoRoot != nil {
+            Button {
+                Task { await uploadPhotos(.success([DemoCatalogHTTP.syntheticBodyPhoto()]), day: day, current: current) }
+            } label: { label }
+        } else {
+            realPicker
+        }
+        #else
+        realPicker
+        #endif
     }
 
     private var trendPanel: some View {

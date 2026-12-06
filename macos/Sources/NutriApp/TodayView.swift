@@ -366,7 +366,7 @@ struct TodayView: View {
         let bottomPadding: CGFloat = nutriPhoneLayout ? 12 : desktop ? 80 : 88
         let hasUntagged = !entries(in: "").isEmpty
         #if os(macOS)
-        let reservesUntagged = !hasUntagged && foodRows.contains { $0["_pending"]?.bool != true }
+        let reservesUntagged = !hasUntagged && !foodRows.isEmpty
         let includesUntagged = hasUntagged || reservesUntagged
         let hidesUntagged = reservesUntagged && entryDrag == nil
         // En reposo, el destino vacío ocupa parte del margen existente sin alargar la bitácora.
@@ -933,7 +933,7 @@ struct TodayView: View {
             .buttonStyle(SwipeCardTapStyle())
             #else
             .buttonStyle(.plain)
-            .highPriorityGesture(entryDragGesture(id), including: row["_pending"]?.bool == true || busy ? .subviews : .all)
+            .highPriorityGesture(entryDragGesture(id), including: busy ? .subviews : .all)
             #endif
             .accessibilityValue(row["_pending"]?.bool == true ? store.tr("Pendiente de sincronizar") : "")
             .accessibilityIdentifier("today.intake.\(id)")
@@ -972,7 +972,7 @@ struct TodayView: View {
         .accessibilityAction(named: store.tr("Borrar")) { remove(row) }
         #if os(iOS)
         .background {
-            if row["_pending"]?.bool != true {
+            if !busy {
                 EntryDragSource(payload: dragKey("entry", id), setActive: { entryDropActive = $0 })
             }
         }
@@ -1118,42 +1118,31 @@ struct TodayView: View {
             let to = ordered.firstIndex { $0.text("id") == over } ?? 0
             destination.insert(moving, at: index + (from < to ? 1 : 0))
         } else { destination.append(moving) }
-        guard moving["_pending"]?.bool != true else { return false }
-        var patches = orderPatches(destination, label: label, movingID: id)
-        if source != label { patches += orderPatches(entries(in: source).filter { $0.text("id") != id }, label: source, movingID: "") }
-        // Optimista: la lista pinta serverRows, así que se reescribe ahí; si algo falla se recarga el día.
-        serverRows = serverRows.map { row in
-            guard let patch = patches.first(where: { $0.id == row.text("id") }) else { return row }
-            return row.merging(patch.local) { _, new in new }
+        var changes = orderChanges(destination, movedID: source != label ? id : nil, label: label)
+        if source != label {
+            changes += orderChanges(entries(in: source).filter { $0.text("id") != id }, movedID: nil, label: source)
         }
-        Task {
-            do {
-                for patch in patches { _ = try await store.update("entries", ["id": "eq." + patch.id], patch.payload) }
-            } catch {
-                store.report(error)
-                await loadDay()
-            }
+        guard !changes.isEmpty else { return false }
+        do {
+            try store.reorderEntries(changes, day: day)
+            return true
+        } catch {
+            store.report(error)
+            return false
         }
-        return true
     }
 
-    // Escritura directa (online-only, como Today.jsx): sin tocar la cola; las filas pendientes se omiten.
-    private func orderPatches(_ rows: [Record], label: String, movingID: String) -> [(id: String, payload: Record, local: Record)] {
-        var result: [(id: String, payload: Record, local: Record)] = []
-        for (order, row) in rows.enumerated() {
+    private func orderChanges(_ rows: [Record], movedID: String?, label: String) -> [Record] {
+        rows.enumerated().compactMap { order, row in
             let id = row.text("id")
-            if row["_pending"]?.bool == true { continue }
-            var payload: Record = ["sort_order": .number(Double(order))]
-            var local = payload
-            if id == movingID {
-                payload["meal_label_id"] = label.isEmpty ? .null : .string(label)
-                local = payload
-                local["meal"] = labels.first(where: { $0.text("id") == label })?["name"] ?? .null
+            guard row.number("sort_order") != Double(order) || id == movedID else { return nil }
+            var change: Record = ["id": .string(id), "sort_order": .number(Double(order))]
+            if id == movedID {
+                change["meal_label_id"] = label.isEmpty ? .null : .string(label)
+                change["meal"] = labels.first(where: { $0.text("id") == label })?["name"] ?? .null
             }
-            if row.number("sort_order") == Double(order), id != movingID { continue }
-            result.append((id, payload, local))
+            return change
         }
-        return result
     }
 
     private static func rowOrder(_ a: Record, _ b: Record) -> Bool {

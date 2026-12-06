@@ -26,6 +26,8 @@ La firma gratuita caduca a los **siete días**. Para renovarla conecta el mismo 
 
 Para preparar el iPhone para un día sin señal, abre **Hoy** con conexión y deja que termine la primera descarga del catálogo. Después podrás buscar tus alimentos y recetas por nombre o marca y registrar los gramos aunque cierres y vuelvas a abrir Nutri sin conexión. Cada registro muestra **Pendiente de sincronizar** hasta que el servidor confirma la escritura. Si quieres ampliar una búsqueda, toca **Buscar más opciones** cuando tengas conexión.
 
+Para mover una ingesta sin conexión, mantén pulsada su tarjeta y arrástrala a otra comida. También puedes cambiar su posición dentro de la misma comida. La tarjeta con ☁️ se puede mover en cuanto aparece. Si la mueves varias veces y cierras Nutri, al volver se conserva el último destino. Al recuperar la conexión, Nutri sincroniza la misma ingesta con ese orden.
+
 Para comprobar la sincronización durante la beta, registra en tu cuenta un vaso de agua que realmente hayas tomado. Verifica que se muestre según tu ajuste de agua y que aparezca una sola vez al volver a abrir Hoy en el Mac o la web. Para explorar pantallas sin afectar esa cuenta, usa la demo local de Debug.
 
 ## Gestos y acciones en iPhone
@@ -52,3 +54,7 @@ La compilación 10 pasó 13 pruebas de interfaz con datos sintéticos en un iPho
 El 5 de diciembre de 2026, la compilación 11 pasó tres pruebas en el iPhone Air. En la prueba de catálogo, Nutri abrió sin conexión, encontró «Avena con yogur» y registró 100 g con 151.6 kcal. Al cerrar y reabrir la app, el registro seguía pendiente con el mismo identificador. Después de reconectar y recargar el día, apareció una sola vez. La prueba interrumpió el transporte de una cuenta sintética y utilizó la caché y la cola en disco del teléfono. Las otras dos pruebas comprobaron el guardado con el teclado visible y el indicador de cobertura parcial del sodio.
 
 En el simulador de iPhone SE de 375 puntos con iOS 18.5 pasaron 42 pruebas de la compilación 11, incluida la de catálogo sin conexión. La prueba de la barra nativa requiere iOS 27 y se omitió en ese simulador. [Ejecución de CI](https://github.com/vryahn/nutri/actions/runs/47487839035)
+
+La compilación 12 se probó en un iPhone Air con iOS 27.2.1. Con el teclado que ofrecía coma decimal se guardaron y reabrieron 12,5 g de ingrediente tecleados y 12,64 g pegados. Al editar el primero a 1,25 oz, se recuperaron 35,4 g y el segundo conservó sus 12,64 g. En Medidas, una interrupción simulada de la respuesta de subida y borrado permitió comprobar la recuperación de la misma foto al cerrar y reabrir, incluida la igualdad de su contenido.
+
+Las pruebas opcionales de datos móviles y rendimiento se ejecutan sobre la copia Release de QA, que usa su propia demo y su propio llavero. [Pruebas en dispositivo](NutriUITests/NutriDeviceTests.swift)
