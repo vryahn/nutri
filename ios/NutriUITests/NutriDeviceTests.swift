@@ -179,6 +179,34 @@ extension NutriUITests {
         #endif
     }
 
+    @objc
+    @MainActor
+    func testManualOfflineDragReadbackAndCleanup() async throws {
+        guard let requestedUUID = ProcessInfo.processInfo.environment["NUTRI_TEST_OFFLINE_DRAG_READBACK_UUID"] else {
+            throw XCTSkip("Requires the known UUID of the isolated offline drag fixture.")
+        }
+        let uuid = try XCTUnwrap(UUID(uuidString: requestedUUID)).uuidString.lowercased()
+        let monitor = NWPathMonitor()
+        monitor.start(queue: DispatchQueue(label: "nutri.qa.offline-drag-readback-path"))
+        defer { monitor.cancel() }
+        try await publicContract(on: .wifi, stage: "offline drag readback: Wi-Fi", monitor: monitor, timeout: .seconds(20))
+
+        let app = try launchRemoteDiary(allowDemoLogin: false)
+        let grams = 173
+        let identifier = "today.intake.\(uuid)"
+        let row = app.buttons[identifier]
+        let matches = remoteDiaryRows(in: app, grams: grams)
+        guard row.waitForExistence(timeout: 15), app.buttons["today.date"].value as? String == "Hoy",
+              matches.count == 1, matches.firstMatch.identifier == identifier,
+              row.value as? String != "Pendiente de sincronizar", remoteDiarySync(in: app).waitForNonExistence(timeout: 15) else {
+            throw NetworkProbeFailure("Offline drag readback: exact confirmed fixture unavailable on today's demo diary")
+        }
+        try assertRemoteMeal("Comida", contains: row, in: app)
+        networkMarker("Offline drag readback confirmed UUID \(uuid). Quantity \(grams) g. Meal Comida. Queue empty.")
+        try deleteRemoteDiaryFixture(row, grams: grams, in: app)
+        networkMarker("Offline drag deleted UUID \(uuid). No matching entries after reopening. Queue empty.")
+    }
+
     @MainActor
     private func prepareRemoteDiaryEntry() throws -> XCUIApplication {
         let app = try launchRemoteDiary(allowDemoLogin: true)
