@@ -2,6 +2,7 @@ import { createPortal } from 'react-dom';
 import { useModalFocus } from '../lib/useModalFocus.js';
 import { useEffect, useId, useRef, useState } from 'react';
 import { History, ChevronLeft, ChevronDown, Trash2 } from 'lucide-react';
+import { hasConfiguredRules, storedPhaseRules } from '../lib/phaseRules.js';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { useToast } from '../lib/useToast.js';
@@ -132,9 +133,6 @@ function withBound(values, key, side, val) {
 const hasAnyBound = (values) => Object.keys(values?.bounds || {}).length > 0;
 
 // ===== Rules prose (targets.rules, migration 021) =====
-function hasConfiguredRules(rules) {
-  return !!(rules && ((rules.items && rules.items.length) || rules.kcal_min != null || rules.kcal_max != null || rules.paused_until));
-}
 function ruleKindLabel(kind) {
   return { ritmo_alto: t('Ritmo alto'), estancamiento: t('Estancamiento'), techo_peso: t('Techo de peso'), ritmo_lento: t('Ritmo lento') }[kind] || kind;
 }
@@ -267,7 +265,7 @@ export default function Targets() {
   const labelOf = (vf) => phaseRows.find((t) => t.valid_from === vf && t.label)?.label || '';
   const descOf = (vf) => phaseRows.find((t) => t.valid_from === vf && t.description)?.description || '';
   const goalOf = (vf) => phaseRows.find((t) => t.valid_from === vf && t.goal)?.goal || '';
-  const rulesOf = (vf) => phaseRows.find((t) => t.valid_from === vf && hasConfiguredRules(t.rules))?.rules || { items: [] };
+  const rulesOf = (vf) => storedPhaseRules(weekOf(vf)) || { items: [] };
   const weekGroupOptions = (vf) => groupWeek(weekOf(vf)).map((g) => ({ label: chipLabels(g.dows).join(' '), dows: g.dows }));
   const faseFor = (day) => resolveTarget(phaseRows, day); // resolution against phase rows (excludes overrides)
 
@@ -732,7 +730,7 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
   const editable = variant === 'vigente' || variant === 'programada' || variant === 'new';
   const showValidFrom = variant === 'programada' || variant === 'new';
   const appliedRule = week ? week.find((r) => r?.applied_rule)?.applied_rule || null : null;
-  const phaseRules = week ? week.find((r) => hasConfiguredRules(r?.rules))?.rules || null : null;
+  const phaseRules = storedPhaseRules(week);
   const [editing, setEditing] = useState(initialEditing);
   const [draft, setDraft] = useState(makeDraft);
   const [expanded, setExpanded] = useState(null);
