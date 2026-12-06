@@ -840,7 +840,7 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
         <div className="flex flex-col gap-1 border-t border-border pt-2">
           {appliedRule && (
             <p className="text-[12px]" style={{ margin: 0 }}>
-              <span className="px-1.5 py-0.5 rounded-full bg-surface-3 text-[10px] text-accent mr-1.5">{t('auto')}</span>
+              <span className="px-1.5 py-0.5 rounded-full bg-surface-3 text-[10px] text-accent-glass mr-1.5">{t('auto')}</span>
               <span className="text-text-2">{appliedRule}</span>
             </p>
           )}

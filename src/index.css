@@ -182,7 +182,8 @@ input, textarea, select, [contenteditable] {
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .glass {
+  .glass,
+  :root[data-theme='light'] .glass {
     background: var(--surface);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
