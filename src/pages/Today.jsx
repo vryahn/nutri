@@ -1,4 +1,5 @@
-import { createPortal, flushSync } from 'react-dom';
+import { useDraftDismissal } from '../lib/useDraftDismissal.jsx';
+import { createPortal } from 'react-dom';
 import { useModalFocus } from '../lib/useModalFocus.js';
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
@@ -2816,26 +2817,14 @@ function CfgToggle({ label, checked, onChange }) {
 }
 
 function DraftSheet({ onClose, hasDraft, showClose, children, ...props }) {
-  const [confirming, setConfirming] = useState(false);
-  function requestClose() {
-    if (hasDraft) setConfirming(true);
-    else onClose();
-  }
-  function discardDraft() {
-    // Restore focus to the underlying sheet before dismissing that sheet too.
-    flushSync(() => setConfirming(false));
-    onClose();
-  }
+  const { requestClose, confirmation } = useDraftDismissal(hasDraft, onClose);
   return (
     <>
       <Sheet {...props} onClose={requestClose}>
         {children}
         {showClose && <button type="button" onClick={requestClose} className="min-h-[44px] rounded-xl border border-border text-text-2 press">{t('Cerrar')}</button>}
       </Sheet>
-      {confirming && (
-        <ConfirmSheet title={t('¿Descartar los cambios?')} body={t('Hay cambios sin guardar. Si cierras, se perderán.')}
-          confirmLabel={t('Descartar')} onConfirm={discardDraft} onClose={() => setConfirming(false)} />
-      )}
+      {confirmation}
     </>
   );
 }

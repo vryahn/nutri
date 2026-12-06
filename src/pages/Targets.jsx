@@ -1,3 +1,4 @@
+import { useDraftDismissal } from '../lib/useDraftDismissal.jsx';
 import { createPortal } from 'react-dom';
 import { useModalFocus } from '../lib/useModalFocus.js';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -619,36 +620,34 @@ export default function Targets() {
 
       {/* ===== Sheets ===== */}
       {sheet?.type === 'phase' && (
-        <Sheet onClose={() => setSheet(null)}>
-          <PhaseCard
-            variant="programada"
-            validFrom={sheet.vf}
-            label={labelOf(sheet.vf)}
-            description={descOf(sheet.vf)}
-            goal={goalOf(sheet.vf)}
-            week={weekOf(sheet.vf)}
-            nextVf={nextVfOf(sheet.vf)}
-            onSave={(draft) => saveProgramada(sheet.vf, draft)}
-            onCancel={() => setSheet(null)}
-          />
-        </Sheet>
+        <PhaseCard
+          asSheet
+          variant="programada"
+          validFrom={sheet.vf}
+          label={labelOf(sheet.vf)}
+          description={descOf(sheet.vf)}
+          goal={goalOf(sheet.vf)}
+          week={weekOf(sheet.vf)}
+          nextVf={nextVfOf(sheet.vf)}
+          onSave={(draft) => saveProgramada(sheet.vf, draft)}
+          onCancel={() => setSheet(null)}
+        />
       )}
 
       {sheet?.type === 'newPhase' && (
-        <Sheet onClose={() => setSheet(null)}>
-          <PhaseCard
-            variant="new"
-            validFrom={addDaysISO(today, 1)}
-            label=""
-            description=""
-            goal=""
-            week={null}
-            copyWeek={vigenteVf ? weekOf(vigenteVf) : null}
-            initialEditing
-            onSave={saveNewPhase}
-            onCancel={() => setSheet(null)}
-          />
-        </Sheet>
+        <PhaseCard
+          asSheet
+          variant="new"
+          validFrom={addDaysISO(today, 1)}
+          label=""
+          description=""
+          goal=""
+          week={null}
+          copyWeek={vigenteVf ? weekOf(vigenteVf) : null}
+          initialEditing
+          onSave={saveNewPhase}
+          onCancel={() => setSheet(null)}
+        />
       )}
 
       {sheet?.type === 'override' &&
@@ -656,16 +655,12 @@ export default function Targets() {
           const ov = overrides.find((o) => o.id === sheet.id);
           if (!ov) return null;
           return (
-            <Sheet onClose={() => setSheet(null)}>
-              <OverrideCard variant="override" override={ov} faseFor={faseFor} onSave={(d) => saveOverride(d)} onCancel={() => setSheet(null)} />
-            </Sheet>
+            <OverrideCard asSheet variant="override" override={ov} faseFor={faseFor} onSave={(d) => saveOverride(d)} onCancel={() => setSheet(null)} />
           );
         })()}
 
       {sheet?.type === 'newOverride' && (
-        <Sheet onClose={() => setSheet(null)}>
-          <OverrideCard variant="newOverride" override={null} faseFor={faseFor} initialEditing onSave={(d) => saveOverride(d)} onCancel={() => setSheet(null)} />
-        </Sheet>
+        <OverrideCard asSheet variant="newOverride" override={null} faseFor={faseFor} initialEditing onSave={(d) => saveOverride(d)} onCancel={() => setSheet(null)} />
       )}
 
       {sheet?.type === 'rules' && (
@@ -725,7 +720,7 @@ export default function Targets() {
 }
 
 // ===== Phase card (read + edit), mirrored between the current-phase hero and the sheets (§2.1, §3) =====
-function PhaseCard({ variant, validFrom, label = '', description = '', goal = '', week, nextVf, copyWeek, initialEditing = false, forceCollapse = false, onSave, onCancel, onEditRules }) {
+function PhaseCard({ asSheet = false, variant, validFrom, label = '', description = '', goal = '', week, nextVf, copyWeek, initialEditing = false, forceCollapse = false, onSave, onCancel, onEditRules }) {
   const today = todayISO();
   const editable = variant === 'vigente' || variant === 'programada' || variant === 'new';
   const showValidFrom = variant === 'programada' || variant === 'new';
@@ -733,6 +728,7 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
   const phaseRules = storedPhaseRules(week);
   const [editing, setEditing] = useState(initialEditing);
   const [draft, setDraft] = useState(makeDraft);
+  const [initialDraft, setInitialDraft] = useState(draft);
   const [expanded, setExpanded] = useState(null);
   const [saveError, setSaveError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -750,7 +746,9 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
     };
   }
   function startEdit() {
-    setDraft(makeDraft());
+    const next = makeDraft();
+    setInitialDraft(next);
+    setDraft(next);
     setExpanded(null);
     setSaveError('');
     setEditing(true);
@@ -795,7 +793,7 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
 
   const groups = editing ? draft.groups : groupWeek(week || []);
 
-  return (
+  const card = (
     <div className="rounded-2xl bg-surface border border-border p-4 flex flex-col gap-3">
       <div className="flex items-start justify-between gap-3">
         <Kicker variant={variant} />
@@ -903,18 +901,26 @@ function PhaseCard({ variant, validFrom, label = '', description = '', goal = ''
       )}
     </div>
   );
+  if (!asSheet) return card;
+  return <Sheet onClose={onCancel} hasDraft={editing && JSON.stringify(draft) !== JSON.stringify(initialDraft)}>{card}</Sheet>;
 }
 
 // ===== Specific-date card (override) =====
-function OverrideCard({ variant, override, faseFor, initialEditing = false, forceCollapse = false, onSave, onCancel }) {
+function OverrideCard({ asSheet = false, variant, override, faseFor, initialEditing = false, forceCollapse = false, onSave, onCancel }) {
   const today = todayISO();
   const [editing, setEditing] = useState(initialEditing);
-  const [draft, setDraft] = useState(() => ({ day: override?.day || today, label: override?.label || '', values: valuesOf(override), baseline: override ?? null }));
+  function makeDraft() {
+    return { day: override?.day || today, label: override?.label || '', values: valuesOf(override), baseline: override ?? null };
+  }
+  const [draft, setDraft] = useState(makeDraft);
+  const [initialDraft, setInitialDraft] = useState(draft);
   const [saveError, setSaveError] = useState('');
   const [busy, setBusy] = useState(false);
 
   function startEdit() {
-    setDraft({ day: override?.day || today, label: override?.label || '', values: valuesOf(override), baseline: override ?? null });
+    const next = makeDraft();
+    setInitialDraft(next);
+    setDraft(next);
     setSaveError('');
     setEditing(true);
   }
@@ -946,7 +952,7 @@ function OverrideCard({ variant, override, faseFor, initialEditing = false, forc
   const kcalV = editing ? draft.values.kcal : override?.kcal;
   const delta = kcalV != null && kcalV !== '' && fase?.kcal != null ? Number(kcalV) - Number(fase.kcal) : null;
 
-  return (
+  const card = (
     <div className="rounded-2xl bg-surface border border-border p-4 flex flex-col gap-3">
       <div className="flex items-start justify-between gap-3">
         <Kicker variant="override" />
@@ -1016,6 +1022,8 @@ function OverrideCard({ variant, override, faseFor, initialEditing = false, forc
       )}
     </div>
   );
+  if (!asSheet) return card;
+  return <Sheet onClose={onCancel} hasDraft={editing && JSON.stringify(draft) !== JSON.stringify(initialDraft)}>{card}</Sheet>;
 }
 
 function PhaseMeta({ variant, validFrom, nextVf, today }) {
@@ -1343,16 +1351,18 @@ function DateField({ label, value, onChange }) {
 }
 
 // Bottom sheet (scrim ~72 %, 20 px top radius, 36×4 handle, closed by tapping the scrim).
-function Sheet({ children, onClose }) {
-  const cardRef = useModalFocus(onClose);
+function Sheet({ children, onClose, hasDraft = false }) {
+  const { requestClose, confirmation } = useDraftDismissal(hasDraft, onClose);
+  const cardRef = useModalFocus(requestClose);
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center backdrop-in" style={{ background: 'rgba(0,0,0,0.72)' }} onClick={(e) => { e.stopPropagation(); onClose(); }}>
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center backdrop-in" style={{ background: 'rgba(0,0,0,0.72)' }} onClick={(e) => { e.stopPropagation(); requestClose(); }}>
       <div ref={cardRef} role="dialog" aria-modal="true" aria-label={t('Objetivos')} tabIndex={-1} onClick={(e) => e.stopPropagation()} className="w-full sm:max-w-md bg-bg rounded-t-[20px] sm:rounded-[20px] max-h-[88dvh] overflow-y-auto sheet-in">
         <div className="flex justify-center pt-2.5 pb-1">
           <div className="h-1 w-9 rounded-full bg-surface-3" />
         </div>
         <div className="px-4 pb-6 pt-1">{children}</div>
       </div>
+      {confirmation}
     </div>,
     document.body,
   );
@@ -1393,11 +1403,19 @@ function DecisionSheet({ validFrom, onCorregir, onNueva, onClose }) {
 
 // Sheet for "Editar reglas" (vigente only): patches targets.rules in-place on the
 // 7 dow rows of that valid_from — see the prose/chip readout inside PhaseCard itself.
+function ruleDraftSignature(rules) {
+  // A cleared optional field and a number retyped with the same value are unchanged.
+  return JSON.stringify(rules, (_key, value) => {
+    if (value === '') return undefined;
+    return typeof value === 'number' ? String(value) : value;
+  });
+}
+
 function RulesSheet({ initial, scopeOptions, onSave, onClose }) {
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   return (
-    <Sheet onClose={onClose}>
+    <Sheet onClose={onClose} hasDraft={ruleDraftSignature(draft) !== ruleDraftSignature(initial)}>
       <div className="flex flex-col gap-3">
         <h2 className="font-display text-[19px]">{t('Reglas de fase')}</h2>
         <RulesEditor rules={draft} onChange={setDraft} scopeOptions={scopeOptions} />
