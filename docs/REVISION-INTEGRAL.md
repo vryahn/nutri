@@ -1,10 +1,10 @@
-# Revisión integral de Nutri
+# Batería de regresión predeterminada de Nutri
 
 [Manual de Nutri](README.md)
 
 Fecha del plan: 2026-11-21. Revisado en sesión adversarial a dos rondas: autor Claude Opus, red team Codex `gpt-6-astra`. La ronda 1 dejó 30 objeciones y la ronda 2 nueve nuevas, todas integradas aquí. El orden es iPhone primero y después web/PWA y macOS, con la misma matriz.
 
-El plan se está ejecutando. El corte del 6 de diciembre conserva los 68 identificadores, la evidencia por plataforma y las pruebas que requieren a una persona en `privado/revision-integral/2026-12-06/continuacion/MATRIZ.md` del checkout local. Los resultados de noviembre que aparecen al final corresponden a la primera tanda.
+Para una revisión integral de iPhone, web/PWA y macOS, usa los 68 casos de la sección 5, sus resultados esperados y los [pasos de ejecución](#uso-de-la-batería). Al corregir un defecto, selecciona los casos afectados y sus variantes por cliente. La auditoría del 6 de diciembre quedó pausada por decisión de Bryan. El [corte por caso y plataforma](CORTE-QA-2026-12-06.md) permite retomarla.
 
 ## 1. Objetivo y alcance
 
@@ -55,7 +55,7 @@ Identidades. Las pruebas negativas automatizadas usan dos identidades no reales:
 Dispositivos. Los factores se combinan por pares, no como producto cartesiano:
 
 - iPhone Air en simulador: dispositivo por defecto de toda prueba (decisión de Bryan, 2026-11-22), igual que su iPhone físico.
-- Ancho mínimo: iPhone 17e, el más estrecho disponible en el runtime instalado (iOS 27.2). El iPhone SE de 375 pt y los runtimes de iOS 17–26 no están instalados; los casos de ancho mínimo se corren en el 17e solo cuando el caso lo exige.
+- Ancho mínimo. Registra el modelo, el runtime y el ancho realmente disponibles. La CI del corte de diciembre usó un iPhone SE de 375 pt con iOS 18.5. En noviembre el destino local más estrecho disponible era el iPhone 17e. El workflow de iPhone identifica el destino de CI vigente.
 - iPhone físico en DEVICE.
 
 Idioma, tema, unidades y tamaño de texto también se combinan por pares. Dos cruces críticos se prueban siempre completos en iPhone Air: XXXL + inglés, y teclado + banner.
@@ -73,16 +73,16 @@ Datasets:
 
 ## 4. Fase 0: línea base
 
-1. Comprobar que XCUITest (29 casos) y `NutriChecks` pasan. Mapear los 29 casos existentes a IDs de la matriz sin reescribirlos.
+1. Inventariar los casos XCUITest y NutriChecks que trae el commit y vincularlos con los ID de la matriz. Registrar cuántos pasaron, fallaron y se omitieron, con el motivo de cada omisión.
 2. Registrar el runtime de iOS y las dimensiones reales de cada destino.
 3. Inventariar cada presentación flotante: hojas, modales propios, menús, popovers y avisos. Por cada una, registrar tipo, cierre al tocar fuera, destino del foco, conservación del borrador, visibilidad de errores y de Deshacer. El inventario se evalúa contra §6.1.
 4. Expandir cada ID de la matriz en una hoja de ejecución privada, con pasos, fixture concreto, criticidad y evidencia esperada.
-5. Medir la línea base de rendimiento (§7.4).
+5. Medir la línea base de rendimiento de §7.3 y registrar por separado las condiciones de energía de §7.4.
 6. Verificar primero las hipótesis estáticas de §8, que son baratas de confirmar y tienen alta probabilidad de ser defecto.
 
-## 5. Matriz de casos de uso (iPhone)
+## 5. Matriz de casos de uso por cliente
 
-Cada caso tiene ID, oráculo verificable, entorno, responsable, estado y evidencia. Los estados posibles son aprobado, fallido, bloqueado y no aplica. La evidencia puede ser un test, una captura o una consulta. Responsables: C = Claude con automatización; B = Bryan en DEVICE o con credenciales reales. El asterisco (\*) marca casos críticos, porque pueden producir un hallazgo S1 o S2. Un caso crítico bloqueado impide cerrar.
+Cada caso tiene un ID estable, un resultado esperado, un entorno y un responsable. C identifica la ejecución técnica y B la comprobación con una persona o dispositivo. El asterisco (\*) identifica casos críticos. Registra el estado de cada cliente y variante por separado. Una variante crítica pendiente, parcial, bloqueada o fallida mantiene abierta la revisión integral.
 
 ### Transversales
 
@@ -91,7 +91,7 @@ Cada caso tiene ID, oráculo verificable, entorno, responsable, estado y evidenc
 | X-01\* | Borrar un solo elemento en cada lugar donde existe: registro, plantilla, alimento, receta, fecha específica, rango guardado y etiqueta | Sin confirmación, borrado optimista y Deshacer durante 5 s que restaura el elemento exacto | SIM-DEMO, SIM-PERSIST | C |
 | X-02\* | Borrar varios elementos: Borrar día y fase programada | Pide confirmación. Cancelar no modifica nada. | SIM-DEMO | C |
 | X-03\* | Borrar una foto de progreso | Pide confirmación. Cancelar no toca Storage ni las referencias. | LIVE-TEST | C |
-| X-04\* | Cada presentación flotante que no ocupa toda la pantalla, según el inventario de Fase 0 | Se cierra al tocar fuera. Cualquier excepción se documenta con su limitación nativa concreta antes de aceptarse. | SIM-DEMO | C |
+| X-04\* | Cerrar cada presentación flotante con el fondo y, donde corresponda, con Escape | El foco entra y vuelve al control que la abrió. En los editores de Hoy y Objetivos, cancelar el descarte conserva el borrador y confirmarlo lo cierra. Restaurar el valor inicial permite salir directamente. Documentar las excepciones nativas. | SIM-DEMO | C |
 
 ### Hoy
 
@@ -152,7 +152,7 @@ Cada caso tiene ID, oráculo verificable, entorno, responsable, estado y evidenc
 | ID | Caso | Oráculo | Entorno | Resp. |
 | --- | --- | --- | --- | --- |
 | O-01\* | Consultar una fecha antes del inicio, un día normal y un override | El override gana. Una versión futura no se anticipa. | SIM-DEMO | C |
-| O-02\* | Programar fase, corregir la vigente y crear nueva fase desde hoy | Las 7 filas quedan coherentes. En fases previas solo cambia el régimen. | SIM-PERSIST | C |
+| O-02\* | Programar fase, corregir la vigente y crear nueva fase desde hoy | Las siete filas conservan la transición, revisión, fechas y versión del plan al cambiar solo la descripción o una regla. Crear una fase desde hoy preserva el histórico. En fases previas solo cambia el régimen. | SIM-PERSIST | C |
 | O-03\* | Fallo inyectado en cada camino de guardado: guardado ordinario, `replace_phase_atomic` y `saveWizard`. Colisión de fechas. Modificación concurrente entre la lectura de validación y la escritura, con los mismos IDs y distinto contenido. | Sin estados parciales. Confirmación explícita antes de sobrescribir. Se detecta el cambio de contenido. | SIM-PERSIST, LIVE-TEST | C |
 | O-04 | Bounds: mínimo mayor que máximo, objetivo fuera de rango, piso de sodio | Avisos ⚠ no bloqueantes. El piso de 1,500 mg es inamovible. | SIM-DEMO | C |
 | O-05 | Reglas: editar, pausar desde el calendario y quitar la pausa; teclado de dígitos y teclado con signo | Evaluar una regla deja las metas intactas | SIM-DEMO | C |
@@ -184,7 +184,7 @@ Cada caso tiene ID, oráculo verificable, entorno, responsable, estado y evidenc
 | --- | --- | --- | --- | --- |
 | A-01 | Login, validación local, demo y cerrar sesión con pendientes | Avisa si hay cola sin sincronizar | SIM-DEMO, SIM-PERSIST | C |
 | A-02 | Idioma, unidades y tema | El cambio es inmediato y los gramos canónicos no cambian | SIM-DEMO | C |
-| A-03 | Perfil, avatar desde biblioteca o cámara, cambiar contraseña | El avatar queda separado de las fotos de progreso | DEVICE | B |
+| A-03 | Perfil, avatar desde biblioteca o cámara, cambiar contraseña | Cancelar el recorte o cerrar el perfil antes de guardar conserva el avatar original y hace cero subidas. Al confirmar o reintentar queda una sola foto referenciada para el perfil. Las fotos de progreso conservan sus referencias. | SIM-PERSIST, DEVICE | C, B |
 | A-04 | Configuración de bandas y umbral de sueño | Hoy y Dashboard usan las bandas nuevas | SIM-DEMO | C |
 | A-05\* | Sesión expirada, 401, 5xx, proxy de IA con 501 o 403, respuesta vacía | Error visible con acción. Se usa la caché cuando corresponde. | SIM-PERSIST, LIVE-TEST | C |
 | A-06 | Cliente desactualizado: huella coincidente, divergente e inaccesible | El banner es correcto. Las operaciones críticas funcionan o se bloquean con explicación. | SIM-PERSIST | C |
@@ -361,4 +361,48 @@ Orquestación: Claude Opus. Trabajo mecánico de checks locales y análisis de d
 - Todo con `npm update` dentro de los rangos de `package.json`, sin dependencias nuevas.
 - Después: 0 críticas y 0 altas. Quedan 15 moderadas y 1 baja (6 moderadas en el árbol de producción). `api/mcp.js` y `api/ai.js` cargan con las versiones nuevas.
 
-**Pendiente de la tanda S1:** Q-01 a Q-07, M-06, R-05, O-03 y S-01 a S-03 requieren SIM-PERSIST o LIVE-TEST, que necesitan que Bryan inicie sesión una vez con la cuenta de pruebas en el simulador, o el iPhone físico.
+**Pendientes al 22 de noviembre de 2026.** Esta primera tanda dejó abiertas pruebas de cola, fotos, recetas, objetivos y seguridad. El [corte del 6 de diciembre](CORTE-QA-2026-12-06.md) registra el avance posterior.
+
+## Uso de la batería
+
+**Para retomar una auditoría pausada**, abre su corte y elige la siguiente variante pendiente del cliente correspondiente. Conserva el resultado anterior junto a su versión. **Para probar una versión nueva**, crea una matriz limpia desde la raíz del repositorio. El siguiente bloque crea una carpeta privada distinta en cada ejecución y copia los ID, criticidad y nombres del catálogo de la sección 5.
+
+```sh
+base="privado/revision-integral/$(date +%F)"
+mkdir -p "$base" &&
+  destino=$(mktemp -d "$base/ejecucion-XXXXXX") &&
+  npm run --silent qa:matriz > "$destino/MATRIZ.md" &&
+  printf '%s\n' "$destino/MATRIZ.md"
+```
+
+### Cómo ejecutar una tanda
+
+| Entorno | Punto de entrada | Evidencia que se guarda |
+| --- | --- | --- |
+| Web/PWA | En el entorno web configurado, instalar las dependencias con `npm ci` y ejecutar `npm run qa:web` (lint, Vitest y compilación). Usar `npm run preview` para los recorridos de navegador. Para las comprobaciones de publicación, abrir el despliegue que corresponde al commit. [CI web](../.github/workflows/ci.yml) | SHA, ancho, navegador, resultado por prueba y por recorrido. Distinguir datos de demo, servicios simulados y relectura del servicio de QA. |
+| macOS | Ejecutar `swift run --package-path macos NutriChecks`, `swift run --package-path macos Nutri --module-checks` y `swift build --package-path macos -c release`. Para interfaz, recorrer la app en una sesión gráfica disponible. [CI macOS](../.github/workflows/macos.yml) | Resultados del dominio, módulos y compilación. Para cada gesto, foco o exportación, adjuntar el resultado observado en la app. |
+| iPhone simulado | Seleccionar un simulador disponible y ejecutar el esquema Nutri. La receta de `xcodebuild test` en CI identifica destino, configuración de QA y captura de resultados. [CI iPhone](../.github/workflows/ios.yml) · [XCUITest](../ios/NutriUITests/NutriUITests.swift) | Modelo, versión de iOS, SHA, casos aprobados, fallidos y omitidos. Guardar el motivo de cada omisión y la evidencia de los reintentos focalizados. |
+| iPhone físico y servicios de QA | Usar la copia de QA para datos sintéticos y fallos controlados. Para radios, permisos, VoiceOver, rendimiento y firma, seguir la guía del dispositivo. [Pruebas físicas](../ios/NutriUITests/NutriDeviceTests.swift) · [Instalación y firma](../ios/README.md) | Build y tipo de copia, estado real de red, origen de los datos, relectura y limpieza. Tras instalar encima, comprobar la cola y que la app habitual abre. |
+| Datos, IA y respaldo | Aplicar la guía de datos y las comprobaciones del proveedor que exija la fila. Cuando cambie la IA, usar la evaluación por modelo del repositorio. [Datos e integraciones](DATOS-E-INTEGRACIONES.md) · [Evaluaciones](../evals/README.md) · [Ensayo de restauración](../.github/workflows/restore-drill.yml) | Servicio utilizado, alcance real de la restauración o evaluación y resultado verificable. Registrar por separado las filas de la base y los archivos de Storage. |
+
+Para repetir solo el arrastre de una ingesta pendiente en XCUITest, elige un simulador de `xcrun simctl list devices available` y usa su UDID. También se pueden seleccionar por nombre los casos `testBodyDraftSurvivesTerminationDuringSave`, `testBodyPhotoQueueRecoversAmbiguousWritesAfterRelaunch` y `testRecipeCatalogSearchPasteSaveAndReopen`. [Pruebas de interfaz](../ios/NutriUITests/NutriUITests.swift)
+
+```sh
+xcodebuild -project ios/Nutri.xcodeproj -scheme Nutri -configuration Debug \
+  -destination "platform=iOS Simulator,id=${NUTRI_SIMULATOR_UDID:?Asigna el UDID del simulador}" \
+  -parallel-testing-enabled NO -only-testing:NutriUITests/NutriUITests/testOfflineDragMovesPendingAndConfirmedIntakesAcrossMeals \
+  NUTRI_IOS_UI_TESTING=YES test
+```
+
+### Regresiones que conviene reproducir primero
+
+| Casos | Preparación y acción | Resultado que decide el caso |
+| --- | --- | --- |
+| T-04, T-05, Q-01 a Q-03 | Crear una ingesta sin conexión, esperar a que muestre ☁️, moverla dos veces a distintas comidas, cerrar y reabrir todavía sin red y reconectar. En QA repetir perdiendo la respuesta del segundo movimiento después de guardarse. | La misma ingesta conserva cantidad, nutrientes, día, última comida y posición entre las otras tarjetas. Al reabrir sin red sigue pendiente. Tras sincronizar se relee un solo UUID en el servidor y la cola queda vacía. |
+| Q-05, Q-06 | Salir de la cuenta de prueba A con una ingesta pendiente y abrir B. En otro ensayo, abrir una misma ingesta en web y iPhone y guardar dos cantidades desde la misma versión inicial. | B ve su propia cola y sus propios datos. En la edición simultánea se avisa del conflicto, se conserva el borrador obsoleto y ambos clientes releen la cantidad confirmada. |
+| T-01, T-09, R-01, R-05 | Registrar 150 g por porción y por gramos, con un micro conocido en cero y otro ausente. Crear una receta con dos ingredientes de 100 kcal cada uno y peso cocido de 160 g. Reintentar el alta después de perder su confirmación. | Ambas capturas dan 1,5 veces los valores por 100 g y distinguen cero de ausencia. La receta da 125 kcal/100 g al previsualizar y al reabrir. El reintento conserva una receta y sus ingredientes. |
+| X-04, O-02, O-03, O-05 | Editar una fase con transición y fecha de revisión. Probar la descripción, el límite de una regla y los formularios de fase y fecha específica. Cancelar y confirmar el descarte. Probar un rechazo y el reintento de fecha, fase y asistente. | Cancelar conserva lo escrito. Guardar preserva la planificación de los siete días. Un rechazo conserva todas las filas con sus identificadores y permite reintentar en el mismo formulario. |
+| X-03, M-02, M-05, M-06, A-03 | Interrumpir el guardado de una medida. Cancelar el borrado de una foto, repetir confirmándolo y perder la respuesta. Probar archivo ilegible. En Perfil, recortar y salir antes de guardar, y después guardar con reintento. | La medida se confirma o vuelve como borrador. Cancelar conserva referencia y bytes de la foto. El borrado confirmado se reconcilia al reabrir. El archivo ilegible conserva la nota y produce un aviso accesible. Cancelar el avatar hace cero subidas. |
+| F-01, F-04, M-03, AX-01 a AX-03 | Buscar con catálogo local y actualización lenta. Probar en inglés con texto grande una etiqueta larga y su favorito. En hardware, recorrer alimento, agua y peso con VoiceOver. | El resultado que se elige mantiene su identidad. Etiqueta, unidad y favorito siguen accesibles. Anotar literalmente el anuncio de error y el destino del foco al cerrar. |
+
+En cada resultado anota **ID, cliente, versión, entorno, esperado, observado y evidencia**. Marca *Aprobado* para la variante demostrada, *Parcial* si falta parte del recorrido, *Fallido* ante una diferencia reproducida, *Bloqueado* con el requisito que falta, *Pendiente* antes de ejecutar y *No aplica* con su motivo. Si hay un arreglo, conserva el fallo original y la repetición sobre el commit corregido. Una ejecución omitida queda pendiente en ese entorno. Cierra la tanda con los datos de prueba eliminados y reconsultados, las variantes abiertas, su responsable y las puertas de la sección 10.

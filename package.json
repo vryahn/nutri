@@ -8,6 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run --exclude 'privado/**'",
+    "qa:web": "npm run lint && npm test && npm run build",
+    "qa:matriz": "node scripts/matriz-qa.mjs",
     "eval": "vitest run --config vitest.eval.config.js",
     "lint": "eslint ."
   },

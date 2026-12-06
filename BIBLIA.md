@@ -188,6 +188,8 @@ esquema compromete la misma base de datos** — no se ignoran, se enrutan.
 
 ### 4.2 Tests
 
+La [batería de regresión predeterminada](docs/REVISION-INTEGRAL.md#uso-de-la-batería) define los casos de uso, el resultado esperado y la evidencia por cliente. Las revisiones integrales aplican la matriz completa. En mantenimiento se eligen los casos afectados por el cambio, además de las puertas de §4.1.
+
 - **`src/lib/domain.js` es lógica pura crítica y vive cubierta por tests
   unitarios** (Vitest). Todo cálculo nuevo o modificado llega con su test en el
   mismo commit. Mínimos cubiertos: `computeRecipePer100g` (caso canónico),

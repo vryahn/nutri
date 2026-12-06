@@ -4,6 +4,8 @@ Nutri tracks nutrition through a React PWA and native SwiftUI apps for macOS and
 
 **Para trabajar en este repositorio, empieza por el [manual de Nutri](docs/README.md).** Incluye el [recorrido por cada módulo](docs/MODULOS.md), la [arquitectura web](docs/WEB.md), el [desarrollo nativo](docs/NATIVO.md) y los [contratos de datos e integraciones](docs/DATOS-E-INTEGRACIONES.md). Las reglas para agentes viven en [AGENTS.md](AGENTS.md).
 
+La [batería de regresión predeterminada](docs/REVISION-INTEGRAL.md#uso-de-la-batería) reúne las pruebas de iPhone, web/PWA y macOS. El [corte del 6 de diciembre](docs/CORTE-QA-2026-12-06.md) indica desde dónde retomar la auditoría.
+
 The core design commitment is accuracy. Nutri flags questionable values and preserves the difference between a measured zero and an unknown nutrient.
 
 ## Native macOS client
