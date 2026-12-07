@@ -32,6 +32,24 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def require_small_edit(before, after, prefix=""):
+    require(re.sub(r"\s+", "", before) != re.sub(r"\s+", "", after),
+            "Candidate must change more than whitespace")
+    old_lines, new_lines = before.splitlines(), after.splitlines()
+    # Indentation can be meaningful inside a multiline literal or comment.
+    # An earlier delimiter is enough to keep the stricter count.
+    if not any(marker in excerpt for marker in ('"""', "/*", "*/")
+               for excerpt in (prefix, before, after)):
+        partial_first_line = bool(prefix.rsplit("\n", 1)[-1].strip(" \t\r"))
+        old_lines, new_lines = (
+            [line if index == 0 and partial_first_line else line.lstrip(" \t")
+             for index, line in enumerate(lines)]
+            for lines in (old_lines, new_lines)
+        )
+    edits = sum(line.startswith(("+ ", "- ")) for line in difflib.ndiff(old_lines, new_lines))
+    require(edits <= 18, "Change exceeds 18 edited lines")
+
+
 def parse_request(inputs):
     base = inputs["base_sha"]
     variant = inputs["variant"]
@@ -61,12 +79,9 @@ def parse_request(inputs):
         require(all(isinstance(value, str) and "\0" not in value for value in (path, before, after)),
                 "Invalid change text")
         require(path in PRESENTATION_PATHS, "Change is outside Swift presentation code")
-        require(0 < len(before) <= 2200 and len(after) <= 2400 and before != after,
+        require(0 < len(before.encode("utf-8")) <= 2200 and len(after.encode("utf-8")) <= 2400,
                 "Change must replace a small existing excerpt")
-        edits = sum(line.startswith(("+ ", "- ")) for line in difflib.ndiff(
-            before.splitlines(), after.splitlines()
-        ))
-        require(edits <= 18, "Change exceeds 18 edited lines")
+        require_small_edit(before, after)
     else:
         require(raw_change == "", "Baseline must use the unmodified source")
 
@@ -98,8 +113,9 @@ def prepare(base, tests, change):
                 "Candidate path must be a regular source file")
         original = path.read_bytes().decode("utf-8")
         before = change["before"]
-        require(original.find(before) >= 0 and original.find(before) == original.rfind(before),
-                "Candidate excerpt must occur exactly once")
+        offset = original.find(before)
+        require(offset >= 0 and offset == original.rfind(before), "Candidate excerpt must occur exactly once")
+        require_small_edit(before, change["after"], prefix=original[:offset])
         path.write_bytes(original.replace(before, change["after"], 1).encode("utf-8"))
 
 

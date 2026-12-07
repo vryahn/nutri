@@ -5,7 +5,7 @@ import hashlib
 import json
 import unittest
 
-from ios_repair import parse_request, read_result
+from ios_repair import parse_request, read_result, require_small_edit
 
 
 FIRST = "NutriUITests/NutriUITests/testToday"
@@ -39,6 +39,22 @@ class RepairCheckTests(unittest.TestCase):
         patch["path"] = "ios/NutriUITests/NutriUITests.swift"
         with self.assertRaises(ValueError):
             parse_request(dict(REQUEST, variant="candidate", change=json.dumps(patch)))
+
+    def test_reindentation_keeps_the_edit_budget_for_source_changes(self):
+        path = "macos/Sources/NutriApp/TodayView.swift"
+        lines = [f"    Text({index})" for index in range(20)]
+        before = "\n".join(lines)
+        after = "ScrollViewReader { proxy in\n" + "\n".join("    " + line for line in lines) + "\n}"
+        patch = dict(path=path, before=before, after=after)
+        parse_request(dict(REQUEST, variant="candidate", change=json.dumps(patch)))
+
+        # If source context could be a literal, its indentation counts as content.
+        with self.assertRaisesRegex(ValueError, "18 edited lines"):
+            require_small_edit(before, after, prefix='let literal = """\n')
+        with self.assertRaisesRegex(ValueError, "18 edited lines"):
+            require_small_edit(before, before.replace("Text", "Label"))
+        with self.assertRaisesRegex(ValueError, "more than whitespace"):
+            require_small_edit(before, "\n".join("  " + line + " " for line in lines) + "\n")
 
     def test_rejects_bad_selection(self):
         for ids in ([], [FIRST, FIRST], [FIRST, SECOND, FIRST], [FIRST + ";whoami"]):
