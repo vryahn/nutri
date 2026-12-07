@@ -4,6 +4,7 @@ import { useModalFocus } from '../lib/useModalFocus.js';
 import { useEffect, useId, useRef, useState } from 'react';
 import { History, ChevronLeft, ChevronDown, Trash2 } from 'lucide-react';
 import { hasConfiguredRules, storedPhaseRules } from '../lib/phaseRules.js';
+import { subscribeOffline, withOfflineBaseline } from '../lib/offline.js';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { useToast } from '../lib/useToast.js';
@@ -249,6 +250,11 @@ export default function Targets() {
     setLoading(false);
   }
 
+  useEffect(() => subscribeOffline(change => {
+    if (change && change.type !== 'queued' && change.op.mutation.p_resource.includes('target')) load();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), []);
+
   const today = todayISO();
   const phaseRows = targets.filter((t) => t.dow != null);
   const overrides = targets.filter((t) => t.day != null).sort((a, b) => (a.day < b.day ? -1 : 1));
@@ -315,19 +321,24 @@ export default function Targets() {
   // touched (rewriting them would recompute historical adherence), but without
   // this the history could never be filtered by regimen in the Dashboard.
   async function saveGoal(vf, goal) {
-    await supabase.from('targets').update({ goal: goal || null }).eq('valid_from', vf).not('dow', 'is', null);
+    const baseline = phaseRows.filter(row => row.valid_from === vf);
+    const { error } = await withOfflineBaseline(supabase.from('targets').update({ goal: goal || null }).eq('valid_from', vf).not('dow', 'is', null), baseline);
+    if (error) { showToast(t('Error al guardar.')); return; }
     load();
   }
   // "Editar reglas" (vigente only): patches the `rules` column in-place on the 7
   // dow rows of that valid_from — it does NOT create a new phase version.
   async function saveRulesFor(vf, draftRules) {
-    const { error } = await supabase.from('targets').update({ rules: cleanRules(draftRules) }).eq('valid_from', vf).not('dow', 'is', null);
+    const baseline = phaseRows.filter(row => row.valid_from === vf);
+    const { error } = await withOfflineBaseline(supabase.from('targets').update({ rules: cleanRules(draftRules) }).eq('valid_from', vf).not('dow', 'is', null), baseline);
     if (error) { showToast(t('No se pudieron guardar las reglas.')); return; }
     setSheet(null);
     load();
   }
   async function deletePhase(vf) {
-    await supabase.from('targets').delete().eq('valid_from', vf).not('dow', 'is', null);
+    const baseline = phaseRows.filter(row => row.valid_from === vf);
+    const { error } = await withOfflineBaseline(supabase.from('targets').delete().eq('valid_from', vf).not('dow', 'is', null), baseline);
+    if (error) { showToast(t('Error al borrar.')); return; }
     setSheet(null);
     load();
   }
@@ -355,12 +366,12 @@ export default function Targets() {
     return null;
   }
   async function deleteOverride(id) {
-    setTargets((ts) => ts.filter((t) => t.id !== id)); // optimistic, with an undo action
     const { data: snapshot, error } = await supabase.rpc('delete_target_override', { p_id: id });
     if (error || !snapshot) {
       load();
       return;
     }
+    setTargets((ts) => ts.filter((target) => target.id !== id));
     setUndoOverride((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoOverride(null), 5000);

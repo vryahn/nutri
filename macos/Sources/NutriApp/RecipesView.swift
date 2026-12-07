@@ -188,7 +188,7 @@ struct RecipesView: View {
                     ForEach(0..<2) { _ in RoundedRectangle(cornerRadius: 16).fill(palette.surface).frame(height: 64).accessibilityHidden(true) }
                 }.accessibilityLabel(store.tr("Cargando…"))
             } else if !error.isEmpty && rows.isEmpty {
-                Text(store.tr("No se pudieron cargar las recetas — revisa tu conexión.")).foregroundStyle(palette.text2)
+                Text(store.offline ? store.cacheMissMessage : store.tr("No se pudieron cargar las recetas — revisa tu conexión.")).foregroundStyle(palette.text2)
                 Button(store.tr("Reintentar")) { Task { await reload() } }.buttonStyle(NutriButtonStyle(.secondary, height: 44))
             } else if matching.isEmpty {
                 VStack(spacing: 12) {

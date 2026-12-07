@@ -341,7 +341,7 @@ struct FoodsView: View {
                 }.accessibilityLabel(store.tr("Cargando…"))
             } else if failed && foods.isEmpty {
                 VStack(spacing: 8) {
-                    Text(store.tr("No se pudieron cargar los alimentos — revisa tu conexión.")).foregroundStyle(palette.text2)
+                    Text(store.offline ? store.cacheMissMessage : store.tr("No se pudieron cargar los alimentos — revisa tu conexión.")).foregroundStyle(palette.text2)
                     Button(store.tr("Reintentar")) { Task { await reload() } }.buttonStyle(NutriButtonStyle(.secondary, height: 44))
                 }
             } else if results.isEmpty {

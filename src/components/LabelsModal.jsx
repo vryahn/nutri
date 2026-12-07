@@ -1,46 +1,67 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { X, ArrowUp, ArrowDown, Trash2 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { reorderLabels } from '../lib/domain.js';
 import { t, useLang } from '../lib/i18n.js';
 import UndoToast from './UndoToast.jsx';
 
+const readLabels = () => supabase.from('meal_labels').select('*').order('sort_order');
+
 export default function LabelsModal({ onClose }) {
   useLang();
-  const [labels, setLabels] = useState([]);
+  const [rows, setRows] = useState([]);
   const [name, setName] = useState('');
-  const [undoLabel, setUndoLabel] = useState(null); // { id, timer } after archiving a label, for "Deshacer"
+  const [error, setError] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [undoLabel, setUndoLabel] = useState(null);
+  const loadedNames = useRef(new Map());
+  const labels = rows.filter((row) => !row.archived_at);
 
-  useEffect(() => {
-    load();
-  }, []);
-
-  async function load() {
-    const { data } = await supabase.from('meal_labels').select('*').is('archived_at', null).order('sort_order');
-    if (data) setLabels(data);
+  const applyLabels = useCallback(({ data }) => {
+    if (!data) return;
+    loadedNames.current = new Map(data.map((row) => [row.id, row.name]));
+    setRows(data);
     // The Today page renders its per-label sections without remounting when this modal changes something.
     window.dispatchEvent(new Event('labels-changed'));
-  }
+  }, []);
+
+  const load = async () => applyLabels(await readLabels());
+  useEffect(() => {
+    let active = true;
+    readLabels().then(result => { if (active) applyLabels(result); });
+    return () => { active = false; };
+  }, [applyLabels]);
 
   async function addLabel(e) {
     e.preventDefault();
     const nm = name.trim();
-    if (!nm) return;
+    if (!nm || adding) return;
+    setError('');
+    const existing = rows.find((label) => label.name === nm);
+    if (existing && !existing.archived_at) { setError(t('Ya existe una etiqueta con ese nombre.')); return; }
     const maxOrder = labels.reduce((m, l) => Math.max(m, l.sort_order ?? 0), 0);
-    const { error } = await supabase.from('meal_labels').insert({ name: nm, sort_order: maxOrder + 1 });
-    // 23505 = collision on the unique (owner, name) constraint with an ARCHIVED label
-    // (live ones are already in the list). Reviving it instead of creating another row
-    // returns its historical entries to this section, which is where they came from.
-    // RLS scopes the eq('name').
-    if (error?.code === '23505') {
-      await supabase.from('meal_labels').update({ archived_at: null, sort_order: maxOrder + 1 }).eq('name', nm);
-    }
-    setName('');
-    load();
+    setAdding(true);
+    try {
+      // Restoring the archived row keeps the ID that historical entries use.
+      const { error } = existing
+        ? await supabase.from('meal_labels').update({ archived_at: null, sort_order: maxOrder + 1 }).eq('id', existing.id)
+        : await supabase.from('meal_labels').insert({ name: nm, sort_order: maxOrder + 1 });
+      if (error) { setError(t('No se pudo guardar.')); return; }
+      setName('');
+      await load();
+    } finally { setAdding(false); }
   }
 
   async function rename(id, newName) {
-    await supabase.from('meal_labels').update({ name: newName }).eq('id', id);
+    const previous = loadedNames.current.get(id);
+    if (!newName.trim()) {
+      setRows((current) => current.map((row) => row.id === id ? { ...row, name: previous } : row));
+      return;
+    }
+    if (newName === previous) return;
+    const { error } = await supabase.from('meal_labels').update({ name: newName.trim() }).eq('id', id);
+    if (error) { setError(t('No se pudo guardar.')); return; }
+    setError('');
     load();
   }
 
@@ -50,7 +71,7 @@ export default function LabelsModal({ onClose }) {
   // routes any id absent from labels there) — same visible effect, reversible.
   async function archive(id) {
     const { error } = await supabase.from('meal_labels').update({ archived_at: new Date().toISOString() }).eq('id', id);
-    if (error) return;
+    if (error) { setError(t('No se pudo guardar.')); return; }
     load();
     setUndoLabel((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
@@ -61,17 +82,19 @@ export default function LabelsModal({ onClose }) {
 
   async function undoArchive() {
     if (!undoLabel) return;
-    clearTimeout(undoLabel.timer);
-    const { id } = undoLabel;
+    const { id, timer } = undoLabel;
+    const { error } = await supabase.from('meal_labels').update({ archived_at: null }).eq('id', id);
+    if (error) { setError(t('No se pudo deshacer.')); return; }
+    clearTimeout(timer);
     setUndoLabel(null);
-    await supabase.from('meal_labels').update({ archived_at: null }).eq('id', id);
     load();
   }
 
   async function move(index, dir) {
     const updates = reorderLabels(labels, index, dir);
     if (updates.length === 0) return;
-    await Promise.all(updates.map((u) => supabase.from('meal_labels').update({ sort_order: u.sort_order }).eq('id', u.id)));
+    const results = await Promise.all(updates.map((u) => supabase.from('meal_labels').update({ sort_order: u.sort_order }).eq('id', u.id)));
+    if (results.some(({ error }) => error)) setError(t('No se pudo guardar.'));
     load();
   }
 
@@ -94,12 +117,14 @@ export default function LabelsModal({ onClose }) {
           />
           <button
             type="submit"
-            className="min-h-[44px] px-4 rounded-xl bg-accent-deep text-on-accent font-medium press"
+            disabled={adding}
+            className="min-h-[44px] px-4 rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-60"
           >
             {t('Añadir')}
           </button>
         </form>
 
+        {error && <p role="alert" className="text-sm text-danger">{error}</p>}
         {labels.length === 0 && <p className="text-text-2 text-center py-4">{t('Sin etiquetas aún')}</p>}
 
         <div className="flex flex-col gap-2">
@@ -107,7 +132,7 @@ export default function LabelsModal({ onClose }) {
             <div key={l.id} className="flex items-center gap-2 rounded-xl bg-surface-2 border border-border px-3 py-2">
               <input
                 value={l.name}
-                onChange={(e) => setLabels((ls) => ls.map((x) => (x.id === l.id ? { ...x, name: e.target.value } : x)))}
+                onChange={(e) => setRows((ls) => ls.map((x) => (x.id === l.id ? { ...x, name: e.target.value } : x)))}
                 onBlur={(e) => rename(l.id, e.target.value)}
                 className="flex-1 bg-transparent text-text focus:outline-none"
               />

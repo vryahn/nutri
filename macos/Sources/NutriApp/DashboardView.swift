@@ -537,6 +537,8 @@ struct DashboardView: View {
     @FocusState private var rangeNameFocused: Bool
     @State private var rangeSaved = UUID()
     @State private var ranges: [SavedDashboardRange] = []
+    @State private var rangeWriting = false
+    @State private var rangeWrites = 0
     @State private var activeRange: UUID?
     @State private var editingRange: UUID?
     @State private var targets: [Record] = []
@@ -683,6 +685,7 @@ struct DashboardView: View {
             } catch {
                 if !Task.isCancelled { store.report(error) }
             }
+            await loadSyncedRanges()
         }
         .task(id: request) {
             await reload(period)
@@ -703,6 +706,11 @@ struct DashboardView: View {
             #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: .nutriTargetsChanged)) { _ in refreshKey = UUID() }
+        .onChange(of: store.prefs["dashboard_ranges"]) { _, value in
+            if !rangeWriting, UserDefaults.standard.bool(forKey: rangeStorageKey + ".synced"), let value {
+                keepRanges(decodedRanges(value))
+            }
+        }
         .onChange(of: request) { _, _ in exportNotice = "" }
         .preference(key: NutriPresentedModalKey.self, value: presentedModal)
         .preference(key: NutriModalVisibleKey.self, value: presentedModal != nil)
@@ -1539,18 +1547,22 @@ struct DashboardView: View {
     }
 
     private func saveRange() {
-        guard let manualWindow else { return }
-        rangeNameFocused = false
-        if !rollingEnd { customEnd = manualWindow.upperBound }
+        guard let manualWindow, !rangeWriting else { return }
         let item = SavedDashboardRange(id: editingRange ?? UUID(), name: cleanText(rangeName),
                                        start: manualWindow.lowerBound, end: rollingEnd ? nil : manualWindow.upperBound)
-        if let index = ranges.firstIndex(where: { $0.id == item.id }) { ranges[index] = item }
-        else { ranges.append(item) }
-        activeRange = item.id
-        savedRangeID = item.id.uuidString
-        editingRange = nil
-        persistRanges()
-        rangeSaved = UUID()
+        var next = ranges
+        if let index = next.firstIndex(where: { $0.id == item.id }) { next[index] = item }
+        else { next.append(item) }
+        Task {
+            do { try await persistRanges(next) }
+            catch { store.report(error, as: "No se pudo guardar."); return }
+            rangeNameFocused = false
+            if let end = item.end { customEnd = end }
+            activeRange = item.id
+            savedRangeID = item.id.uuidString
+            editingRange = nil
+            rangeSaved = UUID()
+        }
     }
 
     private func applyRange(_ range: SavedDashboardRange) {
@@ -1567,27 +1579,73 @@ struct DashboardView: View {
     }
 
     private func removeRange(_ id: UUID) {
-        guard let index = ranges.firstIndex(where: { $0.id == id }) else { return }
-        let row = ranges.remove(at: index)
-        let wasActive = activeRange == id
-        if wasActive {
-            activeRange = nil
-            editingRange = nil
-            savedRangeID = ""
-            rangeName = ""
-            rollingEnd = false
-        }
-        persistRanges()
-        store.undo(store.tr("Rango borrado")) {
-            ranges.insert(row, at: min(index, ranges.count))
-            persistRanges()
-            if wasActive { applyRange(row) }
+        guard let index = ranges.firstIndex(where: { $0.id == id }), !rangeWriting else { return }
+        let row = ranges[index]
+        Task {
+            do { try await persistRanges(ranges.filter { $0.id != id }) }
+            catch { store.report(error, as: "No se pudo guardar."); return }
+            let wasActive = activeRange == id
+            if wasActive {
+                activeRange = nil
+                editingRange = nil
+                savedRangeID = ""
+                rangeName = ""
+                rollingEnd = false
+            }
+            store.undo(store.tr("Rango borrado")) {
+                var next = ranges
+                next.insert(row, at: min(index, next.count))
+                try await persistRanges(next)
+                if wasActive { applyRange(row) }
+            }
         }
     }
 
-    private func persistRanges() {
-        do { UserDefaults.standard.set(try JSONEncoder().encode(ranges), forKey: rangeStorageKey) }
+    private func decodedRanges(_ value: JSONValue?) -> [SavedDashboardRange] {
+        (value?.array ?? []).compactMap { value in
+            guard let row = value.object, let id = UUID(uuidString: row.text("id")), isoDate(row.text("start")) != nil else { return nil }
+            return SavedDashboardRange(id: id, name: row.text("name"), start: row.text("start"), end: row["end"]?.string)
+        }
+    }
+
+    private func keepRanges(_ next: [SavedDashboardRange]) {
+        ranges = next
+        do { UserDefaults.standard.set(try JSONEncoder().encode(next), forKey: rangeStorageKey) }
         catch { store.report(error) }
+    }
+
+    private func loadSyncedRanges() async {
+        let atStart = rangeWrites
+        guard let rows = try? await store.read("prefs", ["select": "data"]), !Task.isCancelled,
+              !rangeWriting, rangeWrites == atStart else { return }
+        let prefs = rows.first?.object("data") ?? [:]
+        let remote = decodedRanges(prefs["dashboard_ranges"])
+        if UserDefaults.standard.bool(forKey: rangeStorageKey + ".synced") { keepRanges(remote); return }
+        let additions = ranges.filter { local in
+            !remote.contains { $0.id == local.id || ($0.name == local.name && $0.start == local.start && $0.end == local.end) }
+        }
+        do {
+            if additions.isEmpty {
+                keepRanges(remote)
+                UserDefaults.standard.set(true, forKey: rangeStorageKey + ".synced")
+            } else {
+                try await persistRanges(remote + additions)
+            }
+        } catch { store.report(error, as: "No se pudo guardar.") }
+    }
+
+    private func persistRanges(_ next: [SavedDashboardRange]) async throws {
+        guard !rangeWriting else { throw NutriError("Hay cambios pendientes de revisión.") }
+        rangeWriting = true
+        rangeWrites += 1
+        defer { rangeWriting = false }
+        let values: [JSONValue] = next.map { range in
+            .object(["id": .string(range.id.uuidString.lowercased()), "name": .string(range.name),
+                     "start": .string(range.start), "end": range.end.map(JSONValue.string) ?? .null])
+        }
+        try await store.patchPrefs(["dashboard_ranges": .array(values)])
+        keepRanges(next)
+        UserDefaults.standard.set(true, forKey: rangeStorageKey + ".synced")
     }
 
     private func saveCharts(_ rows: [Record]) async throws {

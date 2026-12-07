@@ -188,7 +188,7 @@ export default function Body({ userId }) {
     const start = addDaysISO(todayISO(), -(HISTORY_DAYS - 1));
     supabase
       .from('body_metrics')
-      .select('day, metrics')
+      .select('id, owner, day, metrics, note, photo_paths')
       .gte('day', start)
       .order('day')
       .then(({ data }) => setHistory(data || []));

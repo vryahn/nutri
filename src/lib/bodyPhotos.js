@@ -1,4 +1,5 @@
 import { supabase } from './supabase.js';
+import { configureOffline, directQuery } from './offline.js';
 
 const FIELDS = 'id, metrics, note, photo_paths';
 const STORE = 'operations';
@@ -7,8 +8,9 @@ let session = null;
 let snapshot = { owner: null, pending: [], syncing: false, storageError: false };
 const listeners = new Set();
 
-export function readBodyDay(owner, day) {
-  return supabase.from('body_metrics').select(FIELDS).eq('owner', owner).eq('day', day).maybeSingle();
+export function readBodyDay(owner, day, { direct = false } = {}) {
+  const query = supabase.from('body_metrics').select(FIELDS).eq('owner', owner).eq('day', day).maybeSingle();
+  return direct ? directQuery(query) : query;
 }
 
 export function matchBodyRow(query, owner, day, row, fields) {
@@ -66,7 +68,8 @@ export function subscribeBodyPhotos(listener) {
 
 export function setBodyPhotoOwner(owner) {
   if ((session?.owner ?? null) === owner) return;
-  session = owner ? { owner, running: null, again: false } : null;
+  clearTimeout(session?.timer);
+  session = owner ? { owner, running: null, again: false, retryWait: 1000 } : null;
   publish(session, { owner, pending: [], syncing: false, storageError: false });
   retryBodyPhotos();
 }
@@ -142,7 +145,7 @@ export async function confirmBodyPhotoStorage(op, checkActive) {
 async function changeReference(scope, { owner, day, path }, present) {
   for (let attempt = 0; attempt < 3; attempt++) {
     checkSession(scope);
-    const { data: row, error } = await readBodyDay(owner, day);
+    const { data: row, error } = await readBodyDay(owner, day, { direct: true });
     checkSession(scope);
     if (error) throw error;
     const previous = row?.photo_paths || [];
@@ -153,7 +156,7 @@ async function changeReference(scope, { owner, day, path }, present) {
     const query = !row ? table.insert({ owner, day, photo_paths: next }) : empty
       ? matchBodyRow(table.delete(), owner, day, row, ['metrics', 'note', 'photo_paths'])
       : matchBodyRow(table.update({ photo_paths: next }), owner, day, row, ['photo_paths']);
-    const written = await query.select('photo_paths');
+    const written = await directQuery(query.select('photo_paths'));
     checkSession(scope);
     if (written.error?.code === '23505' && !row) continue;
     if (written.error) throw written.error;
@@ -200,6 +203,7 @@ async function drain(scope) {
 export function retryBodyPhotos(afterRunning = true) {
   const scope = session;
   if (!scope) return;
+  clearTimeout(scope.timer);
   if (scope.running) {
     if (afterRunning) scope.again = true;
     return scope.running;
@@ -211,6 +215,10 @@ export function retryBodyPhotos(afterRunning = true) {
     : run()
   ).catch(() => publish(scope, { storageError: true })).finally(() => {
     scope.running = null;
+    if (scope === session && snapshot.pending.length > 0 && navigator.onLine !== false && !scope.again) {
+      scope.timer = setTimeout(retryBodyPhotos, scope.retryWait);
+      scope.retryWait = Math.min(scope.retryWait * 2, 30000);
+    }
     if (scope === session && scope.again) {
       scope.again = false;
       retryBodyPhotos();
@@ -225,3 +233,17 @@ if (typeof window !== 'undefined') {
     if (document.visibilityState === 'visible') retryBodyPhotos();
   });
 }
+
+configureOffline({
+  async prepare(op, checkActive) {
+    const { path, blob } = op.attachment;
+    if (!path || !blob) return;
+    if (!path.startsWith(`${op.owner}/avatar/`)) throw new Error('Invalid avatar path');
+    await confirmBodyPhotoStorage({ kind: 'add', path, blob }, checkActive);
+  },
+  async complete(op, checkActive) {
+    const activePath = op.mutation.p_body.patch.profile.avatar_path;
+    const paths = (op.attachment.obsolete || []).filter(path => path?.startsWith(`${op.owner}/avatar/`) && path !== activePath);
+    for (const path of paths) await confirmBodyPhotoStorage({ kind: 'delete', path }, checkActive);
+  },
+});

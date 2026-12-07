@@ -451,7 +451,7 @@ struct SettingsView: View {
     }
 
     private func saveProfile() async throws {
-        guard let owner = store.owner else { throw CancellationError() }
+        guard store.owner != nil else { throw CancellationError() }
         var next = profile.filter { $0.value != .null && $0.value.string != "" }
         if let height = next["height_cm"]?.string {
             guard let value = decimal(height), value > 0 else { throw NutriError("Altura inválida.") }
@@ -459,27 +459,11 @@ struct SettingsView: View {
         }
         if let birth = next["dob"]?.string, Day.date(birth) == nil { throw NutriError("Fecha de nacimiento inválida.") }
         let previous = profile.text("avatar_path")
-        var uploaded: String?
-        if let avatarData {
-            let path = owner + "/avatar/" + UUID().uuidString.lowercased() + ".jpg"
-            _ = try await store.storage("POST", "object/body-photos/" + path, body: avatarData, contentType: "image/jpeg")
-            next["avatar_path"] = .string(path)
-            uploaded = path
-        }
         if removeAvatar { next.removeValue(forKey: "avatar_path") }
-        do { try await store.patchPrefs(["profile": .object(next)]) }
-        catch {
-            if let uploaded, (error as? NutriError)?.permanentWriteFailure == true { try? await deleteAvatar(uploaded) }
-            throw error
-        }
+        try await store.patchProfile(next, jpeg: avatarData, previous: previous)
         close()
-        if !previous.isEmpty, previous != next.text("avatar_path") { try await deleteAvatar(previous) }
     }
 
-    private func deleteAvatar(_ path: String) async throws {
-        let body = try JSONEncoder().encode(["prefixes": [path]])
-        _ = try await store.storage("DELETE", "object/body-photos", body: body, contentType: "application/json")
-    }
 }
 
 private struct ProfileCropper: View {

@@ -171,6 +171,7 @@ struct RootView: View {
     @State private var module: Module
     @State private var settings: AccountSheet?
     @State private var confirmExit = false
+    @State private var showSyncProblems = false
     @State private var menu: Popup?
     @State private var moduleModalVisible = false
     @State private var actions: [NutriSectionAction] = []
@@ -224,6 +225,7 @@ struct RootView: View {
         .background { palette.bg.ignoresSafeArea() }
         .nutriKeyboardDismissal(store.tr("Listo"), isActive: showsRootPresentation)
         .nutriErrorAlert(store, isActive: showsRootPresentation)
+        .sheet(isPresented: $showSyncProblems) { syncProblemsSheet }
         .confirmationDialog(store.tr("Hay cambios pendientes de sincronizar"), isPresented: $confirmExit, titleVisibility: .visible) {
             Button(store.tr("Cerrar sesión"), role: .destructive, action: finishSignOut)
             Button(store.tr("Cancelar"), role: .cancel) {}
@@ -324,7 +326,7 @@ struct RootView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 0) {
-                        if store.offline || store.pending > 0 { syncStatus }
+                        if store.offline || store.pending > 0 || store.queueUnavailable || !store.bodyPhotoOperations.isEmpty { syncStatus }
                         if !sectionActions.isEmpty {
                             Button { toggleMenu(.more) } label: {
                                 Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
@@ -600,23 +602,64 @@ struct RootView: View {
 
     private var syncStatus: some View {
         Group {
-            if store.offline || store.pending > 0 {
-                let state = store.tr(store.offline ? "Sin conexión" : "Sincronizando")
-                let count = store.pending > 0 ? " · \(store.pending) \(store.tr("pendientes"))" : ""
-                let retry = store.tr("Reintentar")
-                let help = "\(state)\(count) · \(retry)"
-                Button { store.flush(resetBackoff: true) } label: {
-                    NutriIcon(store.offline ? "cloud-off" : "loader-circle", size: 16)
-                        .foregroundStyle(palette.text2)
+            let count = store.pending + store.bodyPhotoOperations.count
+            let needsReview = store.queueUnavailable || !store.syncProblems.isEmpty
+            if store.offline || count > 0 || needsReview {
+                let state = store.tr(needsReview ? "Revisar cambios" : store.offline ? "Sin conexión" : "Sincronizando")
+                let pending = count > 0 ? " · \(count) \(store.tr("pendientes"))" : ""
+                let help = state + pending
+                Button {
+                    if needsReview { showSyncProblems = true }
+                    else { store.resume() }
+                } label: {
+                    NutriIcon(needsReview ? "triangle-alert" : store.offline ? "cloud-off" : "loader-circle", size: 16)
+                        .foregroundStyle(needsReview ? palette.warn : palette.text2)
                         .frame(width: nutriTouchSize(28), height: nutriTouchSize(28))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(help)
+                .accessibilityHint(store.tr(needsReview ? "Ver los cambios guardados en este dispositivo" : "Reintentar"))
                 .help(help)
             }
         }
         .frame(width: nutriTouchSize(28), height: nutriTouchSize(28))
+    }
+
+    private var syncProblemsSheet: some View {
+        NutriSheet(store.tr("Revisar cambios"), close: { showSyncProblems = false }, showsFooter: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                if store.queueUnavailable { Text(store.tr("No se pudo abrir la cola de cambios de esta cuenta.")) }
+                ForEach(store.syncProblems) { operation in
+                    DisclosureGroup {
+                        let encoder = JSONEncoder()
+                        let data = try? encoder.encode(operation.body ?? .object(operation.filter.mapValues(JSONValue.string)))
+                        Text(data.map { String(decoding: $0, as: UTF8.self) } ?? "")
+                            .font(.nutriMono(12)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(store.tr(syncResource(operation))).font(.nutriSans(14))
+                            Text(operation.failure ?? "").font(.nutriSans(12)).foregroundStyle(palette.text2)
+                        }
+                    }
+                }
+            }.frame(maxWidth: 480, alignment: .leading)
+        } footer: { EmptyView() }
+    }
+
+    private func syncResource(_ operation: RecordMutation) -> String {
+        let resource = operation.resource
+        if resource.contains("recipe") { return "Recetas" }
+        if resource.contains("target") { return "Objetivos" }
+        if resource.contains("entry") || resource == "entries" { return "Hoy" }
+        switch resource {
+        case "foods": return "Alimentos"
+        case "meal_labels": return "Etiquetas"
+        case "body_metrics": return "Medidas"
+        case "merge_prefs": return "Configuración"
+        default: return resource
+        }
     }
 
     @ViewBuilder
@@ -769,7 +812,7 @@ struct RootView: View {
 
     private func signOut() {
         menu = nil
-        if store.pending > 0 || !store.bodyPhotoOperations.isEmpty { confirmExit = true }
+        if store.pending > 0 || store.queueUnavailable || !store.bodyPhotoOperations.isEmpty { confirmExit = true }
         else { finishSignOut() }
     }
 

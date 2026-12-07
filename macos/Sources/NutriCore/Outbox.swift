@@ -228,6 +228,45 @@ public struct AccountCache {
         }
     }
 
+    public func find(_ table: String, matching query: [String: String]) -> [Record] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
+        return urls.flatMap { url -> [Record] in
+            guard let data = try? Data(contentsOf: url), let item = try? JSONDecoder().decode(Item.self, from: data),
+                  Self.parts(item.key)?.0 == table else { return [] }
+            return item.rows.filter { RecordChange.matches($0, query) }
+        }
+    }
+
+    public func apply(_ changes: [RecordChange]) throws {
+        guard !changes.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return }
+        let tables = Set(changes.map(\.table))
+        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            guard let data = try? Data(contentsOf: url), let item = try? JSONDecoder().decode(Item.self, from: data),
+                  let (table, query) = Self.parts(item.key), tables.contains(table) else { continue }
+            let rows = RecordChange.apply(changes, item.rows, table: table, query: query)
+            if rows != item.rows { try write(item.key, rows) }
+        }
+    }
+
+    private static func parts(_ key: String) -> (String, [String: String])? {
+        guard let separator = key.firstIndex(of: "|") else { return (key, [:]) }
+        var source = key[separator...]
+        func readPart() -> String? {
+            guard let colon = source.firstIndex(of: ":"), let size = Int(source[..<colon]), size >= 0 else { return nil }
+            source.removeFirst(source.distance(from: source.startIndex, to: colon) + 1)
+            guard let end = source.index(source.startIndex, offsetBy: size, limitedBy: source.endIndex) else { return nil }
+            let part = String(source[..<end])
+            source = source[end...]
+            return part
+        }
+        var query: [String: String] = [:]
+        while !source.isEmpty {
+            guard source.removeFirst() == "|", let field = readPart(), let value = readPart() else { return nil }
+            query[field] = value
+        }
+        return (String(key[..<separator]), query)
+    }
+
     public func clear() throws {
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
     }

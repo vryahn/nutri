@@ -8,6 +8,8 @@ Entra con la misma cuenta para consultar los datos sincronizados desde la web, M
 
 En iPhone, **Hoy**, **Alimentos**, **Recetas** y **Objetivos** tienen pestañas propias. Dentro de **Progreso**, elige **Dashboard** o **Medidas**. En iPhone y web móvil, la barra inferior mantiene todas sus pestañas y el **+** de la sección activa mientras te desplazas.
 
+Con una sesión abierta, Nutri guarda tus cambios en el dispositivo y los sincroniza al recuperar la conexión. Puedes cerrar la app mientras haya pendientes. Los editores de registros existentes requieren los datos que descargaste antes de perder la red. Consulta el estado de sincronización si otro dispositivo aún muestra la versión anterior. Los rangos guardados de Dashboard se sincronizan como preferencia de tu cuenta. [Web y PWA](WEB.md) · [macOS y iPhone](NATIVO.md)
+
 El **+** abre **Añadir registro**, **Nuevo alimento**, **Nueva receta**, **Programar fase** o **Nueva gráfica**, según la sección. En **Medidas**, lleva al campo de peso de la fecha visible. En escritorio, busca la acción contextual en la barra lateral. En una ventana estrecha de Mac, aparece en el encabezado.
 
 En iPhone, toca la fecha en **Hoy** o **Medidas** para abrir el calendario en una hoja. Toca un día para seleccionarlo o desliza la hoja hacia abajo para conservar la fecha actual. **Nacimiento** en Perfil sigue el mismo gesto. Para pausar reglas en **Objetivos**, elige el día y toca **Listo**. En macOS, estos calendarios se abren junto al botón que los activó.

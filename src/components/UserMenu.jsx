@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { Monitor, Sun, Moon, User, Globe, SlidersHorizontal, Wand2, LogOut, Bot } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
+import { getOfflineAvatar, subscribeOffline } from '../lib/offline.js';
 import { useOutsideClose } from '../lib/useOutsideClose.js';
 import { MODES, getMode, setMode } from '../lib/theme.js';
 import { t, useLang, useProfile, displayName } from '../lib/i18n.js';
@@ -46,14 +47,38 @@ export default function UserMenu({ onSignOut, placement = 'bottom', className, s
     supabase.auth.getUser().then(({ data }) => setEmail(data.user?.email || ''));
   }, []);
 
-  // Signs the avatar photo (private bucket). Re-signed whenever the path changes.
+  // A saved avatar is visible from its durable local copy until Storage confirms it.
   useEffect(() => {
-    if (!profile.avatar_path) return;
+    const path = profile.avatar_path;
+    if (!path) return;
     let alive = true;
-    supabase.storage.from('body-photos').createSignedUrl(profile.avatar_path, 3600).then(({ data }) => {
-      if (alive) setSignedAvatar({ path: profile.avatar_path, url: data?.signedUrl || null });
-    });
-    return () => { alive = false; };
+    let preview = null;
+    function refresh(force = false) {
+      const blob = getOfflineAvatar(path);
+      if (blob) {
+        if (!preview) {
+          preview = URL.createObjectURL(blob);
+          setSignedAvatar({ path, url: preview });
+        }
+        return;
+      }
+      if (!preview && !force) return;
+      const previous = preview;
+      preview = null;
+      supabase.storage.from('body-photos').createSignedUrl(path, 3600).then(({ data }) => {
+        if (alive && !preview) setSignedAvatar({ path, url: data?.signedUrl || null });
+      }).finally(() => { if (previous) URL.revokeObjectURL(previous); });
+    }
+    const online = () => refresh(true);
+    const unsubscribe = subscribeOffline(() => refresh());
+    window.addEventListener('online', online);
+    refresh(true);
+    return () => {
+      alive = false;
+      unsubscribe();
+      window.removeEventListener('online', online);
+      if (preview) URL.revokeObjectURL(preview);
+    };
   }, [profile.avatar_path]);
 
   const openSheet = (which) => {

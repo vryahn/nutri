@@ -123,6 +123,8 @@ Cada caso tiene un ID estable, un resultado esperado, un entorno y un responsabl
 | Q-06\* | Editar el mismo día desde la web y desde el iPhone | Sin duplicados ni ediciones perdidas | SIM-PERSIST, LIVE-TEST | C |
 | Q-07\* | Red móvil: registrar con datos celulares, pasar de Wi-Fi a celular durante un drenaje y quedarse sin cobertura | La cola se drena sin duplicar. El indicador ⛅ es fiel en todo momento. | DEVICE | B |
 
+Para Q-01 a Q-06, repite con un alimento nuevo usado como ingrediente y registrado en Hoy, una receta editada dos veces, peso y nota en Medidas, una excepción de Objetivos, una etiqueta archivada y recuperada, el avatar y un rango guardado de Dashboard. Descarga primero los datos que requiere el editor. Cierra y reabre sin señal antes de reconectar. Comprueba el estado pendiente, la identidad de cada fila, el valor final en otro cliente y el orden de las dependencias. Para Q-06, guarda también una edición incompatible en otra sesión y comprueba que el intento obsoleto queda disponible para revisión y conserva sus datos locales.
+
 ### Alimentos
 
 | ID | Caso | Oráculo | Entorno | Resp. |

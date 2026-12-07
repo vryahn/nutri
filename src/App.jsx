@@ -1,12 +1,14 @@
 import ConfirmSheet from './components/ConfirmSheet.jsx';
-import { useEffect, useState, lazy, Suspense } from 'react';
+import { useEffect, useState, useSyncExternalStore, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, NavLink, useLocation, useMatch } from 'react-router-dom';
 import { CalendarDays, Apple, ChefHat, Target, BarChart3, Ruler, MoreHorizontal, Plus } from 'lucide-react';
 import { supabase, isDemo, isSeedingDemo } from './lib/supabase.js';
 import { getSessionCache, setCacheOwner } from './lib/cache.js';
 import { setCatalogOwner } from './lib/catalog.js';
-import { onOutbox, outboxOps, setOutboxOwner } from './lib/outbox.js';
-import { bodyPhotoState, setBodyPhotoOwner } from './lib/bodyPhotos.js';
+import { flushOutbox, onOutbox, outboxOps, setOutboxOwner } from './lib/outbox.js';
+import { bodyPhotoState, setBodyPhotoOwner, subscribeBodyPhotos } from './lib/bodyPhotos.js';
+import { offlineState, resolveOfflineOperation, retryOffline, subscribeOffline } from './lib/offline.js';
+import Sheet from './components/Sheet.jsx';
 import { SectionAddContext, subscribeSectionMenu } from './lib/sectionMenu.js';
 import { useOutsideClose } from './lib/useOutsideClose.js';
 import { watchSystem } from './lib/theme.js';
@@ -215,10 +217,44 @@ function MobileNavigation({ tab, onAdd }) {
   );
 }
 
+function downloadQueuedOperation(op) {
+  const data = { operation: op.mutation, error: op.error };
+  const attachment = op.attachment?.blob;
+  const blob = attachment ?? new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = attachment ? 'nutri-avatar.jpg' : `nutri-cambio-${op.id}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function queuedOperationLabel({ mutation, localResult }) {
+  const body = Array.isArray(mutation.p_body) ? mutation.p_body[0] : mutation.p_body;
+  const labels = {
+    foods: 'Alimentos', entries: 'Hoy', recipes: 'Recetas', body_metrics: 'Medidas', meal_labels: 'Etiquetas',
+    merge_prefs: 'Preferencias', targets: 'Objetivos',
+  };
+  const key = mutation.p_resource.includes('target') ? 'targets' : mutation.p_resource.includes('recipe') ? 'recipes' : mutation.p_resource;
+  const name = body?.name || body?.day || body?.p_name || body?.p_row?.day || body?.p_valid_from || body?.p_new_valid_from || localResult?.recipe?.name;
+  const label = t(labels[key] || 'Cambio');
+  return name ? `${label} · ${name}` : label;
+}
+
 function Layout({ children }) {
   useLang();
   const [entryConflict, setEntryConflict] = useState(false);
   useEffect(() => onOutbox(({ conflicted }) => { if (conflicted) setEntryConflict(true); }), []);
+  const queue = useSyncExternalStore(subscribeOffline, offlineState);
+  const photos = useSyncExternalStore(subscribeBodyPhotos, bodyPhotoState);
+  const journal = useSyncExternalStore(onOutbox, outboxOps);
+  const [reviewSync, setReviewSync] = useState(false);
+  const [discard, setDiscard] = useState(null);
+  const owner = getSessionCache().owner;
+  const pending = queue.pending.length + photos.pending.length + journal.filter(op => op.owner === owner).length;
+  useEffect(() => subscribeOffline(change => {
+    if (change?.type === 'confirmed' || change?.type === 'discarded') void flushOutbox();
+  }), []);
   const [menuActions, setMenuActions] = useState([]);
   const [confirmExit, setConfirmExit] = useState(false);
   const [exitError, setExitError] = useState(false);
@@ -231,8 +267,7 @@ function Layout({ children }) {
     } catch { setExitError(true); }
   }
   function requestExit() {
-    const owner = getSessionCache().owner;
-    if (outboxOps().some(op => op.owner === owner) || bodyPhotoState().pending.length) setConfirmExit(true);
+    if (pending || queue.blocked.length) setConfirmExit(true);
     else void exit();
   }
   const [sectionAdd, setSectionAdd] = useState(null);
@@ -281,6 +316,28 @@ function Layout({ children }) {
             <UserMenu onSignOut={requestExit} placement="bottom" className="w-11 h-11 grid place-items-center rounded-full press" />
           </div>
         </header>
+
+        {(pending > 0 || queue.blocked.length > 0 || queue.storageError) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 text-xs bg-surface-2 border-b border-border" role="status">
+            <span>{queue.storageError ? t('No se pudo actualizar la cola local. La sincronización se reintentará.') : pending > 0
+              ? t('%n cambios pendientes de sincronizar').replace('%n', pending) : t('Hay cambios que requieren revisión.')}</span>
+            {queue.blocked.length > 0 ? <button type="button" className="min-h-[44px] text-accent underline press" onClick={() => setReviewSync(true)}>{t('Revisar cambios')}</button>
+              : <button type="button" className="min-h-[44px] text-accent underline press" onClick={() => { retryOffline(); void flushOutbox(); }}>{t('Reintentar')}</button>}
+          </div>
+        )}
+        {reviewSync && <Sheet title={t('Cambios pendientes de revisión')} onClose={() => setReviewSync(false)}>
+          {queue.blocked.map(op => <div key={op.id} className="rounded-xl border border-border p-3 flex flex-col gap-2">
+            <p className="text-sm text-text">{queuedOperationLabel(op)}</p>
+            <p className="text-xs text-text-2">{t(op.error.code === 'PT409' ? 'El registro cambió en otra sesión. Revisa la versión actual antes de editarlo.' : 'El servidor no pudo aplicar este cambio. Sigue guardado en este dispositivo.')}</p>
+            <div className="flex flex-wrap gap-x-3">
+              <button type="button" onClick={() => downloadQueuedOperation(op)} className="min-h-[44px] text-accent press">{t('Descargar borrador')}</button>
+              <button type="button" onClick={() => { void resolveOfflineOperation(op.id, true); }} className="min-h-[44px] text-accent press">{t('Reintentar')}</button>
+              <button type="button" onClick={() => setDiscard(op.id)} className="min-h-[44px] text-danger press">{t('Descartar cambio')}</button>
+            </div>
+          </div>)}
+        </Sheet>}
+        {discard && <ConfirmSheet title={t('¿Descartar este cambio?')} confirmLabel={t('Descartar cambio')}
+          onClose={() => setDiscard(null)} onConfirm={async () => { await resolveOfflineOperation(discard, false); setDiscard(null); }} />}
 
         <main className="flex-1 overflow-x-clip pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-8 md:pt-6">
           <SectionAddContext.Provider value={setSectionAdd}>

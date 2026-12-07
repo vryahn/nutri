@@ -22,11 +22,12 @@ struct NutriChecks {
                 try checkSQLBoundaries()
                 try checkCSV()
                 try checkOutbox()
+                try checkRecordOutbox()
                 try await checkBodyPhotos()
                 try checkPrompts()
                 try await checkSessionExpiry()
                 try await checkTransport(useKeychain: CommandLine.arguments.contains("--keychain"))
-                print("NutriChecks: \(checked) web comparisons, SQL edges, CSV, entry and photo recovery/isolation, auth and REST passed.")
+                print("NutriChecks: \(checked) web comparisons, SQL edges, CSV, entry, record and photo recovery/isolation, auth and REST passed.")
             }
         } catch let CheckError.failure(message) {
             FileHandle.standardError.write(Data(("NutriChecks: " + message + "\n").utf8))
@@ -448,6 +449,61 @@ struct NutriChecks {
         for status in [401, 403, 408, 429, 503] {
             try require(!NutriError("transient", status: status, code: nil).permanentWriteFailure, "HTTP \(status) sin código es transitorio")
         }
+    }
+
+    private static func checkRecordOutbox() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = UUID().uuidString.lowercased(), other = UUID().uuidString.lowercased()
+        let id = UUID().uuidString.lowercased()
+        let now = "2026-12-07T12:00:00Z"
+        let original: Record = ["id": .string(id), "owner": .string(owner), "name": .string("Cena|A:B"), "archived_at": .null]
+        var archived = original
+        archived["archived_at"] = .string(now)
+        let change = RecordChange("meal_labels", before: original, after: archived)
+        let active = ["archived_at": "is.null", "order": "name.asc"]
+        let unusualFilter = ["name": "eq.Cena|A:B", "select": "id,name,archived_at"]
+        try require(RecordChange.apply([change], [original], table: "meal_labels", query: active).isEmpty,
+                    "archived label should leave active query")
+        let revive = RecordChange("meal_labels", before: archived, after: original)
+        try require(RecordChange.apply([revive], [], table: "meal_labels", query: active) == [original],
+                    "revival retains the original ID")
+        let cache = try AccountCache(root: root, owner: owner)
+        try cache.write(AccountCache.key("meal_labels", active), [original])
+        try cache.write(AccountCache.key("meal_labels", unusualFilter), [original.filter { $0.key != "owner" }])
+        try cache.apply([change])
+        try require(cache.read(AccountCache.key("meal_labels", active)) == [], "confirmed archive patches existing active snapshot")
+        try require(cache.read(AccountCache.key("meal_labels", unusualFilter))?.first?["archived_at"] == .string(now),
+                    "query key decoding preserves separators inside filter values")
+        let prefs: Record = ["data": .object(["units": .string("metric")])]
+        let patch = RecordChange("prefs", keys: ["owner"], before: ["owner": .string(owner)], after: ["owner": .string(owner), "data": .object(["units": .string("us")])])
+        let projected = RecordChange.apply([patch], [prefs], table: "prefs", query: ["select": "data"])
+        try require(projected.count == 1 && projected.first?.object("data").text("units") == "us", "optimistic preference replaces the owner’s single projected row")
+
+        var queue = try RecordOutbox(directory: root, owner: owner)
+        let pending = RecordMutation(owner: owner, kind: .update, resource: "meal_labels", body: .object(["archived_at": .string(now)]),
+                                     filter: ["id": "eq." + id], expected: ["archived_at": .null], changes: [change])
+        try queue.save(pending)
+        let firstRestart = try RecordOutbox(directory: root, owner: owner)
+        try require(firstRestart.operations.first?.request == pending.request, "operation UUID, request, and expected values survive restart")
+        let isolated = try RecordOutbox(directory: root, owner: other)
+        try require(isolated.operations.isEmpty, "account switch sees no queued changes from another owner")
+        var rejection = pending
+        rejection.attempted = true
+        rejection.failure = "Concurrent edit"
+        try queue.save(rejection)
+        let afterRejection = try RecordOutbox(directory: root, owner: owner)
+        try require(afterRejection.operations.first?.failure == rejection.failure && afterRejection.operations.first?.body == pending.body,
+                    "conflicting payload remains available after restart")
+
+        let path = root.appendingPathComponent(owner, isDirectory: true).appendingPathComponent("records-outbox.json")
+        try Data("broken".utf8).write(to: path, options: .atomic)
+        do {
+            _ = try RecordOutbox(directory: root, owner: owner)
+            throw CheckError.failure("corrupt queue must fail closed")
+        } catch is DecodingError {}
+        let corrupt = try Data(contentsOf: path)
+        try require(corrupt == Data("broken".utf8), "failure leaves original queue bytes available for recovery")
     }
 
     @MainActor

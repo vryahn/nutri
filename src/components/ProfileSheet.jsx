@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { getSessionCache } from '../lib/cache.js';
-import { confirmBodyPhotoStorage } from '../lib/bodyPhotos.js';
+import { queueAvatarMutation } from '../lib/offline.js';
 import { Camera, Trash2, ZoomIn, KeyRound } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
 import { loadImage } from '../lib/ai.js';
@@ -118,8 +118,6 @@ export default function ProfileSheet({ avatarUrl, onClose }) {
   const [error, setError] = useState('');
   const [cropImg, setCropImg] = useState(null);
   const [showPwd, setShowPwd] = useState(false);
-  const attemptedUploads = useRef(new Set());
-  const confirmedUpload = useRef(null);
   const localUrl = pendingPhoto?.url || (form.avatar_path ? avatarUrl : null);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
@@ -156,54 +154,27 @@ export default function ProfileSheet({ avatarUrl, onClose }) {
     set('avatar_path', null);
   }
 
-  async function removeUnused(paths, keep) {
-    const obsolete = [...paths].filter(path => path !== keep && path?.startsWith(`${session.owner}/avatar/`));
-    if (obsolete.length && getSessionCache() === session) await supabase.storage.from('body-photos').remove(obsolete);
-  }
-  async function close() {
-    if (saving) return;
-    if (!attemptedUploads.current.size || getSessionCache() !== session) return onClose();
-    setSaving(true);
-    try {
-      // A failed response may have followed a successful profile write.
-      const { data, error } = await supabase.from('prefs').select('data').maybeSingle();
-      if (!error && getSessionCache() === session) {
-        const saved = data?.data?.profile;
-        const paths = [...attemptedUploads.current];
-        if (attemptedUploads.current.has(saved?.avatar_path)) {
-          setProfile(saved, { persist: false });
-          paths.push(originalAvatar);
-        }
-        await removeUnused(paths, saved?.avatar_path);
-      }
-    } finally {
-      onClose();
-    }
-  }
   async function save() {
     if (saving) return;
     setSaving(true);
     setError('');
     try {
       checkSession();
-      if (pendingPhoto && confirmedUpload.current !== pendingPhoto.path) {
-        attemptedUploads.current.add(pendingPhoto.path);
-        await confirmBodyPhotoStorage({ kind: 'add', path: pendingPhoto.path, blob: pendingPhoto.blob }, checkSession);
-        confirmedUpload.current = pendingPhoto.path;
-      }
-      checkSession();
       const clean = Object.fromEntries(Object.entries(form).filter(([, value]) => value !== '' && value != null));
-      const { error } = await supabase.rpc('merge_prefs', { patch: { profile: clean } });
-      if (error) {
-        checkSession();
-        const { data, error: readError } = await supabase.from('prefs').select('data').maybeSingle();
-        const saved = data?.data?.profile;
-        if (readError || !saved || Object.keys(saved).length !== Object.keys(clean).length ||
-          !Object.entries(clean).every(([key, value]) => saved[key] === value)) throw error;
-      }
+      const attachment = {
+        path: pendingPhoto?.path ?? null,
+        blob: pendingPhoto?.blob ?? null,
+        obsolete: originalAvatar !== clean.avatar_path && originalAvatar?.startsWith(`${session.owner}/avatar/`) ? [originalAvatar] : [],
+      };
+      const { error } = attachment.path || attachment.obsolete.length
+        ? await queueAvatarMutation({
+          endpoint: import.meta.env.VITE_SUPABASE_URL, apiKey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+          profile: clean, attachment,
+        })
+        : await supabase.rpc('merge_prefs', { patch: { profile: clean } });
+      if (error) throw error;
       checkSession();
       setProfile(clean, { persist: false });
-      await removeUnused([originalAvatar, ...attemptedUploads.current], clean.avatar_path);
       onClose();
     } catch {
       setError(t('No se pudo guardar.'));
@@ -219,7 +190,7 @@ export default function ProfileSheet({ avatarUrl, onClose }) {
   );
 
   return (
-    <Sheet title={t('Perfil')} onClose={close} footer={footer}>
+    <Sheet title={t('Perfil')} onClose={() => { if (!saving) onClose(); }} footer={footer}>
       {error && <p role="alert" className="text-sm text-danger">{error}</p>}
       {cropImg ? (
         <Cropper img={cropImg} onCancel={() => setCropImg(null)} onDone={stagePhoto} />
@@ -236,7 +207,7 @@ export default function ProfileSheet({ avatarUrl, onClose }) {
             <div className="min-w-0">
               <p className="font-display font-semibold text-[15px]">{t('Foto de perfil')}</p>
               <p className="text-xs text-text-3 mt-0.5">{t('Se usa como avatar del menú.')}</p>
-              {localUrl && (
+              {form.avatar_path && (
                 <button onClick={removePhoto} className="mt-1.5 inline-flex items-center gap-1 text-xs text-danger press">
                   <Trash2 size={13} />{t('Quitar foto')}
                 </button>

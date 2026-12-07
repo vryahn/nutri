@@ -1007,7 +1007,7 @@ struct BodyView: View {
     }
 
     private func latestRecord(day key: String, owner: String) async throws -> Record? {
-        let result = try await store.read("body_metrics", ["day": "eq.\(key)"], allowCached: false)
+        let result = try await store.read("body_metrics", ["day": "eq.\(key)"])
         guard store.owner == owner, !Task.isCancelled else { throw CancellationError() }
         return result.first
     }

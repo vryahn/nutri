@@ -6,6 +6,19 @@ import { subscribeBands, getActiveBands, setActiveBands } from './domain.js';
 // Spanish (it never breaks, never renders "undefined"). Interpolation: the key
 // carries the literal %n / %s marker and the caller performs .replace() after t().
 const EN = {
+  "%n cambios pendientes de sincronizar": "%n changes waiting to sync",
+  "Hay cambios que requieren revisión.": "Some changes need review.",
+  "Revisar cambios": "Review changes",
+  "Cambios pendientes de revisión": "Changes to review",
+  "El registro cambió en otra sesión. Revisa la versión actual antes de editarlo.": "This record changed in another session. Review the current version before editing.",
+  "El servidor no pudo aplicar este cambio. Sigue guardado en este dispositivo.": "The server could not apply this change. It is still saved on this device.",
+  "Descargar borrador": "Download draft",
+  "Descartar cambio": "Discard change",
+  "¿Descartar este cambio?": "Discard this change?",
+  "Abre esta receta con conexión para descargar su versión actual.": "Open this recipe while online to download its current version.",
+  "Abre el día de origen con conexión antes de copiarlo.": "Open the source day while online before copying it.",
+  "Descarga el catálogo con conexión antes de usar esta plantilla.": "Download the catalog while online before using this meal template.",
+  "Abre los datos con conexión antes de editar sin conexión.": "Open these records while online before editing them offline.",
   'AAAA-MM-DD': 'YYYY-MM-DD',
   'Busca el alimento en Alimentos, abre su ficha y revisa el sodio en la etiqueta o fuente original. Si no figura, deja el campo vacío.': 'Find the food in Foods, open its details, and check sodium on the label or original source. If it is not listed, leave the field blank.',
   'Abre la ficha en Alimentos y revisa la etiqueta o la fuente original. Si el dato no figura, deja el campo vacío.': 'Open the food in Foods and check the label or original source. If the value is not listed, leave it blank.',

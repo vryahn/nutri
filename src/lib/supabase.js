@@ -1,10 +1,11 @@
 import { createClient } from '@supabase/supabase-js';
 import { syncDemoTheme } from './theme.js';
+import { offlineFetch, setOfflineSession } from './offline.js';
 
 export const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
   import.meta.env.VITE_SUPABASE_ANON_KEY,
-  { db: { schema: 'nutri' } }
+  { db: { schema: 'nutri' }, global: { fetch: offlineFetch } }
 );
 
 // Modo demo (anonymous sign-in): bandera SÍNCRONA para que cualquier módulo la
@@ -24,6 +25,7 @@ export const setSeedingDemo = (v) => { seeding = v; };
 
 if (typeof window !== 'undefined') {
   supabase.auth.onAuthStateChange((_event, session) => {
+    setOfflineSession(session);
     demo = !!session?.user?.is_anonymous;
     if (demo) syncDemoTheme(true);
     else if (!seeding && !new URLSearchParams(window.location.search).has('demo')) syncDemoTheme(false);

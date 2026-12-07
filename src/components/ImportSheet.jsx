@@ -31,7 +31,7 @@ export default function ImportSheet({ kind, onClose, onDone }) {
   const [text, setText] = useState('');
   const [foods, setFoods] = useState([]);
   const [labels, setLabels] = useState([]);
-  const [existingDays, setExistingDays] = useState(new Set());
+  const [existingDays, setExistingDays] = useState(null);
   const [bodyReplace, setBodyReplace] = useState(false); // false = complement ("Complementar", default)
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -58,7 +58,7 @@ export default function ImportSheet({ kind, onClose, onDone }) {
     if (kind !== 'body') return;
     let alive = true;
     supabase.from('body_metrics').select('day').then(({ data }) => {
-      if (alive) setExistingDays(new Set((data || []).map((r) => r.day)));
+      if (alive && data) setExistingDays(new Set(data.map(row => row.day)));
     });
     return () => { alive = false; };
   }, [kind]);
@@ -70,7 +70,7 @@ export default function ImportSheet({ kind, onClose, onDone }) {
         : entriesFromCSV(rows, foods, labels);
   const importable = parsed.filter((p) => p.valid);
   const warned = parsed.filter((p) => p.warnings.length);
-  const collisions = kind === 'body' ? importable.filter((p) => existingDays.has(p.row.day)) : [];
+  const collisions = kind === 'body' ? importable.filter((p) => existingDays?.has(p.row.day)) : [];
 
   function readFile(file) {
     if (!file) return;
@@ -106,14 +106,17 @@ export default function ImportSheet({ kind, onClose, onDone }) {
     setError('');
 
     if (kind === 'body') {
-      const { data: { user } } = await supabase.auth.getUser();
+      const { data: { session } } = await supabase.auth.getSession();
+      const user = session?.user;
+      if (!user) { setError(t('Sesión requerida.')); setBusy(false); return; }
       let toWrite = importable.map((p) => ({ owner: user?.id, ...p.row }));
       // "Complementar" (complement): merges in the existing measurements of the
       // conflicting days (the CSV wins per key). A single read of the affected days;
       // with "Reemplazar" (replace) the upsert substitutes the entire row.
-      if (!bodyReplace && collisions.length) {
-        const days = collisions.map((p) => p.row.day);
-        const { data: existing } = await supabase.from('body_metrics').select('day, metrics, note').in('day', days);
+      if (!bodyReplace && (collisions.length || existingDays === null)) {
+        const days = (existingDays === null ? importable : collisions).map(p => p.row.day);
+        const { data: existing, error: readError } = await supabase.from('body_metrics').select('day, metrics, note').in('day', days);
+        if (readError) { setError(t('Abre los datos con conexión antes de editar sin conexión.')); setBusy(false); return; }
         const byDay = new Map((existing || []).map((e) => [e.day, e]));
         toWrite = toWrite.map((row) => {
           const prev = byDay.get(row.day);

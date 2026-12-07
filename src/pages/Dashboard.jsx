@@ -742,7 +742,7 @@ function usePersistentState(key, initial) {
     }
   });
   useEffect(() => {
-    localStorage.setItem(key, JSON.stringify(value));
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* keep the view usable if browser storage is restricted */ }
   }, [key, value]);
   return [value, setValue];
 }
@@ -768,6 +768,7 @@ export default function Dashboard({ userId }) {
   // Saved ranges: [{id,start,end,name?}]. end:null = OPEN-ENDED (through yesterday) — a
   // date cannot be frozen or the range would silently grow stale.
   const [savedRanges, setSavedRanges] = usePersistentState(`${rangeStorage}.savedRanges`, []);
+  const savingRanges = useRef(false);
   const [activeRangeId, setActiveRangeId] = usePersistentState(`${rangeStorage}.activeRangeId`, null); // currently open saved range; null = manual custom
   const [rangeName, setRangeName] = useState(''); // optional name when saving a range
   const [editKey, setEditKey] = useState(null); // id of the range being edited; null = not editing
@@ -804,6 +805,47 @@ export default function Dashboard({ userId }) {
     setTab('graficas');
     setChartEditor('new');
   }, !loading && !chartEditor && !printing && !askOpen);
+
+  useEffect(() => {
+    const key = `${rangeStorage}.savedRanges`;
+    const migrated = `${key}.synced`;
+    let active = true;
+    async function loadRanges() {
+      if (savingRanges.current) return;
+      savingRanges.current = true;
+      try {
+        const { data, error } = await supabase.from('prefs').select('data').maybeSingle();
+        if (error || !active) return;
+        const remote = Array.isArray(data?.data?.dashboard_ranges) ? data.data.dashboard_ranges : [];
+        if (localStorage.getItem(migrated)) { setSavedRanges(remote); return; }
+        let local = [];
+        try { local = JSON.parse(localStorage.getItem(key) ?? '[]'); } catch { /* ignore malformed legacy data */ }
+        const previous = (Array.isArray(local) ? local : []).filter(row => row?.start);
+        const legacy = previous.map(row => ({
+          ...row, id: row.id ?? crypto.randomUUID(), name: row.name ?? '',
+        }));
+        const additions = legacy.filter(row => !remote.some(other => rangeId(other) === rangeId(row)
+          || (other.start === row.start && other.end === row.end && (other.name ?? '') === row.name)));
+        const combined = [...remote, ...additions];
+        if (additions.length) {
+          const { error } = await supabase.rpc('merge_prefs', { patch: { dashboard_ranges: combined } });
+          if (error || !active) return;
+        }
+        try { localStorage.setItem(migrated, '1'); } catch { /* the shared preference is already saved locally */ }
+        setSavedRanges(combined);
+        setActiveRangeId(id => {
+          const index = previous.findIndex(row => rangeId(row) === id && !row.id);
+          if (index === -1) return id;
+          const prior = legacy[index];
+          return combined.find(row => row.start === prior.start && row.end === prior.end && (row.name ?? '') === prior.name)?.id ?? id;
+        });
+      } finally { savingRanges.current = false; }
+    }
+    const refresh = () => { void loadRanges().catch(() => {}); };
+    refresh();
+    window.addEventListener('online', refresh);
+    return () => { active = false; window.removeEventListener('online', refresh); };
+  }, [rangeStorage, setActiveRangeId, setSavedRanges]);
 
   const today = todayISO();
   // The Dashboard analyzes FINISHED days: the day in progress (halfway through
@@ -889,21 +931,34 @@ export default function Dashboard({ userId }) {
   // without depending on the client's userId (a network getUser could leave it null and
   // silently drop the save) and without a read-modify-write that would clobber other keys.
   async function saveDashboards(next) {
+    const { error } = await supabase.rpc('merge_prefs', { patch: { dashboards: next } });
+    if (error) { showToast(t('No se pudo guardar la gráfica — reintenta.')); return false; }
     setDashboards(next);
     cacheSet(`dash:${start}:${end}`, { ...(cacheGet(`dash:${start}:${end}`) || {}), dashboards: next });
-    const { error } = await supabase.rpc('merge_prefs', { patch: { dashboards: next } });
-    if (error) showToast(t('No se pudo guardar la gráfica — reintenta.'));
+    return true;
   }
 
-  // Saved custom ranges (localStorage, per-device just like the custom range itself).
-  function saveCurrentRange() {
+  async function saveRanges(next) {
+    if (savingRanges.current) return false;
+    savingRanges.current = true;
+    try {
+      const { error } = await supabase.rpc('merge_prefs', { patch: { dashboard_ranges: next } });
+      if (error) { showToast(t('No se pudo guardar.')); return false; }
+      try { localStorage.setItem(`${rangeStorage}.savedRanges.synced`, '1'); } catch { /* durable write is already queued */ }
+      setSavedRanges(next);
+      return true;
+    } finally { savingRanges.current = false; }
+  }
+
+  async function saveCurrentRange() {
     if (rangeInvalid) return;
     const name = rangeName.trim();
-    const data = { start: customStart, end: rollingEnd ? null : effectiveEnd, ...(name ? { name } : {}) };
+    const data = { start: customStart, end: rollingEnd ? null : effectiveEnd, name };
     const id = editKey ?? crypto.randomUUID();
-    setSavedRanges(
+    const saved = await saveRanges(
       editKey ? savedRanges.map((r) => (rangeId(r) === editKey ? { ...data, id } : r)) : [...savedRanges, { ...data, id }],
     );
+    if (!saved) return;
     setActiveRangeId(id);
     if (!rollingEnd) setCustomEnd(effectiveEnd);
     setEditKey(null);
@@ -933,11 +988,11 @@ export default function Dashboard({ userId }) {
   }
   // Delete is immediate + "Deshacer" (undo) for 5 s (same pattern as Foods/Recipes): a
   // confirmation would charge a toll on every correct delete; the undo only costs on the mistaken ones.
-  function deleteRange(r) {
+  async function deleteRange(r) {
     const index = savedRanges.findIndex((x) => rangeId(x) === rangeId(r));
     if (index < 0) return;
-    if (undoRange) clearTimeout(undoRange.timer); // a delete right after another overwrites the previous one
-    setSavedRanges(savedRanges.filter((x) => rangeId(x) !== rangeId(r)));
+    if (!await saveRanges(savedRanges.filter((x) => rangeId(x) !== rangeId(r)))) return;
+    if (undoRange) clearTimeout(undoRange.timer);
     setUndoRange({
       range: r,
       index,
@@ -947,12 +1002,12 @@ export default function Dashboard({ userId }) {
     if (activeRangeId === rangeId(r)) newRange();
   }
 
-  function undoDeleteRange() {
+  async function undoDeleteRange() {
     if (!undoRange) return;
-    clearTimeout(undoRange.timer);
     const next = [...savedRanges];
     next.splice(undoRange.index, 0, undoRange.range); // goes back to ITS OWN position, not to the end
-    setSavedRanges(next);
+    if (!await saveRanges(next)) return;
+    clearTimeout(undoRange.timer);
     if (undoRange.prevActiveId === rangeId(undoRange.range)) applyRange(undoRange.range);
     setUndoRange(null);
   }

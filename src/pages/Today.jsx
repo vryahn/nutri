@@ -4,11 +4,12 @@ import { useModalFocus } from '../lib/useModalFocus.js';
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Plus, X, GlassWater, Settings, Pencil, Trash2, History, Copy, ClipboardPaste, ArrowLeftRight, Upload, Bookmark, CloudOff, Target, ArrowUpToLine } from 'lucide-react';
+import { subscribeOffline } from '../lib/offline.js';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { setSectionMenu, useSectionAdd } from '../lib/sectionMenu.js';
 import { openDatePicker } from '../lib/datePicker.js';
-import { outboxOps, onOutbox, queueInsert, queueUpdate, queueDelete, queueDeleteDay, queueReorder, cachedEntryDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
+import { outboxOps, onOutbox, queueInsert, queueInsertMany, queueUpdate, queueDelete, queueDeleteDay, queueReorder, cachedEntryDay, applyOutbox, flushOutbox } from '../lib/outbox.js';
 import { prefetchFrequent, refreshFrequent, getFrequent, cachedFrequent, cachedFrequency } from '../lib/frequent.js';
 import {
   prefetchCatalog, searchCatalog, normalizeCatalogQuery, catalogItemKey,
@@ -715,6 +716,16 @@ export default function Today({ userId }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [date]);
 
+  useEffect(() => subscribeOffline(change => {
+    if (!change || change.type === 'queued') return;
+    const resource = change.op.mutation.p_resource;
+    if (['entries', 'edit_entry', 'reorder_entries'].includes(resource)) loadDay(true);
+    if (resource === 'meal_labels') loadLabels();
+    if (resource === 'targets' || resource.includes('target')) loadTargets();
+    if (resource === 'merge_prefs') loadPrefs();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [date]);
+
   useEffect(() => {
     const el = summaryCardRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') return;
@@ -1052,23 +1063,23 @@ export default function Today({ userId }) {
   // (sourceDay = date-1) and "Pegar" (sourceDay = copiedDay). Water is not copied:
   // it is logged with the day's glasses.
   async function copyEntriesFrom(sourceDay) {
-    const { data: srcEntries } = await supabase
-      .from('entry_nutrients')
-      .select('meal_label_id, food_id, recipe_id, grams, kcal, micros')
-      .eq('day', sourceDay);
-    const toCopy = srcEntries?.filter((e) => !isWaterEntry(e, prefs.water_food_id)) || [];
-    if (toCopy.length === 0) {
+    const { data, error } = await supabase.from('entry_nutrients').select('*').eq('day', sourceDay).order('sort_order').order('created_at');
+    const cached = data ?? cachedEntryDay(sourceDay, userId);
+    if (error && !cached) {
+      showToast(t('Abre el día de origen con conexión antes de copiarlo.'));
+      return;
+    }
+    const toCopy = applyOutbox(cached || [], sourceDay, outboxOps(), userId).filter((entry) => !isWaterEntry(entry, prefs.water_food_id));
+    if (!toCopy.length) {
       showToast(t('Ese día no tiene registros.'));
       return;
     }
-    const rows = toCopy.map(({ meal_label_id, food_id, recipe_id, grams }) => ({ meal_label_id, food_id, recipe_id, grams, day: date }));
-    const { error } = await supabase.from('entries').insert(rows);
-    if (error) {
-      showToast(t('Error al copiar.'));
-      return;
-    }
-    showToast(t('%n registros copiados.').replace('%n', rows.length));
-    loadDay(true);
+    const items = toCopy.map(({ meal_label_id, food_id, recipe_id, grams, ...meta }, sort_order) => {
+      const payload = { id: crypto.randomUUID(), meal_label_id, food_id, recipe_id, grams, day: date, sort_order, created_at: new Date().toISOString() };
+      return { payload, row: { ...meta, ...payload, edit_revision: null } };
+    });
+    if (!queueInsertMany(items)) { showToast(t(QUEUE_ERROR)); return; }
+    showToast(t('%n registros copiados.').replace('%n', items.length));
   }
 
   function handleCopyDay() {
@@ -1106,7 +1117,11 @@ export default function Today({ userId }) {
 
   async function deleteTemplate(id) {
     const prevList = prefs.meal_templates || [];
-    await savePrefs({ meal_templates: prevList.filter((tp) => tp.id !== id) });
+    if (!await savePrefs({ meal_templates: prevList.filter((tp) => tp.id !== id) })) {
+      setPrefs(current => ({ ...current, meal_templates: prevList }));
+      showToast(t('Error al guardar.'));
+      return;
+    }
     setUndoTpl((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);
       const timer = setTimeout(() => setUndoTpl(null), 5000);
@@ -1127,39 +1142,34 @@ export default function Today({ userId }) {
   // longer exists (a single SELECT per type): a deleted id would break the entire
   // insert via the FK, so they are discarded and the count is reported.
   async function addTemplate(tpl) {
-    const foodIds = tpl.items.filter((i) => i.food_id).map((i) => i.food_id);
-    const recipeIds = tpl.items.filter((i) => i.recipe_id).map((i) => i.recipe_id);
-    const [{ data: fRows }, { data: rRows }] = await Promise.all([
-      foodIds.length ? supabase.from('foods').select('id,kcal,protein_g,carbs_g,fat_g,micros').in('id', foodIds) : Promise.resolve({ data: [] }),
-      recipeIds.length ? supabase.from('recipes').select('id').in('id', recipeIds) : Promise.resolve({ data: [] }),
+    const foodIds = tpl.items.filter((item) => item.food_id).map((item) => item.food_id);
+    const recipeIds = tpl.items.filter((item) => item.recipe_id).map((item) => item.recipe_id);
+    const { foods: cachedFoods, recipes: cachedRecipes, complete } = getCatalogSnapshot();
+    const [foodResult, recipeResult] = await Promise.all([
+      foodIds.length ? supabase.from('foods').select('id,name,kcal,protein_g,carbs_g,fat_g,micros,brand').in('id', foodIds) : { data: [] },
+      recipeIds.length ? supabase.from('recipes').select('id,name').in('id', recipeIds) : { data: [] },
     ]);
-    const okFoods = new Set((fRows || []).filter((r) => r.id !== prefs.water_food_id && !isWaterSentinel(r)).map((r) => r.id));
-    const okRecipes = new Set((rRows || []).map((r) => r.id));
-    const valid = tpl.items.filter((i) => (i.food_id ? okFoods.has(i.food_id) : okRecipes.has(i.recipe_id)));
-    if (!valid.length) {
-      showToast(t('Las comidas de esta plantilla ya no existen.'));
+    if (!complete && (foodResult.error || recipeResult.error)) {
+      showToast(t('Descarga el catálogo con conexión antes de usar esta plantilla.'));
       return;
     }
-    const rows = valid.map((i) => ({
-      meal_label_id: i.meal_label_id ?? null,
-      food_id: i.food_id ?? null,
-      recipe_id: i.recipe_id ?? null,
-      grams: i.grams,
-      day: date,
-    }));
-    const { error } = await supabase.from('entries').insert(rows);
-    if (error) {
-      showToast(t('Error al añadir.'));
-      return;
-    }
-    const dropped = tpl.items.length - valid.length;
-    showToast(
-      dropped
-        ? t('%n añadidos · %m omitidos').replace('%n', rows.length).replace('%m', dropped)
-        : t('%n registros copiados.').replace('%n', rows.length),
-    );
+    const foods = foodResult.data ?? cachedFoods.filter(row => foodIds.includes(row.id));
+    const recipes = recipeResult.data ?? cachedRecipes.filter(row => recipeIds.includes(row.id));
+    const byFood = new Map(foods.filter(row => row.id !== prefs.water_food_id && !isWaterSentinel(row)).map(row => [row.id, row]));
+    const byRecipe = new Map(recipes.map(row => [row.id, { ...cachedRecipes.find(meta => meta.id === row.id), ...row }]));
+    const items = tpl.items.flatMap((row, sort_order) => {
+      const meta = row.food_id ? byFood.get(row.food_id) : byRecipe.get(row.recipe_id);
+      if (!meta) return [];
+      const payload = { id: crypto.randomUUID(), day: date, sort_order, created_at: new Date().toISOString(),
+        food_id: row.food_id ?? null, recipe_id: row.recipe_id ?? null, meal_label_id: row.meal_label_id ?? null, grams: row.grams };
+      return [{ payload, row: { ...entryNutrients(payload, meta, { item: meta.name, brand: meta.brand }), sort_order } }];
+    });
+    if (!items.length) { showToast(t('Las comidas de esta plantilla ya no existen.')); return; }
+    if (!queueInsertMany(items)) { showToast(t(QUEUE_ERROR)); return; }
+    const dropped = tpl.items.length - items.length;
+    showToast(dropped ? t('%n añadidos · %m omitidos').replace('%n', items.length).replace('%m', dropped)
+      : t('%n registros copiados.').replace('%n', items.length));
     setTemplatesOpen(false);
-    loadDay(true);
   }
 
   // Deletes the day's foods (not water, which is tracked by glasses). Destructive

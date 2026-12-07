@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import {
   ChevronLeft, Search, Star, AlertTriangle, Trash2, Upload,
 } from 'lucide-react';
+import { directQuery, subscribeOffline, withOfflineBaseline } from '../lib/offline.js';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { FOOD_COLUMNS, catalogChanged, filterCachedFoods, getCatalogSession, getCatalogSnapshot } from '../lib/catalog.js';
@@ -169,6 +170,11 @@ export default function Foods() {
     }
   }
 
+  useEffect(() => subscribeOffline(change => {
+    if (change && change.type !== 'queued' && change.op.mutation.p_resource === 'foods') load(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [query]);
+
   useEffect(() => {
     mounted.current = true;
     // The listener and timer stay installed while Alimentos is mounted. `load` reads the latest term.
@@ -255,7 +261,8 @@ export default function Foods() {
       reviewed_at: food.reviewed_at || null,
     };
     const { data: saved, error } = food.id
-      ? await supabase.from('foods').update(payload).eq('id', food.id).select(FOOD_COLUMNS).single()
+      ? await withOfflineBaseline(supabase.from('foods').update(payload).eq('id', food.id).select(FOOD_COLUMNS).single(),
+        (editing?.id === food.id ? editing : null) ?? foods.find(row => row.id === food.id) ?? getCatalogSnapshot().foods.find(row => row.id === food.id) ?? { id: food.id, owner: started?.owner })
       : await supabase.from('foods').insert(payload).select(FOOD_COLUMNS).single();
 
     if (started !== getCatalogSession()) return;
@@ -276,7 +283,7 @@ export default function Foods() {
       if (!vector || started !== getCatalogSession()) return;
       const update = supabase.from('foods').update({ embedding: JSON.stringify(vector) })
         .eq('id', saved.id).eq('name', saved.name);
-      await (saved.brand == null ? update.is('brand', null) : update.eq('brand', saved.brand));
+      await directQuery(saved.brand == null ? update.is('brand', null) : update.eq('brand', saved.brand));
     });
   }
 
@@ -286,9 +293,15 @@ export default function Foods() {
     const started = getCatalogSession();
     if (deleting.current.has(id)) return;
     deleting.current.add(id);
+    const baseline = foods.find(row => row.id === id) ?? getCatalogSnapshot().foods.find(row => row.id === id);
+    if (!baseline || baseline.owner !== started?.owner) {
+      deleting.current.delete(id);
+      showToast(t('Solo puedes borrar tus propios alimentos.'));
+      return;
+    }
     setEditing(null);
     setFoods((fs) => fs.filter((f) => f.id !== id));
-    const { data, error } = await supabase.from('foods').delete().eq('id', id).select();
+    const { data, error } = await withOfflineBaseline(supabase.from('foods').delete().eq('id', id).select(), baseline);
     if (started !== getCatalogSession()) return;
     deleting.current.delete(id);
     load(!!data?.length);
@@ -689,6 +702,8 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState('');
   const [saveError, setSaveError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const pendingSave = useRef(false);
   const [aiZeros, setAiZeros] = useState(initialZeros); // placeholder metadata; explicit zeroes remain values
   const [aiResult, setAiResult] = useState(null); // { source, name, confidence } for the result line
   const [aiMissing, setAiMissing] = useState([]); // labels of required fields lacking reliable data
@@ -838,7 +853,8 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
   // Base-catalog food (owner null): saving ALWAYS creates the user's own copy
   // (no id → handleSave takes the insert branch; the server assigns owner = auth.uid()).
   const isBaseFood = food.owner === null;
-  const save = (alsoLog = false, reviewedAt = null) => {
+  const save = async (alsoLog = false, reviewedAt = null) => {
+    if (pendingSave.current) return;
     const raw = { ...form, kcal: form.kcal === '' ? kcalCalc : form.kcal, reviewed_at: reviewedAt ?? form.reviewed_at };
     const missing = NUMERIC_KEYS.filter((key) => nutritionNumber(raw[key]) == null).map(labelFor);
     const invalidMicros = Object.entries(raw.micros).filter(([, value]) => nutritionNumber(value) == null).map(([key]) => labelFor(key));
@@ -856,7 +872,10 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
       return;
     }
     setSaveError('');
-    onSave(isBaseFood ? { ...values, id: undefined } : values, alsoLog);
+    pendingSave.current = true;
+    setSaving(true);
+    try { await onSave(isBaseFood ? { ...values, id: undefined } : values, alsoLog); }
+    finally { pendingSave.current = false; setSaving(false); }
   };
   const hiddenMicros = MICROS.slice(MICROS_DEFAULT);
   const basisDensity = nutritionNumber(form.density_g_ml) ?? 0;
@@ -1136,7 +1155,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
         {form.id && !isBaseFood && warned && !form.reviewed_at && (
           <button
             type="button"
-            disabled={basisBlocked}
+            disabled={saving || basisBlocked}
             onClick={() => save(false, new Date().toISOString())}
             className="self-start min-h-[44px] px-4 rounded-xl border border-warn text-warn font-medium press disabled:opacity-40"
           >
@@ -1231,7 +1250,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
         {!form.id && (
           <button
             type="button"
-            disabled={basisBlocked}
+            disabled={saving || basisBlocked}
             onClick={() => { if (!basisBlocked && form.name.trim()) save(true); }}
             className="min-h-[44px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-40"
           >
@@ -1241,7 +1260,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
 
         <button
           type="submit"
-          disabled={basisBlocked}
+          disabled={saving || basisBlocked}
           className={`min-h-[44px] rounded-xl font-medium press disabled:opacity-40 ${form.id ? 'bg-accent-deep text-on-accent' : 'border border-border text-text'}`}
         >
           {isBaseFood ? t('Guardar copia') : t('Guardar')}

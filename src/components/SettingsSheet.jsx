@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Lock, Tags, RotateCcw, Moon, Minus, Plus } from 'lucide-react';
-import { ADHERENCE_BANDS, getActiveBands, SODIUM_FLOOR_MG, SODIUM_CEILING_MG } from '../lib/domain.js';
-import { t, saveAdherenceBands, getSleepThreshold, setSleepThreshold } from '../lib/i18n.js';
+import { ADHERENCE_BANDS, getActiveBands, setActiveBands, SODIUM_FLOOR_MG, SODIUM_CEILING_MG } from '../lib/domain.js';
+import { t, getSleepThreshold, setSleepThreshold } from '../lib/i18n.js';
+import { supabase } from '../lib/supabase.js';
 import Sheet from './Sheet.jsx';
 import LabelsModal from './LabelsModal.jsx';
 
@@ -53,6 +54,8 @@ export default function SettingsSheet({ onClose }) {
   const [reg, setReg] = useState('default');
   const [showLabels, setShowLabels] = useState(false);
   const [sleepH, setSleepH] = useState(() => getSleepThreshold());
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const d = bands.diana[reg];
 
   const updDiana = (key, p) => setBands((b) => {
@@ -75,23 +78,36 @@ export default function SettingsSheet({ onClose }) {
   });
   const updTecho = (p) => setBands((b) => ({ ...b, techo: { warn: p / 100 } }));
 
-  const save = () => { saveAdherenceBands(bands); setSleepThreshold(sleepH); onClose(); };
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    setSaveError(false);
+    try {
+      const { error } = await supabase.rpc('merge_prefs', { patch: { adherence_bands: bands, sueno_umbral_h: sleepH } });
+      if (error) throw error;
+      setActiveBands(bands);
+      setSleepThreshold(sleepH, { persist: false });
+      onClose();
+    } catch { setSaveError(true); }
+    finally { setSaving(false); }
+  };
   const bumpSleep = (delta) => setSleepH((h) => Math.min(12, Math.max(1, Math.round((h + delta) * 2) / 2)));
   const reset = () => setBands(structuredClone(ADHERENCE_BANDS));
 
   return (
     <Sheet
       title={t('Configuración')}
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose(); }}
       footer={
         <div className="flex gap-2">
           <button onClick={reset} className="min-h-[46px] px-4 rounded-xl border border-border text-text-2 press flex items-center gap-2">
             <RotateCcw size={16} />{t('Restaurar')}
           </button>
-          <button onClick={save} className="flex-1 min-h-[46px] rounded-xl bg-accent-deep text-on-accent font-medium press">{t('Guardar')}</button>
+          <button onClick={save} disabled={saving} className="flex-1 min-h-[46px] rounded-xl bg-accent-deep text-on-accent font-medium press disabled:opacity-60">{t('Guardar')}</button>
         </div>
       }
     >
+      {saveError && <p role="alert" className="text-sm text-danger">{t('No se pudo guardar.')}</p>}
       <p className="text-[11px] uppercase tracking-wide text-text-3 font-medium">{t('Adherencia')}</p>
       <p className="text-xs text-text-3 -mt-1.5">{t('Rango de gracia por arquetipo. Afecta los colores de Hoy y Dashboard.')}</p>
 

@@ -206,23 +206,27 @@ function CustomChartSheet({ initial, onSave, onClose }) {
     return null;
   };
 
-  const canSave = keys.length > 0;
-  function save() {
+  const [saving, setSaving] = useState(false);
+  const canSave = keys.length > 0 && !saving;
+  async function save() {
     if (!canSave) return;
-    onSave({
-      id: initial?.id || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
-      title: title.trim() || defaultTitle(keys),
-      type,
-      vars: keys,
-      agg,
-      reducer: effReducer,
-    });
+    setSaving(true);
+    try {
+      await onSave({
+        id: initial?.id || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+        title: title.trim() || defaultTitle(keys),
+        type,
+        vars: keys,
+        agg,
+        reducer: effReducer,
+      });
+    } finally { setSaving(false); }
   }
 
   return (
     <Sheet
       title={initial ? t('Editar gráfica') : t('Nueva gráfica')}
-      onClose={onClose}
+      onClose={() => { if (!saving) onClose(); }}
       footer={
         <button
           onClick={save}
@@ -343,10 +347,9 @@ function CustomChartSheet({ initial, onSave, onClose }) {
 
 // ── "Mis gráficas" section ───────────────────────────────────────────────────
 export default function CustomCharts({ dashboards, onChange, editing, setEditing, dates, nutByDay, bodyByDay, targets }) {
-  const save = (def) => {
+  const save = async (def) => {
     const exists = dashboards.some((d) => d.id === def.id);
-    onChange(exists ? dashboards.map((d) => (d.id === def.id ? def : d)) : [...dashboards, def]);
-    setEditing(null);
+    if (await onChange(exists ? dashboards.map((d) => (d.id === def.id ? def : d)) : [...dashboards, def])) setEditing(null);
   };
   const remove = (id) => onChange(dashboards.filter((d) => d.id !== id));
   const move = (i, dir) => {

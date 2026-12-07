@@ -608,7 +608,7 @@ struct TargetsView: View {
             errorText = ""
         } catch {
             if !Task.isCancelled && token == loadRequest {
-                errorText = store.tr("No se pudieron cargar los objetivos — revisa tu conexión.")
+                errorText = store.readFailure(error, as: "No se pudieron cargar los objetivos — revisa tu conexión.")
             }
         }
     }

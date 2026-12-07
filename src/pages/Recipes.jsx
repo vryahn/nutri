@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, Trash2, Search, X, Save } from 'lucide-react';
 import { useSectionAdd } from '../lib/sectionMenu.js';
+import { subscribeOffline, withOfflineBaseline } from '../lib/offline.js';
 import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { FOOD_COLUMNS, RECIPE_NUTRIENTS, catalogChanged, getCatalogSession, getCatalogSnapshot, searchCatalog } from '../lib/catalog.js';
@@ -128,6 +129,11 @@ export default function Recipes() {
     setLoading(false);
   }
 
+  useEffect(() => subscribeOffline(change => {
+    if (change && change.type !== 'queued' && change.op.mutation.p_resource.includes('recipe')) load();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [query]);
+
   async function openEditor(recipe) {
     const request = ++editorRequest.current;
     if (!recipe.id) {
@@ -138,7 +144,7 @@ export default function Recipes() {
     const { data, error } = await supabase.rpc('recipe_edit_snapshot', { p_recipe_id: recipe.id });
     if (request !== editorRequest.current || started !== getCatalogSession()) return;
     if (error || !data?.recipe || !data.revision) {
-      showToast(t('No se pudieron cargar las recetas — revisa tu conexión.'));
+      showToast(t('Abre esta receta con conexión para descargar su versión actual.'));
       return;
     }
     const { recipe: current, items, revision } = data;
@@ -166,7 +172,7 @@ export default function Recipes() {
     let error;
     let recipeId;
     try {
-      ({ data: recipeId, error } = await supabase.rpc('save_recipe_checked', {
+      ({ data: recipeId, error } = await withOfflineBaseline(supabase.rpc('save_recipe_checked', {
         p_recipe_id: form.id || null,
         p_expected: form.revision || null,
         p_creation_id: form.creationId || null,
@@ -176,7 +182,7 @@ export default function Recipes() {
         p_portions: payload.portions,
         p_source: payload.source,
         p_items: groupRecipeIngredients(form.ingredients).map(({ food, grams }) => ({ food_id: food.id, grams })),
-      }));
+      }), form.ingredients.map(({ food }) => food)));
     } catch (e) { error = e; }
     if (error) {
       if (error.code === 'PT409') return t('La receta cambió en otra sesión. Tu borrador sigue abierto. Abre la versión actual para revisar los cambios.');
@@ -206,8 +212,12 @@ export default function Recipes() {
   // that re-inserts the recipe and its ingredients. Consistent with Today.
   async function handleDelete(id) {
     const started = getCatalogSession();
-    setEditing(null);
-    setRecipes((rs) => rs.filter((r) => r.id !== id));
+    const { data: baseline, error: readError } = await supabase.rpc('recipe_edit_snapshot', { p_recipe_id: id });
+    if (started !== getCatalogSession()) return;
+    if (readError || !baseline?.recipe) {
+      showToast(t('Abre esta receta con conexión para descargar su versión actual.'));
+      return;
+    }
     const { data, error } = await supabase.rpc('delete_recipe_with_snapshot', { p_recipe_id: id });
     if (started !== getCatalogSession()) return;
     if (error || !data?.recipe || !data.undo) {
@@ -216,6 +226,8 @@ export default function Recipes() {
       return;
     }
     const { recipe, undo } = data;
+    setEditing(null);
+    setRecipes((rows) => rows.filter((row) => row.id !== id));
     catalogChanged(started, 'recipe', [{ id }]);
     setUndoData((prev) => {
       if (prev?.timer) clearTimeout(prev.timer);

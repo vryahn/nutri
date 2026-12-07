@@ -116,6 +116,48 @@ func runModuleChecks() async throws {
     try checkBodyDraftRecovery()
     try checkJournalFidelity()
     try await checkJournalCatalog()
+    try await checkOfflineStore()
     print("Nutri module checks passed")
 }
+
+@MainActor
+private func checkOfflineStore() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent("nutri-offline-checks-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = UUID().uuidString.lowercased(), other = UUID().uuidString.lowercased()
+    func auth(_ owner: String) throws -> AuthSession {
+        let value: Record = ["access_token": .string("fixture"), "refresh_token": .string("fixture"), "expires_in": .number(3600),
+                             "user": .object(["id": .string(owner), "email": .string("offline@nutri.invalid")])]
+        return try JSONDecoder().decode(AuthSession.self, from: JSONEncoder().encode(value))
+    }
+    let cache = try AccountCache(root: root, owner: owner)
+    try cache.write("today.catalog.v1", [JournalCatalog(foods: [], recipes: [], nutrients: []).snapshot])
+    try cache.write(AccountCache.key("meal_labels", ["owner": "eq." + owner]), [])
+    let day = "2026-12-07"
+    try cache.write(AccountCache.key("entry_nutrients", Store.entriesQuery(day)), [])
+    let store = Store(offlineFixture: try auth(owner), root: root)
+    let food = try await store.insert("foods", ["name": .string("Offline fixture"), "kcal": .number(100)])
+    let label = try await store.insert("meal_labels", ["name": .string("Offline label")])
+    _ = try await store.update("foods", ["id": "eq." + food.text("id")], ["name": .string("Edited fixture")])
+    try await store.patchPrefs(["units": .string("us")])
+    let entry: Record = ["id": .string(UUID().uuidString.lowercased()), "food_id": food["id"] ?? .null,
+                         "meal_label_id": label["id"] ?? .null, "day": .string(day), "grams": .number(50)]
+    try store.addEntry(entry, row: entry.merging(["kcal": .number(50)]) { _, new in new })
+
+    let reopened = Store(offlineFixture: try auth(owner), root: root)
+    let updated = try await reopened.read("foods", ["id": "eq." + food.text("id")])
+    let labels = try await reopened.activeLabels()
+    let dayRows = try await reopened.read("entry_nutrients", Store.entriesQuery(day))
+    guard reopened.pending == 5, updated.first?.text("name") == "Edited fixture", reopened.units == "us",
+          labels.first?.text("id") == label.text("id"), dayRows.first?.text("id") == entry.text("id"), dayRows.first?.number("kcal") == 50 else {
+        throw FeatureError("Offline store failed to restore locally edited food, label, preferences and entry.")
+    }
+    let different = Store(offlineFixture: try auth(other), root: root)
+    guard different.pending == 0 else { throw FeatureError("Offline store exposed another account’s queue.") }
+    do {
+        _ = try await different.read("entry_nutrients", Store.entriesQuery(day))
+        throw FeatureError("Offline store represented an unopened day as empty.")
+    } catch let error as NutriError where error.code == "LOCAL_CACHE_MISS" {}
+}
+
 #endif

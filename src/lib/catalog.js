@@ -1,4 +1,5 @@
 import { supabase } from './supabase.js';
+import { subscribeOffline } from './offline.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { isWaterSentinel } from './domain.js';
 
@@ -208,3 +209,9 @@ export function searchCatalog(query, catalog, frequency, waterFoodId) {
     || catalogItemKey(a.item).localeCompare(catalogItemKey(b.item)))
     .map(({ item }) => item);
 }
+
+subscribeOffline(change => {
+  if (!change || change.type === 'queued' || !session) return;
+  const { p_resource: resource } = change.op.mutation;
+  if (resource === 'foods' || resource.includes('recipe')) void prefetchCatalog({ restart: true });
+});

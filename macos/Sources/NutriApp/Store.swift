@@ -12,6 +12,8 @@ final class Store: ObservableObject {
     @Published private(set) var networkAvailable = true
     @Published private(set) var prefs: Record = [:]
     @Published private(set) var pending = 0
+    @Published private(set) var syncProblems: [RecordMutation] = []
+    @Published private(set) var queueUnavailable = false
     @Published private(set) var bodyPhotoOperations: [BodyPhotoOperation] = []
     @Published private(set) var bodyPhotosSyncing = false
     @Published private(set) var bodyPhotoVersion = 0
@@ -68,6 +70,13 @@ final class Store: ObservableObject {
     private(set) var identity = UUID()
     private var dayCacheVersion: [String: Int] = [:]
     private var outbox: EntryOutbox?
+    private var recordOutbox: RecordOutbox?
+    private var mutationWaiters: [UUID: CheckedContinuation<JSONValue, Error>] = [:]
+    private var confirmedCatalog = JournalCatalog()
+    private var recordCacheVersion = 0
+    private var knownRows: [String: [String: Record]] = [:]
+    private var knownRPC: [String: JSONValue] = [:]
+    private var confirmedReferences: [String: String] = [:]
     private var bodyPhotoOutbox: BodyPhotoOutbox?
     private var bodyPhotoTask: Task<Void, Never>?
     private var bodyPhotoRetry: Task<Void, Never>?
@@ -135,6 +144,15 @@ final class Store: ObservableObject {
         if let snapshot { activateDemo(snapshot) }
     }
 
+    init(offlineFixture auth: AuthSession, root: URL) {
+        self.root = root
+        let url = URL(string: "https://nutri-offline-fixture.invalid")!
+        api = Supabase(configuration: NutriConfiguration(database: url, publishableKey: "fixture", ai: url), session: StoredSession(auth))
+        offline = true
+        networkAvailable = false
+        activate(auth)
+    }
+
     #if os(iOS)
     init(catalogFixture arguments: [String]) {
         let journalRoot = DemoCatalogHTTP.journalRoot
@@ -165,9 +183,11 @@ final class Store: ObservableObject {
         prefs = demo.prefs
         offline = false
         outbox = try? EntryOutbox(directory: nil, owner: demo.owner)
+        recordOutbox = try? RecordOutbox(directory: nil, owner: demo.owner)
         journalCatalog = JournalCatalog(foods: demo.read("foods", ["limit": String(Int.max)]),
                                         recipes: demo.read("recipes", ["limit": String(Int.max)]),
                                         nutrients: demo.read("recipe_per_100g", ["limit": String(Int.max)]))
+        confirmedCatalog = journalCatalog
     }
     #endif
 
@@ -196,9 +216,12 @@ final class Store: ObservableObject {
         signingOut = true
         bodyPhotoTask?.cancel()
         bodyPhotoRetry?.cancel()
+        for continuation in mutationWaiters.values { continuation.resume(throwing: CancellationError()) }
+        mutationWaiters.removeAll()
         defer {
             signingOut = false
             flushBodyPhotos()
+            flush()
         }
         #if DEBUG
         if demo != nil {
@@ -209,7 +232,7 @@ final class Store: ObservableObject {
         #endif
         let wasAnonymous = anonymous
         if let api { try await api.signOut(owner: owner) }
-        let previousCache = cache
+        let previousCache = pending == 0 && bodyPhotoOperations.isEmpty && !queueUnavailable ? cache : nil
         reset()
         do { try previousCache?.clear() } catch { report(error) }
         // Demo users are deleted server-side (pg_cron): their whole local folder (cache + outbox) is dead weight.
@@ -230,15 +253,18 @@ final class Store: ObservableObject {
         do {
             cache = try AccountCache(root: root, owner: auth.user.id, retainedKeys: [Self.journalCatalogKey])
             if let snapshot = cache?.read(Self.journalCatalogKey)?.first {
-                journalCatalog = JournalCatalog(snapshot: snapshot)
+                confirmedCatalog = JournalCatalog(snapshot: snapshot)
             } else {
-                journalCatalog = legacyJournalCatalog()
+                confirmedCatalog = legacyJournalCatalog()
             }
-            prefs = cached("prefs", ["select": "data"])?.first?.object("data") ?? [:]
             copiedDay = cache?.read("today.copiedDay")?.first?["day"]?.string
-            outbox = try EntryOutbox(directory: root, owner: auth.user.id)
-            pending = outbox?.operations.count ?? 0
         } catch { report(error) }
+        do { outbox = try EntryOutbox(directory: root, owner: auth.user.id) }
+        catch { queueUnavailable = true; report(error, as: "No se pudo abrir la cola de cambios de esta cuenta.") }
+        do { recordOutbox = try RecordOutbox(directory: root, owner: auth.user.id) }
+        catch { queueUnavailable = true; report(error, as: "No se pudo abrir la cola de cambios de esta cuenta.") }
+        changedRecords()
+        prefs = cached("prefs", ["select": "data"])?.first?.object("data") ?? [:]
         if !anonymous {
             do {
                 bodyPhotoOutbox = try BodyPhotoOutbox(root: root, owner: auth.user.id)
@@ -251,6 +277,7 @@ final class Store: ObservableObject {
         catalogTask?.cancel()
         catalogTask = nil
         journalCatalog = JournalCatalog()
+        confirmedCatalog = JournalCatalog()
         journalCatalogLoading = false
         drainTask?.cancel()
         drainTask = nil
@@ -279,6 +306,15 @@ final class Store: ObservableObject {
         cache = nil
         dayCacheVersion = [:]
         outbox = nil
+        recordOutbox = nil
+        syncProblems = []
+        queueUnavailable = false
+        mutationWaiters.values.forEach { $0.resume(throwing: CancellationError()) }
+        mutationWaiters.removeAll()
+        knownRows.removeAll()
+        knownRPC.removeAll()
+        confirmedReferences.removeAll()
+        recordCacheVersion += 1
         pending = 0
         logFood = nil
         newFood = nil
@@ -335,7 +371,7 @@ final class Store: ObservableObject {
             return
         }
         // A deliberate local NutriError (no status/code) already carries its own message.
-        let local = (error as? NutriError).map { $0.status == nil && $0.code == nil } ?? false
+        let local = (error as? NutriError).map { $0.status == nil && ($0.code == nil || $0.code == "LOCAL_CACHE_MISS") } ?? false
         errorMessage = tr(local ? error.localizedDescription : (message ?? error.localizedDescription))
     }
 
@@ -379,20 +415,76 @@ final class Store: ObservableObject {
     }
 
     func cached(_ table: String, _ query: [String: String] = [:]) -> [Record]? {
-        if journalCatalog.isComplete {
-            if table == "recipes", query == ["order": "name.asc"] {
-                return journalCatalog.recipes?.sorted { $0.text("name") < $1.text("name") }
+        if let rows = cache?.read(AccountCache.key(table, query)) { return project(rows, table, query) }
+        let complete: [Record]?
+        switch table {
+        case "foods": complete = confirmedCatalog.foods
+        case "recipes": complete = confirmedCatalog.recipes
+        case "recipe_per_100g": complete = confirmedCatalog.nutrients
+        case "meal_labels": complete = cache?.read(AccountCache.key(table, ["owner": "eq." + (owner ?? "")]))
+        case "targets": complete = rpcCache("target_edit_rows", [:])?.array?.compactMap(\.object)
+        case "prefs": return pendingChanges.contains { $0.table == "prefs" } ? project([], table, query) : nil
+        default:
+            let known = pendingChanges.filter { $0.table == table }.contains { change in
+                guard let row = change.after ?? change.before else { return false }
+                return change.keys.allSatisfy { query[$0] == "eq." + row.text($0) }
+                    || (["body_metrics", "entry_nutrients", "entries"].contains(table) && query["day"] == "eq." + row.text("day"))
             }
-            if table == "recipe_per_100g", query.isEmpty || query == ["select": "recipe_id,kcal"] {
-                return journalCatalog.nutrients
+            if table == "entry_nutrients", let day = query["day"], day.hasPrefix("eq."),
+               outbox?.operations.contains(where: { $0.row?.text("day") == String(day.dropFirst(3)) }) == true {
+                return project([], table, query)
             }
+            return known ? project([], table, query) : nil
         }
-        return cache?.read(AccountCache.key(table, query))
+        guard let complete else { return nil }
+        let result = project(complete, table, [:]).filter { RecordChange.matches($0, query) }
+        // Apply ordering and projection to complete snapshots, including queries never opened online.
+        let select = query["select"].map { Set($0.components(separatedBy: ",")) }
+        let offset = query["offset"].flatMap(Int.init) ?? 0
+        let limit = query["limit"].flatMap(Int.init) ?? 1000
+        let ordered = RecordChange.ordered(result, query: query)
+        return ordered.dropFirst(offset).prefix(limit).map { row in select.map { columns in row.filter { columns.contains($0.key) } } ?? row }
+    }
+
+    private var pendingChanges: [RecordChange] {
+        (recordOutbox?.operations ?? []).filter { $0.failure == nil }.flatMap(\.changes)
+    }
+
+    private func project(_ rows: [Record], _ table: String, _ query: [String: String]) -> [Record] {
+        if table == "prefs" {
+            let patches = (recordOutbox?.operations ?? []).filter { $0.failure == nil && $0.resource == "merge_prefs" }
+            guard !patches.isEmpty else { return rows }
+            var data = rows.first?.object("data") ?? [:]
+            for patch in patches { data.merge(patch.body?.object?.object("patch") ?? [:]) { _, new in new } }
+            return [["data": .object(data)]]
+        }
+        let rows = RecordChange.apply(pendingChanges, rows, table: table, query: query, pending: true)
+        if table == "entry_nutrients" {
+            var entries = rows
+            if let day = query["day"], day.hasPrefix("eq.") {
+                entries = outbox?.overlay(entries, day: String(day.dropFirst(3))) ?? entries
+            }
+            let related = catalogEntryChanges(entries, after: pendingChanges)
+            return RecordChange.apply(related, entries, table: table, query: query)
+        }
+        if table == "daily_totals" {
+            let days = Set(pendingChanges.filter { $0.table == "entry_nutrients" }.flatMap { [$0.before?.text("day"), $0.after?.text("day")].compactMap { $0 } })
+                .union((outbox?.operations ?? []).compactMap { $0.row?.text("day") ?? $0.payload["day"]?.string })
+            let changes = days.compactMap { day -> RecordChange? in
+                guard let entries = cached("entry_nutrients", Self.entriesQuery(day)), let owner else { return nil }
+                let total = Domain.totals(entries).merging(["owner": .string(owner), "day": .string(day)]) { _, new in new }
+                return RecordChange(table, keys: ["day"], before: ["day": .string(day)], after: entries.isEmpty ? nil : total)
+            }
+            return RecordChange.apply(changes, rows, table: table, query: query)
+        }
+        return rows
     }
 
     func rememberBodyDay(_ day: String, row: Record?) throws {
         let key = AccountCache.key("body_metrics", ["day": "eq.\(day)"])
-        try cache?.write(key, row.map { [$0] } ?? [])
+        if !pendingChanges.contains(where: { $0.table == "body_metrics" && ($0.after ?? $0.before)?.text("day") == day }) {
+            try cache?.write(key, row.map { [$0] } ?? [])
+        }
         dayCacheVersion[key, default: 0] += 1
     }
 
@@ -418,7 +510,7 @@ final class Store: ObservableObject {
 
     func flushBodyPhotos(resetBackoff: Bool = true) {
         if resetBackoff { bodyPhotoFailures = 0 }
-        guard bodyPhotoTask == nil, networkAvailable, !signingOut, let api, let bodyPhotoOutbox,
+        guard bodyPhotoTask == nil, networkAvailable, !signingOut, !pendingChanges.contains(where: { $0.table == "body_metrics" }), let api, let bodyPhotoOutbox,
               !bodyPhotoOutbox.operations.isEmpty else { return }
         bodyPhotoRetry?.cancel()
         bodyPhotoRetry = nil
@@ -473,21 +565,28 @@ final class Store: ObservableObject {
         let current = identity
         let key = AccountCache.key(table, query)
         let cachedVersion = dayCacheVersion[key, default: 0]
-        if allowCached, offline, network.currentPath.status != .satisfied, let rows = cached(table, query) { return rows }
+        let recordVersion = recordCacheVersion
+        if allowCached, !networkAvailable {
+            guard let rows = cached(table, query) else { throw cacheMiss() }
+            return rows
+        }
         do {
             let rows = try await api.rows("GET", table, query: query, owner: owner)
             try Task.checkCancellation()
             guard identity == current else { throw CancellationError() }
             offline = false
-            if dayCacheVersion[key, default: 0] != cachedVersion, let updated = cache?.read(key) { return updated }
+            if (dayCacheVersion[key, default: 0] != cachedVersion || recordVersion != recordCacheVersion),
+               let updated = cached(table, query) { return updated }
+            rememberRows(table, rows)
             do { try cache?.write(key, rows) } catch { report(error) }
-            return rows
+            return project(rows, table, query)
         } catch {
             let code = (error as? NutriError)?.status ?? 0
             let transport = error is URLError && (error as? URLError)?.code != .cancelled
-            if allowCached, identity == current, transport || code >= 500, let rows = cached(table, query) {
+            if allowCached, identity == current, transport || code >= 500 {
                 offline = true
-                return rows
+                if let rows = cached(table, query) { return rows }
+                throw cacheMiss()
             }
             throw error
         }
@@ -539,13 +638,19 @@ final class Store: ObservableObject {
             return result
         }
         #endif
-        guard let owner, let api else { throw NutriError("Inicia sesión para continuar.") }
-        let current = identity
-        let prefer = (upsert ? "resolution=merge-duplicates," : "") + "return=representation,missing=default"
-        let rows = try await api.rows(method, table, query: query, body: body, prefer: prefer, owner: owner)
-        guard current == identity else { throw CancellationError() }
-        guard !rows.isEmpty else { throw NutriError("Ningún registro cambió. Revisa que existe y que tienes acceso.", code: "PGRST116") }
-        journalMutation(method, table, body: body, rows: rows)
+        guard let owner else { throw NutriError("Inicia sesión para continuar.") }
+        if method != "POST", matchingRows(table, query).isEmpty {
+            guard !(try await read(table, query)).isEmpty else {
+                throw NutriError("Ningún registro cambió. Revisa que existe y que tienes acceso.", code: "PGRST116")
+            }
+        }
+        let operation = try tableMutation(method, table, owner: owner, query: query, body: body, upsert: upsert)
+        let optimistic = operation.changes.filter { $0.table == table }.compactMap { method == "DELETE" ? $0.before : $0.after }
+        let result = try await submit(operation, optimistic: .array(optimistic.map(JSONValue.object)))
+        let rows = result.array?.compactMap(\.object) ?? []
+        if rows.isEmpty && method != "POST" && query["id"] != nil {
+            throw NutriError("Ningún registro cambió. Revisa que existe y que tienes acceso.", code: "PGRST116")
+        }
         return rows
     }
 
@@ -557,29 +662,45 @@ final class Store: ObservableObject {
         }
         #endif
         guard let owner, let api else { throw NutriError("Inicia sesión para continuar.") }
+        if Self.offlineRPCs.contains(name) {
+            let (operation, optimistic) = try rpcMutation(name, body: body, owner: owner)
+            return try await submit(operation, optimistic: optimistic)
+        }
         let current = identity
-        let value = try await api.rpc(name, body, owner: owner)
-        guard current == identity else { throw CancellationError() }
-        journalRecipeMutation(name, body: body, result: value)
-        return value
+        let persists = ["recipe_edit_snapshot", "target_edit_rows", "targets_wizard_snapshot"].contains(name)
+        if persists, !networkAvailable { return try projectedRPC(name, body, value: rpcCache(name, body)) }
+        let version = recordCacheVersion
+        do {
+            let value = try await api.rpc(name, body, owner: owner)
+            guard current == identity else { throw CancellationError() }
+            if persists {
+                if version == recordCacheVersion { rememberRPC(name, body, value: value) }
+                return try projectedRPC(name, body, value: version == recordCacheVersion ? value : rpcCache(name, body) ?? value)
+            }
+            return value
+        } catch {
+            guard persists, current == identity, Self.transportFailure(error) else { throw error }
+            offline = true
+            return try projectedRPC(name, body, value: rpcCache(name, body))
+        }
     }
 
     func setRegion(_ key: String, _ value: String) async throws {
         guard (key == "lang" && ["es", "en"].contains(value)) || (key == "units" && ["metric", "us"].contains(value)) else { return }
+        try await patchPrefs([key: .string(value)])
         if key == "lang" { loginLanguage = value }
         else if !usesUITestFixture { UserDefaults.standard.set(value, forKey: "nutri.units") }
-        prefs[key] = .string(value)
-        try cache?.write(AccountCache.key("prefs", ["select": "data"]), [["data": .object(prefs)]])
-        try await patchPrefs([key: .string(value)])
     }
 
     func patchPrefs(_ patch: Record) async throws {
         let current = identity
         let value = try await rpc("merge_prefs", ["patch": .object(patch)])
         guard identity == current else { throw CancellationError() }
-        prefs = value.object ?? prefs.merging(patch) { _, new in new }
-        do { try cache?.write(AccountCache.key("prefs", ["select": "data"]), [["data": .object(prefs)]]) }
-        catch { report(error) }
+        if demoActive {
+            prefs = value.object ?? prefs.merging(patch) { _, new in new }
+            do { try cache?.write(AccountCache.key("prefs", ["select": "data"]), [["data": .object(prefs)]]) }
+            catch { report(error) }
+        }
     }
 
     func ai(_ body: Record) async throws -> JSONValue {
@@ -592,6 +713,9 @@ final class Store: ObservableObject {
         if demo != nil { return try demo?.storage(method, path, body) ?? Data() }
         #endif
         guard let owner, let api else { throw NutriError("Inicia sesión para continuar.") }
+        if method == "GET", path.hasPrefix("object/authenticated/body-photos/"),
+           let avatar = recordOutbox?.operations.last(where: { $0.failure == nil && "object/authenticated/body-photos/" + ($0.avatar?.path ?? "") == path })?.avatar,
+           let jpeg = avatar.jpeg { return jpeg }
         return try await api.storage(method, path, body: body, contentType: contentType, owner: owner)
     }
 
@@ -643,7 +767,7 @@ final class Store: ObservableObject {
         let columns = table == "recipes" ? Self.journalRecipesQuery["select"] : Self.catalogQuery["select"]
         let keys = Set(columns?.components(separatedBy: ",") ?? [])
         let data = rows.map { $0.filter { keys.contains($0.key) } }
-        rememberJournalCatalog(journalCatalog.applying(data, toRecipes: table == "recipes", deleting: method == "DELETE"))
+        rememberJournalCatalog(confirmedCatalog.applying(data, toRecipes: table == "recipes", deleting: method == "DELETE"))
         refreshJournalCatalog(restart: true)
     }
 
@@ -675,9 +799,9 @@ final class Store: ObservableObject {
         #if DEBUG
         if let demo {
             if restart {
-                journalCatalog = JournalCatalog(foods: demo.read("foods", ["limit": String(Int.max)]),
+                rememberJournalCatalog(JournalCatalog(foods: demo.read("foods", ["limit": String(Int.max)]),
                                                 recipes: demo.read("recipes", ["limit": String(Int.max)]),
-                                                nutrients: demo.read("recipe_per_100g", ["limit": String(Int.max)]))
+                                                nutrients: demo.read("recipe_per_100g", ["limit": String(Int.max)])))
             }
             return
         }
@@ -722,7 +846,9 @@ final class Store: ObservableObject {
     private func rememberJournalCatalog(_ snapshot: JournalCatalog) {
         do { try cache?.write(Self.journalCatalogKey, [snapshot.snapshot]) }
         catch { toast(tr("No se pudo guardar el catálogo en este dispositivo.")) }
-        journalCatalog = snapshot
+        confirmedCatalog = snapshot
+        if demoActive { journalCatalog = snapshot }
+        else { updateProjectedCatalog() }
     }
 
     private nonisolated static func catalogPages(_ table: String, _ query: [String: String], key: String,
@@ -785,30 +911,16 @@ final class Store: ObservableObject {
         flush()
     }
 
-    private func applyDayDeletion(_ operation: EntryOperation, owner: String) async throws {
-        guard let ids = operation.clearedIDs, !ids.isEmpty else { throw NutriError("Falta el filtro de borrado.") }
-        let day = operation.payload.text("day")
-        let query = ["owner": "eq." + owner, "day": "eq." + day, "id": "in.(" + ids.joined(separator: ",") + ")"]
-        #if DEBUG
-        if demo != nil {
-            _ = demo?.mutate("DELETE", "entries", query: query, body: nil)
-            return
-        }
-        #endif
-        guard let api else { throw NutriError("Inicia sesión para continuar.") }
-        // An empty successful response also acknowledges a replay or an unsent local insert.
-        _ = try await api.rows("DELETE", "entries", query: query, prefer: "return=representation", owner: owner)
-    }
-
     private func changedEntries() {
-        pending = outbox?.operations.count ?? 0
+        pending = (outbox?.operations.count ?? 0) + (recordOutbox?.operations.count ?? 0)
         entryVersion += 1
     }
 
     /// `resetBackoff`: conexión recuperada o app activa; los reintentos propios conservan el retroceso exponencial.
     func flush(resetBackoff: Bool = false) {
         if resetBackoff { drainFailures = 0 }
-        guard drainTask == nil, let uid = owner, pending > 0, !signingOut else { return }
+        guard drainTask == nil, let uid = owner, pending > 0, !signingOut, networkAvailable,
+              outbox?.operations.isEmpty == false || recordOutbox?.operations.contains(where: { $0.failure == nil }) == true else { return }
         retryTask?.cancel()
         retryTask = nil
         let current = identity
@@ -830,6 +942,7 @@ final class Store: ObservableObject {
             let cleared = Set(ids)
             if let rows = cache?.read(key) { try cache?.write(key, rows.filter { !cleared.contains($0.text("id")) }) }
             dayCacheVersion[key, default: 0] += 1
+            try rememberDayTotals(operation.payload.text("day"))
             return
         }
         guard let row = savedRow ?? operation.row, !row.text("day").isEmpty else { return }
@@ -840,6 +953,7 @@ final class Store: ObservableObject {
         if operation.kind != .delete { rows.append(row.filter { $0.key != "_pending" }) }
         try cache?.write(key, rows)
         dayCacheVersion[key, default: 0] += 1
+        try rememberDayTotals(day)
     }
 
     static func entriesQuery(_ day: String) -> [String: String] {
@@ -848,40 +962,18 @@ final class Store: ObservableObject {
 
     private func drain(_ uid: String, current: UUID) async {
         defer { if identity == current { drainTask = nil } }
-        while identity == current && !Task.isCancelled {
+        while identity == current && !Task.isCancelled && !signingOut && networkAvailable {
+            if let operation = recordOutbox?.operations.first(where: { $0.failure == nil }) {
+                if !(await drainRecord(operation, current: current)) { return }
+                continue
+            }
             let candidate: EntryOperation?
             do { candidate = try outbox?.begin() }
             catch { report(error); return }
             guard let operation = candidate else { return }
             do {
-                let query = ["id": "eq." + operation.entryID]
-                var savedRow: Record?
-                switch operation.kind {
-                case .clearDay: try await applyDayDeletion(operation, owner: uid)
-                case .reorder: _ = try await rpc("reorder_entries", operation.orderRequest)
-                case .insert:
-                    do { _ = try await insert("entries", operation.payload) }
-                    catch let error as NutriError where error.code == "23505" {
-                        // A replay is successful only when this UUID exists for this owner.
-                        guard let api else { throw error }
-                        // A cached row cannot establish that this retry reached the server.
-                        guard (try await api.rows("GET", "entries", query: query, owner: uid)).contains(where: {
-                            $0.text("id") == operation.entryID
-                        }) else { throw error }
-                    }
-                case .update:
-                    if let request = operation.editRequest { savedRow = try await rpc("edit_entry", request).object }
-                    else { _ = try await update("entries", query, operation.payload) }
-                case .delete:
-                    do { _ = try await delete("entries", query) }
-                    catch let error as NutriError where error.code == "PGRST116" {
-                        // A previous attempt may have deleted the UUID before a crash.
-                        guard let api, (try await api.rows("GET", "entries", query: query, owner: uid)).isEmpty else {
-                            throw error
-                        }
-                        toast(tr("El registro ya no existe."))
-                    }
-                }
+                let saved = try await sendLegacy(operation, owner: uid)
+                let savedRow = operation.editRequest == nil ? nil : saved.object
                 guard identity == current, !Task.isCancelled else { return }
                 try acknowledge(operation, savedRow: savedRow)
                 try outbox?.finish(operation)
@@ -889,15 +981,22 @@ final class Store: ObservableObject {
                 changedEntries()
             } catch {
                 guard identity == current, !Task.isCancelled else { return }
-                let waitingForEditRPC = operation.editRequest != nil && (error as? NutriError)?.code == "PGRST202"
+                let waitingForEditRPC = (error as? NutriError)?.code == "PGRST202"
                 if (error as? NutriError)?.permanentWriteFailure == true && !waitingForEditRPC {
-                    do { try outbox?.finish(operation, discardDependents: operation.kind == .insert, applied: false) }
+                    do {
+                        guard recordOutbox != nil else { throw NutriError("La cola local no está disponible.") }
+                        var rejected = legacyMutation(operation, owner: uid)
+                        rejected.failure = error.localizedDescription
+                        try recordOutbox?.save(rejected)
+                        try outbox?.finish(operation, applied: false)
+                        changedRecords()
+                    }
                     catch { report(error); return }
                     changedEntries()
                     if (error as? NutriError)?.code == "PT409" && operation.editRequest != nil {
                         toast(tr("El registro cambió mientras lo editabas. Ábrelo de nuevo para guardar tu cambio."))
                     } else {
-                        report(error, as: operation.kind == .clearDay ? "Error al borrar." : "No se pudo guardar un registro — se descartó.")
+                        report(error, as: operation.kind == .clearDay ? "Error al borrar." : "No se pudo sincronizar un registro. El cambio sigue guardado en este dispositivo.")
                     }
                     continue
                 }
@@ -1035,5 +1134,611 @@ func loadJournalPages(_ query: [String: String], key: String,
         }
         result += page
         query[key] = "gt.\(cursor)"
+    }
+}
+private extension Store {
+    static let offlineRPCs: Set<String> = ["merge_prefs", "save_recipe_checked", "delete_recipe_with_snapshot", "restore_recipe",
+        "save_target_phase_checked", "save_target_override_checked", "delete_target_override", "restore_target_override", "save_targets_wizard"]
+
+    static func transportFailure(_ error: Error) -> Bool {
+        if let url = error as? URLError { return url.code != .cancelled }
+        let status = (error as? NutriError)?.status ?? 0
+        return status >= 500 || status == 408 || status == 429
+    }
+
+    func cacheMiss() -> NutriError { NutriError(cacheMissMessage, code: "LOCAL_CACHE_MISS") }
+
+    func rememberRows(_ table: String, _ rows: [Record]) {
+        for row in rows where !row.text("id").isEmpty {
+            knownRows[table, default: [:]][row.text("id"), default: [:]].merge(row) { _, new in new }
+        }
+    }
+
+    func matchingRows(_ table: String, _ query: [String: String]) -> [Record] {
+        let loaded = knownRows[table]?.values.filter { RecordChange.matches($0, query) } ?? []
+        let cached = cached(table, query) ?? []
+        let rows = loaded + (loaded.isEmpty && cached.isEmpty ? cache?.find(table, matching: query) ?? [] : []) + cached
+        var byID: [String: Record] = [:]
+        for row in rows where !row.text("id").isEmpty {
+            byID[row.text("id"), default: [:]].merge(row) { _, new in new }
+        }
+        return project(Array(byID.values), table, [:]).filter { RecordChange.matches($0, query) }
+    }
+
+    func tableMutation(_ method: String, _ table: String, owner: String, query: [String: String],
+                       body: JSONValue?, upsert: Bool) throws -> RecordMutation {
+        let kind: RecordMutation.Kind = method == "POST" ? (upsert ? .upsert : .insert) : method == "PATCH" ? .update : .delete
+        let id = UUID()
+        var body = body
+        var changes: [RecordChange] = []
+        var expected: Record?
+        let filter = query.filter { $0.key != "on_conflict" }
+        if kind == .insert || kind == .upsert {
+            let rows = body?.object.map { [$0] } ?? body?.array?.compactMap(\.object) ?? []
+            let keys = query["on_conflict"]?.components(separatedBy: ",") ?? ["id"]
+            let payloads = rows.map { input -> Record in
+                var payload = input
+                let before: Record?
+                if upsert && keys != ["id"] {
+                    var match: [String: String] = [:]
+                    for key in keys where !payload.text(key).isEmpty { match[key] = "eq." + payload.text(key) }
+                    before = match.count == keys.count ? matchingRows(table, match).first : nil
+                } else { before = nil }
+                if table != "recipe_items", payload["id"] == nil, !upsert || keys == ["id"] {
+                    payload["id"] = .string(UUID().uuidString.lowercased())
+                }
+                var row = (before ?? [:]).merging(payload) { _, new in new }
+                if table != "recipe_items", row["id"] == nil { row["id"] = .string(UUID().uuidString.lowercased()) }
+                if table != "recipe_items", row["owner"] == nil { row["owner"] = .string(owner) }
+                if ["foods", "entries", "recipes", "body_metrics"].contains(table), row["created_at"] == nil {
+                    row["created_at"] = .string(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(.now))
+                }
+                if table == "entries", row["sort_order"] == nil { row["sort_order"] = .number(0) }
+                if table == "body_metrics", row["photo_paths"] == nil { row["photo_paths"] = .array([]) }
+                if table == "targets" { row["_revision"] = localRevision(id, row: row) }
+                changes.append(RecordChange(table, keys: table == "recipe_items" ? ["recipe_id", "food_id"] : keys, before: before, after: row))
+                return payload
+            }
+            body = body?.object != nil ? payloads.first.map(JSONValue.object) : .array(payloads.map(JSONValue.object))
+        } else {
+            let rows = matchingRows(table, filter)
+            if let first = rows.first, rows.count == 1, filter["id"] != nil {
+                if kind == .update {
+                    expected = Dictionary(uniqueKeysWithValues: (body?.object ?? [:]).keys.map { ($0, first[$0] ?? .null) })
+                } else {
+                    let fields = first.filter { !$0.key.hasPrefix("_") && $0.key != "embedding" }
+                    expected = fields
+                }
+            }
+            if rows.isEmpty, !networkAvailable { throw cacheMiss() }
+            changes = rows.map { before in
+                var after = before.merging(body?.object ?? [:]) { _, new in new }
+                if table == "targets" { after["_revision"] = localRevision(id, row: after) }
+                return RecordChange(table, before: before, after: kind == .delete ? nil : after)
+            }
+        }
+        if table == "entries" {
+            changes += changes.compactMap { change in
+                let after = change.after.map(entryPreview)
+                return RecordChange("entry_nutrients", keys: change.keys, before: change.before, after: after)
+            }
+        }
+        var operation = RecordMutation(id: id, owner: owner, kind: kind, resource: table, body: body, filter: filter,
+                                       expected: expected, onConflict: query["on_conflict"], changes: changes)
+        if table == "targets", kind == .update || kind == .delete, query["id"] == nil {
+            operation.expectedRows = changes.compactMap { $0.before?.filter { !$0.key.hasPrefix("_") } }
+            if operation.expectedRows?.isEmpty == true { throw cacheMiss() }
+        }
+        return operation
+    }
+
+    func catalogEntryChanges(_ entries: [Record], after changes: [RecordChange]) -> [RecordChange] {
+        let changedFoods = Set(changes.filter { $0.table == "foods" }.compactMap { $0.after?.text("id") })
+        let changedRecipes = Set(changes.filter { $0.table == "recipe_per_100g" }.compactMap { $0.after?.text("recipe_id") })
+        guard !changedFoods.isEmpty || !changedRecipes.isEmpty else { return [] }
+        return entries.compactMap { entry in
+            guard changedFoods.contains(entry.text("food_id")) || changedRecipes.contains(entry.text("recipe_id")) else { return nil }
+            return RecordChange("entry_nutrients", before: entry, after: entryPreview(entry))
+        }
+    }
+
+    func entryPreview(_ row: Record) -> Record {
+        let foodID = row.text("food_id"), recipeID = row.text("recipe_id")
+        let labelID = row.text("meal_label_id")
+        let food = journalCatalog.item("f:" + foodID)?.row ?? knownRows["foods"]?[foodID]
+        let meta = food ?? journalCatalog.recipeMeta(recipeID) ?? [:]
+        let title = food?.text("name") ?? journalCatalog.item("r:" + recipeID)?.row.text("name") ?? ""
+        let meal = cached("meal_labels", ["owner": "eq." + (owner ?? "")])?.first { $0.text("id") == labelID }?.text("name")
+        return row.merging(Domain.scaled(meta, grams: row.number("grams") ?? 0)) { _, new in new }
+            .merging(["item": .string(title), "brand": meta["brand"] ?? .null, "meal": meal.map(JSONValue.string) ?? .null]) { _, new in new }
+    }
+
+    func snapshotQuery(_ body: Record) -> [String: String] {
+        body["p_recipe_id"]?.string.map { ["id": "eq." + $0] } ?? [:]
+    }
+
+    func rpcCache(_ name: String, _ body: Record) -> JSONValue? {
+        let key = AccountCache.key("rpc." + name, snapshotQuery(body))
+        let rows = cache?.read(key)
+        if name == "recipe_edit_snapshot", let rows {
+            return rows.first.map(JSONValue.object).map { value in
+                .object(value.object?.filter { $0.key != "id" } ?? [:])
+            } ?? .null
+        }
+        return rows.map { .array($0.map(JSONValue.object)) } ?? knownRPC[key]
+    }
+
+    func rememberRPC(_ name: String, _ body: Record, value: JSONValue) {
+        let key = AccountCache.key("rpc." + name, snapshotQuery(body))
+        let rows: [Record]
+        if name == "recipe_edit_snapshot" {
+            rows = value.object.map { [$0.merging(["id": .string(body.text("p_recipe_id"))]) { _, new in new }] } ?? []
+        } else { rows = value.array?.compactMap(\.object) ?? [] }
+        knownRPC[key] = value
+        do { try cache?.write(key, rows) } catch { report(error) }
+    }
+
+    func projectedRPC(_ name: String, _ body: Record, value: JSONValue?) throws -> JSONValue {
+        if name == "recipe_edit_snapshot" {
+            let id = body.text("p_recipe_id")
+            if let pending = pendingChanges.last(where: { $0.table == "rpc.recipe_edit_snapshot" && ($0.after ?? $0.before)?.text("id") == id }) {
+                return pending.after.map { .object($0.filter { $0.key != "id" }) } ?? .null
+            }
+        } else if name == "target_edit_rows", let value {
+            let rows = value.array?.compactMap(\.object) ?? []
+            return .array(project(rows, "targets", [:]).map(JSONValue.object))
+        } else if name == "targets_wizard_snapshot", let targetRows = rpcCache("target_edit_rows", [:])?.array?.compactMap(\.object) {
+            let rows = project(targetRows, "targets", [:]).map { row -> JSONValue in
+                var scope = row.filter { ["dow", "day", "valid_from", "label", "goal"].contains($0.key) }
+                scope["revision"] = row["_revision"]
+                return .object(scope)
+            }
+            if !pendingChanges.filter({ $0.table == "targets" }).isEmpty || value == nil { return .array(rows) }
+        }
+        guard let value else { throw cacheMiss() }
+        return value
+    }
+
+    func localRevision(_ operation: UUID, row: Record) -> JSONValue {
+        .string("local:" + operation.uuidString.lowercased() + ":" + row.text("id"))
+    }
+
+    func rpcMutation(_ name: String, body input: Record, owner: String) throws -> (RecordMutation, JSONValue) {
+        let id = UUID()
+        var changes: [RecordChange] = []
+        var body = input
+        for key in ["p_expected", "p_id"] {
+            if let value = body[key] { body[key] = replaceReferences(value, in: confirmedReferences) }
+        }
+        var result: JSONValue = .null
+        var expected: Record?
+        switch name {
+        case "merge_prefs":
+            let patch = body.object("patch")
+            expected = Dictionary(uniqueKeysWithValues: patch.keys.map { ($0, prefs[$0] ?? .null) })
+            let row = prefs.merging(patch) { _, new in new }
+            result = .object(row)
+            changes.append(RecordChange("prefs", keys: ["owner"], before: ["owner": .string(owner)],
+                after: ["owner": .string(owner), "data": .object(row)]))
+        case "save_recipe_checked", "delete_recipe_with_snapshot", "restore_recipe":
+            let recipeID = body["p_recipe_id"]?.string ?? body.text("p_creation_id")
+            let query: Record = ["p_recipe_id": .string(recipeID)]
+            let before: Record? = (try? projectedRPC("recipe_edit_snapshot", query, value: rpcCache("recipe_edit_snapshot", query)))?.object
+            let snapshot: Record?
+            if name == "save_recipe_checked" {
+                var recipe: Record = before?.object("recipe") ?? ["id": .string(recipeID), "owner": .string(owner),
+                    "created_at": .string(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(.now))]
+                for key in ["name", "cooked_weight_g", "portions", "source"] { recipe[key] = body["p_" + key] ?? .null }
+                let staged = body.array("p_new_foods").compactMap(\.object)
+                changes += staged.map { food in RecordChange("foods", after: food.merging(["owner": .string(owner)]) { _, new in new }) }
+                let knownIngredients = before?.array("items").compactMap(\.object) ?? []
+                let items = body.array("p_items").compactMap(\.object).map { item -> JSONValue in
+                    let foodID = item.text("food_id")
+                    let catalogFood = journalCatalog.item("f:" + foodID)?.row
+                    let original = knownIngredients.first { $0.text("food_id") == foodID }?.object("foods")
+                    let food = staged.first { $0.text("id") == foodID } ?? catalogFood ?? original
+                    return .object(item.merging(["recipe_id": .string(recipeID), "foods": food.map(JSONValue.object) ?? .null]) { _, new in new })
+                }
+                snapshot = ["recipe": .object(recipe), "items": .array(items), "revision": localRevision(id, row: recipe)]
+                result = .string(recipeID)
+            } else if name == "delete_recipe_with_snapshot" {
+                snapshot = nil
+                if let before {
+                    expected = ["revision": before["revision"] ?? .null]
+                    let undo = String(decoding: try JSONEncoder().encode(before), as: UTF8.self)
+                    result = .object(before.merging(["undo": .string(undo)]) { _, new in new })
+                } else if !networkAvailable { throw cacheMiss() }
+            } else {
+                let restored = try JSONDecoder().decode(Record.self, from: Data(body.text("p_snapshot").utf8))
+                result = .string(restored.object("recipe").text("id"))
+                snapshot = restored
+            }
+            let key = snapshot?.object("recipe").text("id") ?? recipeID
+            let identity: Record = ["id": .string(key)]
+            changes.append(RecordChange("recipes", before: before?.object("recipe") ?? identity, after: snapshot?.object("recipe")))
+            changes.append(RecordChange("rpc.recipe_edit_snapshot", before: identity,
+                after: snapshot?.merging(identity) { _, new in new }))
+            let nutrients = snapshot.flatMap { snapshot -> Record? in
+                let items = snapshot.array("items").compactMap(\.object)
+                let ingredients = items.compactMap { item -> (food: Record, grams: Double)? in
+                    guard let food = item["foods"]?.object, let grams = item.number("grams") else { return nil }
+                    return (food, grams)
+                }
+                guard ingredients.count == items.count else { return nil }
+                return Domain.recipePer100g(ingredients, cookedWeight: snapshot.object("recipe").number("cooked_weight_g"))?
+                    .merging(["recipe_id": .string(key)]) { _, new in new }
+            }
+            if nutrients != nil || name == "delete_recipe_with_snapshot" {
+                changes.append(RecordChange("recipe_per_100g", keys: ["recipe_id"], before: ["recipe_id": .string(key)], after: nutrients))
+            }
+        case "delete_target_override":
+            if let row = matchingRows("targets", ["id": "eq." + body.text("p_id")]).first {
+                changes.append(RecordChange("targets", before: row))
+                expected = row.filter { !$0.key.hasPrefix("_") && $0.key != "created_at" }
+                result = .string(String(decoding: try JSONEncoder().encode(row.filter { !$0.key.hasPrefix("_") }), as: UTF8.self))
+            } else if !networkAvailable { throw cacheMiss() }
+        case "restore_target_override":
+            let row = try JSONDecoder().decode(Record.self, from: Data(body.text("p_snapshot").utf8))
+            changes.append(RecordChange("targets", after: row.merging(["_revision": localRevision(id, row: row)]) { _, new in new }))
+        case "save_target_phase_checked", "save_target_override_checked", "save_targets_wizard":
+            let original = body.text("p_old_valid_from"), updated = body.text("p_new_valid_from")
+            if !original.isEmpty && original != updated {
+                changes += matchingRows("targets", ["valid_from": "eq." + original, "dow": "not.is.null"]).map { RecordChange("targets", before: $0) }
+            }
+            let rows = name == "save_target_override_checked" ? [body.object("p_row")]
+                : (body.array("p_rows") + body.array("p_phase") + body.array("p_exceptions")).compactMap(\.object)
+            for row in rows {
+                let filter = row.number("dow").map { ["dow": "eq." + String(Int($0)), "valid_from": "eq." + row.text("valid_from")] }
+                    ?? ["day": "eq." + row.text("day")]
+                let expectedID = name == "save_target_override_checked" ? body.object("p_expected").text("id") : ""
+                let before = matchingRows("targets", expectedID.isEmpty ? filter : ["id": "eq." + expectedID]).first
+                var after = (before ?? ["id": .string(UUID().uuidString.lowercased()), "owner": .string(owner)])
+                    .merging(row) { _, new in new }
+                after["_revision"] = localRevision(id, row: after)
+                changes.append(RecordChange("targets", before: before, after: after))
+            }
+        default: break
+        }
+        return (RecordMutation(id: id, owner: owner, kind: .rpc, resource: name, body: .object(body), expected: expected, changes: changes), result)
+    }
+
+    func updateProjectedCatalog() {
+        guard !demoActive else { return }
+        let changes = pendingChanges
+        func projected(_ rows: [Record]?, _ table: String) -> [Record]? {
+            guard rows != nil || changes.contains(where: { $0.table == table }) else { return nil }
+            return RecordChange.apply(changes, rows ?? [], table: table, query: [:])
+        }
+        journalCatalog = JournalCatalog(foods: projected(confirmedCatalog.foods, "foods"), recipes: projected(confirmedCatalog.recipes, "recipes"),
+            nutrients: projected(confirmedCatalog.nutrients, "recipe_per_100g"), complete: confirmedCatalog.isComplete)
+    }
+
+    func changedRecords() {
+        syncProblems = recordOutbox?.operations.filter { $0.failure != nil } ?? []
+        changedEntries()
+        updateProjectedCatalog()
+        if let data = cached("prefs", ["select": "data"])?.first?.object("data") { prefs = data }
+        else if !demoActive { prefs = [:] }
+    }
+
+    func submit(_ operation: RecordMutation, optimistic: JSONValue) async throws -> JSONValue {
+        guard !signingOut, owner == operation.owner, recordOutbox != nil else { throw NutriError("La cola local no está disponible.") }
+        let awaitResult = networkAvailable && !offline && drainTask == nil
+            && recordOutbox?.operations.contains { $0.failure == nil } == false && outbox?.operations.isEmpty != false
+        do { try recordOutbox?.save(operation) }
+        catch { queueUnavailable = true; throw NutriError(tr("No se pudo guardar el cambio en este dispositivo. Tu borrador sigue abierto.")) }
+        queueUnavailable = outbox == nil
+        changedRecords()
+        guard awaitResult else { flush(); return optimistic }
+        do {
+            return try await withCheckedThrowingContinuation { continuation in
+                mutationWaiters[operation.id] = continuation
+                flush()
+            }
+        } catch let error as NutriError where error.code == "LOCAL_PENDING" { return optimistic }
+    }
+
+    func drainRecord(_ staged: RecordMutation, current: UUID) async -> Bool {
+        guard let api else { return false }
+        var operation = staged
+        do {
+            operation.attempted = true
+            try recordOutbox?.save(operation)
+            try await uploadAvatar(operation, using: api)
+            let response = try await api.rpc("offline_mutation", operation.request, owner: operation.owner)
+            guard identity == current, !Task.isCancelled, !signingOut else { return false }
+            let value = response.object?["value"] ?? response
+            let snapshots = response.object?.object("snapshots") ?? [:]
+            try await cleanAvatar(operation, using: api)
+            guard identity == current, !Task.isCancelled, !signingOut else { return false }
+            try acknowledgeRecord(operation, value: value, snapshots: snapshots)
+            mutationWaiters.removeValue(forKey: operation.id)?.resume(returning: value)
+            drainFailures = 0
+            return true
+        } catch {
+            guard identity == current, !Task.isCancelled, !signingOut else { return false }
+            let code = (error as? NutriError)?.code
+            let retryable = ["PGRST202", "40001", "40P01"].contains(code ?? "")
+            if !retryable && ((error as? NutriError)?.permanentWriteFailure == true || code == "42501") {
+                do {
+                    operation.failure = tr(error.localizedDescription)
+                    try recordOutbox?.save(operation)
+                    changedRecords()
+                    mutationWaiters.removeValue(forKey: operation.id)?.resume(throwing: error)
+                    toast(tr("Un cambio requiere revisión. Sigue guardado en este dispositivo."))
+                    return true
+                } catch { report(error) }
+            }
+            mutationWaiters.removeValue(forKey: operation.id)?.resume(throwing: NutriError("Pendiente", code: "LOCAL_PENDING"))
+            if error is URLError { offline = true }
+            if code == Supabase.sessionExpiredCode { report(error) }
+            if identity == current { scheduleRecordRetry() }
+            return false
+        }
+    }
+
+    func scheduleRecordRetry() {
+        drainFailures += 1
+        let delay = min(300.0, 12.0 * pow(2.0, Double(drainFailures - 1)))
+        retryTask = Task {
+            try? await Task.sleep(for: .seconds(delay))
+            if !Task.isCancelled { flush() }
+        }
+    }
+}
+private extension Store {
+    func rememberDayTotals(_ day: String) throws {
+        guard let owner, let entries = cache?.read(AccountCache.key("entry_nutrients", Self.entriesQuery(day))) else { return }
+        let key: Record = ["day": .string(day), "owner": .string(owner)]
+        let total = entries.isEmpty ? nil : Domain.totals(entries).merging(key) { _, new in new }
+        try cache?.apply([RecordChange("daily_totals", keys: ["day"], before: key, after: total)])
+    }
+
+    func acknowledgeRecord(_ operation: RecordMutation, value: JSONValue, snapshots: Record) throws {
+        var changes = operation.changes
+        if operation.kind != .rpc {
+            let written = value.array?.compactMap(\.object) ?? []
+            let applied = written.map { row -> RecordChange in
+                let original = operation.changes.first { change in
+                    change.table == operation.resource && change.keys.allSatisfy { key in
+                        (change.after ?? change.before)?[key] == row[key]
+                    }
+                }
+                return RecordChange(operation.resource, keys: original?.keys ?? ["id"], before: original?.before ?? (operation.kind == .delete ? row : nil),
+                                    after: operation.kind == .delete ? nil : row)
+            }
+            changes.removeAll { $0.table == operation.resource }
+            changes += applied
+        } else if operation.resource == "merge_prefs", let data = value.object {
+            changes = [RecordChange("prefs", keys: ["owner"], before: ["owner": .string(operation.owner)],
+                after: ["owner": .string(operation.owner), "data": .object(data)])]
+        }
+        var replacements: [String: String] = [:]
+        if let snapshot = snapshots["recipe"]?.object, let recipe = snapshot["recipe"]?.object {
+            let recipeID = recipe.text("id")
+            changes.removeAll { ["recipes", "rpc.recipe_edit_snapshot"].contains($0.table) }
+            changes.append(RecordChange("recipes", after: recipe))
+            changes.append(RecordChange("rpc.recipe_edit_snapshot", after: snapshot.merging(["id": .string(recipeID)]) { _, new in new }))
+            replacements[localRevision(operation.id, row: recipe).string ?? ""] = snapshot.text("revision")
+            rememberRPC("recipe_edit_snapshot", ["p_recipe_id": .string(recipeID)], value: .object(snapshot))
+        }
+        if let targets = snapshots["targets"]?.array?.compactMap(\.object) {
+            let local = changes.filter { $0.table == "targets" && $0.after != nil }
+            changes.removeAll { $0.table == "targets" && $0.after != nil }
+            for row in targets {
+                let match = local.first { change in
+                    guard let after = change.after else { return false }
+                    if let dow = row.number("dow") { return after.number("dow") == dow && after.text("valid_from") == row.text("valid_from") }
+                    return after.text("day") == row.text("day")
+                }
+                if let projected = match?.after {
+                    if let revision = projected["_revision"]?.string { replacements[revision] = row.text("_revision") }
+                    if projected.text("id") != row.text("id") { replacements[projected.text("id")] = row.text("id") }
+                }
+                changes.append(RecordChange("targets", before: match?.before, after: row))
+            }
+        }
+        if operation.resource == "body_metrics" {
+            let local = operation.changes.filter { $0.table == "body_metrics" }
+            for written in changes.compactMap(\.after) {
+                if let projected = local.compactMap(\.after).first(where: { $0.text("day") == written.text("day") }),
+                   projected.text("id") != written.text("id") { replacements[projected.text("id")] = written.text("id") }
+            }
+        }
+        if let undo = value.object?["undo"]?.string ?? (operation.resource == "delete_target_override" ? value.string : nil),
+           let before = operation.changes.first?.before {
+            // A queued restore uses the exact server-side undo representation when it becomes available.
+            for queued in recordOutbox?.operations ?? [] where !queued.attempted && ["restore_recipe", "restore_target_override"].contains(queued.resource) {
+                let old = queued.body?.object?.text("p_snapshot") ?? ""
+                guard let item = try? JSONDecoder().decode(Record.self, from: Data(old.utf8)),
+                      item.text("id") == before.text("id") || item.object("recipe").text("id") == before.text("id") else { continue }
+                replacements[old] = undo
+            }
+        }
+        changes += changes.filter { $0.table == "targets" }.map { RecordChange("rpc.target_edit_rows", before: $0.before, after: $0.after) }
+        try cache?.apply(changes)
+        let entryDays = Set(changes.filter { $0.table == "entry_nutrients" }.compactMap { ($0.after ?? $0.before)?.text("day") })
+        for day in entryDays where !day.isEmpty { try rememberDayTotals(day) }
+        for change in changes {
+            if let row = change.after { rememberRows(change.table, [row]) }
+            else if let removed = change.before { knownRows[change.table]?.removeValue(forKey: removed.text("id")) }
+        }
+        if changes.contains(where: { $0.table == "foods" || $0.table == "recipes" || $0.table == "recipe_per_100g" }) {
+            let base = confirmedCatalog
+            rememberJournalCatalog(.init(foods: RecordChange.apply(changes, base.foods ?? [], table: "foods", query: [:]),
+                recipes: RecordChange.apply(changes, base.recipes ?? [], table: "recipes", query: [:]),
+                nutrients: RecordChange.apply(changes, base.nutrients ?? [], table: "recipe_per_100g", query: [:]), complete: base.isComplete))
+            refreshJournalCatalog(restart: true)
+        }
+        for change in changes where change.table == "body_metrics" {
+            let day = (change.after ?? change.before)?.text("day") ?? ""
+            let key = AccountCache.key("body_metrics", ["day": "eq." + day])
+            if !day.isEmpty, cache?.read(key) == nil { try cache?.write(key, change.after.map { [$0] } ?? []) }
+        }
+        if let data = changes.last(where: { $0.table == "prefs" })?.after?.object("data") {
+            try cache?.write(AccountCache.key("prefs", ["select": "data"]), [["data": .object(data)]])
+        }
+        let stagedOperations: [RecordMutation] = recordOutbox?.operations ?? []
+        let remaining = stagedOperations.filter { $0.id != operation.id }.map { staged -> RecordMutation in
+            guard !staged.attempted else { return staged }
+            var next = staged
+            if let expected = staged.expected,
+               let local = operation.changes.first(where: { change in
+                   guard let after = change.after, let first = staged.changes.first, let before = first.before else { return false }
+                   return after.text("id") == before.text("id") && change.table == first.table
+               })?.after,
+               let remote = changes.compactMap(\.after).first(where: { $0.text("id") == (replacements[local.text("id")] ?? local.text("id")) }) {
+                next.expected = expected
+                for (key, value) in expected where value == (local[key] ?? .null) { next.expected?[key] = remote[key] ?? .null }
+            }
+            next.expected = next.expected.flatMap { replaceReferences(.object($0), in: replacements).object }
+            next.expectedRows = staged.expectedRows?.map { baseline in
+                guard let local = operation.changes.compactMap(\.after).first(where: { $0.text("id") == baseline.text("id") }),
+                      let remote = changes.compactMap(\.after).first(where: { $0.text("id") == (replacements[baseline.text("id")] ?? baseline.text("id")) }) else { return baseline }
+                return baseline.map { key, value in (key, value == local[key] ? remote[key] ?? .null : value) }
+                    .reduce(into: Record()) { $0[$1.0] = $1.1 }
+            }
+            next.body = staged.body.map { replaceReferences($0, in: replacements) }
+            next.filter = staged.filter.mapValues { filter in
+                guard filter.hasPrefix("eq."), let id = replacements[String(filter.dropFirst(3))] else { return filter }
+                return "eq." + id
+            }
+            next.changes = staged.changes.map { change in
+                let before = change.before.flatMap { replaceReferences(.object($0), in: replacements).object }
+                let after = change.after.flatMap { replaceReferences(.object($0), in: replacements).object }
+                return RecordChange(change.table, keys: change.keys, before: before, after: after)
+            }
+            return next
+        }
+        try recordOutbox?.replace(remaining)
+        confirmedReferences.merge(replacements.filter { $0.key.hasPrefix("local:") || UUID(uuidString: $0.key) != nil }) { _, new in new }
+        recordCacheVersion += 1
+        changedRecords()
+        flushBodyPhotos(resetBackoff: false)
+    }
+
+    func replaceReferences(_ value: JSONValue, in replacements: [String: String]) -> JSONValue {
+        switch value {
+        case .string(let text): return replacements[text].map(JSONValue.string) ?? value
+        case .object(let fields): return .object(fields.mapValues { replaceReferences($0, in: replacements) })
+        case .array(let values): return .array(values.map { replaceReferences($0, in: replacements) })
+        default: return value
+        }
+    }
+
+    func uploadAvatar(_ operation: RecordMutation, using api: Supabase) async throws {
+        guard let avatar = operation.avatar, let jpeg = avatar.jpeg else { return }
+        guard avatar.path.hasPrefix(operation.owner + "/avatar/") else { throw NutriError("Foto de perfil inválida.", code: "22023") }
+        do {
+            _ = try await api.storage("POST", "object/body-photos/" + avatar.path, body: jpeg, contentType: "image/jpeg", owner: operation.owner)
+        } catch {
+            try Task.checkCancellation()
+            guard (error as? NutriError)?.code != Supabase.sessionExpiredCode else { throw error }
+            let data = try? await api.storage("GET", "object/authenticated/body-photos/" + avatar.path, owner: operation.owner)
+            guard data == jpeg else { throw error }
+        }
+    }
+
+    func cleanAvatar(_ operation: RecordMutation, using api: Supabase) async throws {
+        guard let avatar = operation.avatar, let previous = avatar.previous, previous.hasPrefix(operation.owner + "/avatar/"),
+              previous != avatar.path else { return }
+        let body = try JSONEncoder().encode(["prefixes": [previous]])
+        _ = try await api.storage("DELETE", "object/body-photos", body: body, contentType: "application/json", owner: operation.owner)
+    }
+
+    func legacyMutation(_ operation: EntryOperation, owner: String) -> RecordMutation {
+        let filter = ["id": "eq." + operation.entryID]
+        switch operation.kind {
+        case .insert:
+            return RecordMutation(id: operation.id, owner: owner, kind: .insert, resource: "entries", body: .object(operation.payload))
+        case .update:
+            if let body = operation.editRequest { return RecordMutation(id: operation.id, owner: owner, kind: .rpc, resource: "edit_entry", body: .object(body)) }
+            return RecordMutation(id: operation.id, owner: owner, kind: .update, resource: "entries", body: .object(operation.payload), filter: filter)
+        case .delete:
+            return RecordMutation(id: operation.id, owner: owner, kind: .delete, resource: "entries", filter: filter)
+        case .clearDay:
+            let query = ["owner": "eq." + owner, "day": "eq." + operation.payload.text("day"),
+                         "id": "in.(" + (operation.clearedIDs ?? []).joined(separator: ",") + ")"]
+            return RecordMutation(id: operation.id, owner: owner, kind: .delete, resource: "entries", filter: query)
+        case .reorder:
+            return RecordMutation(id: operation.id, owner: owner, kind: .rpc, resource: "reorder_entries", body: .object(operation.orderRequest))
+        }
+    }
+
+    func sendLegacy(_ operation: EntryOperation, owner: String) async throws -> JSONValue {
+        let mutation = legacyMutation(operation, owner: owner)
+        #if DEBUG
+        if demo != nil {
+            if mutation.kind == .rpc { return try demo?.rpc(mutation.resource, mutation.body?.object ?? [:]) ?? .null }
+            let method = mutation.kind == .insert ? "POST" : mutation.kind == .update ? "PATCH" : "DELETE"
+            return .array((demo?.mutate(method, "entries", query: mutation.filter, body: mutation.body) ?? []).map(JSONValue.object))
+        }
+        #endif
+        guard let api else { throw NutriError("Inicia sesión para continuar.") }
+        let rejectedIDs = Set(syncProblems.flatMap(\.changes).filter { ["foods", "recipes", "meal_labels"].contains($0.table) }.compactMap { $0.after?.text("id") })
+        let references = [operation.payload.text("food_id"), operation.payload.text("recipe_id"), operation.payload.text("meal_label_id")]
+            + operation.orderRequest.array("p_changes").compactMap(\.object).map { $0.text("meal_label_id") }
+        if !rejectedIDs.isDisjoint(with: references) {
+            throw NutriError("Primero revisa el alimento, la receta o la etiqueta de este registro.", code: "PT409")
+        }
+        do {
+            let result = try await api.rpc("offline_mutation", mutation.request, owner: owner)
+            return result.object?["value"] ?? result
+        } catch let error as NutriError where error.code == "23505" && operation.kind == .insert {
+            // Older app versions could have committed the UUID before creating a server receipt.
+            let filter = ["id": "eq." + operation.entryID, "owner": "eq." + owner]
+            guard let row = try await api.rows("GET", "entries", query: filter, owner: owner).first,
+                  ["day", "grams", "food_id", "recipe_id"].allSatisfy({ (row[$0] ?? .null) == (operation.payload[$0] ?? .null) }) else { throw error }
+            return .array([.object(row)])
+        }
+    }
+}
+
+extension Store {
+    func patchProfile(_ profile: Record, jpeg: Data?, previous: String) async throws {
+        guard let owner else { throw CancellationError() }
+        var profile = profile
+        if let jpeg {
+            let path = owner + "/avatar/" + UUID().uuidString.lowercased() + ".jpg"
+            if demoActive { _ = try await storage("POST", "object/body-photos/" + path, body: jpeg, contentType: "image/jpeg") }
+            profile["avatar_path"] = .string(path)
+        }
+        if demoActive {
+            try await patchPrefs(["profile": .object(profile)])
+            if previous.hasPrefix(owner + "/avatar/"), previous != profile.text("avatar_path") {
+                let body = try JSONEncoder().encode(["prefixes": [previous]])
+                _ = try await storage("DELETE", "object/body-photos", body: body, contentType: "application/json")
+            }
+            return
+        }
+        var (operation, optimistic) = try rpcMutation("merge_prefs", body: ["patch": .object(["profile": .object(profile)])], owner: owner)
+        if jpeg != nil || !previous.isEmpty && previous != profile.text("avatar_path") {
+            operation.avatar = .init(path: profile.text("avatar_path"), jpeg: jpeg, previous: previous.isEmpty ? nil : previous)
+        }
+        _ = try await submit(operation, optimistic: optimistic)
+    }
+}
+
+extension Store {
+    func activeLabels() async throws -> [Record] {
+        guard let owner else { throw CancellationError() }
+        let query = ["archived_at": "is.null", "order": "sort_order.asc,name.asc"]
+        do {
+            let rows = try await read("meal_labels", ["owner": "eq." + owner])
+            return RecordChange.apply(rows.map { RecordChange("meal_labels", after: $0) }, [], table: "meal_labels", query: query)
+        } catch {
+            if (error as? NutriError)?.code == "LOCAL_CACHE_MISS", let rows = cached("meal_labels", query) { return rows }
+            throw error
+        }
+    }
+}
+
+extension Store {
+    var cacheMissMessage: String {
+        tr("Estos datos aún no están guardados en el dispositivo. Abre esta sección con conexión e inténtalo de nuevo.")
+    }
+
+    func readFailure(_ error: Error, as message: String) -> String {
+        (error as? NutriError)?.code == "LOCAL_CACHE_MISS" ? cacheMissMessage : tr(message)
     }
 }

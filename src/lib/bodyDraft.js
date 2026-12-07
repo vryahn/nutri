@@ -1,4 +1,5 @@
 import { matchBodyRow, readBodyDay } from './bodyPhotos.js';
+import { offlineActive, withOfflineBaseline } from './offline.js';
 import { supabase } from './supabase.js';
 
 const storageKey = (owner, day) => `nutri.bodyDraft:${owner}:${day}`;
@@ -39,11 +40,14 @@ export async function saveBodyDraft({ owner, day, base, fields }) {
     const table = supabase.from('body_metrics');
     const deleting = row && !Object.keys(fields.metrics).length && !fields.note && !row.photo_paths?.length;
     const query = row
-      ? matchBodyRow(deleting ? table.delete() : table.update(fields), owner, day, row,
-        deleting ? ['metrics', 'note', 'photo_paths'] : ['metrics', 'note'])
+      ? offlineActive()
+        ? withOfflineBaseline((deleting ? table.delete() : table.update(fields)).eq('id', row.id).eq('owner', owner).eq('day', day), { ...row, owner, day })
+        : matchBodyRow(deleting ? table.delete() : table.update(fields), owner, day, row,
+          deleting ? ['metrics', 'note', 'photo_paths'] : ['metrics', 'note'])
       : table.insert({ owner, day, ...fields });
     const { data, error: writeError } = await query.select('id');
-    if (!row && writeError?.code === '23505') continue;
+    if (!row && writeError?.code === '23505' && !offlineActive()) continue;
+    if (writeError?.code === 'PT409') throw new BodyDraftConflict();
     if (writeError) throw writeError;
     if (data?.length) return { fields, deleted: deleting ? row : null };
   }

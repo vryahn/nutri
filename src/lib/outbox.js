@@ -10,9 +10,9 @@
 // (23505) and is dropped instead of duplicating. An insert already in flight stays
 // ahead of later edits/deletes, including across a reload.
 //
-// Bulk copy/paste and meal templates stay online-only. Day deletion
-// has one queue op with a fixed set of IDs, making remote retries idempotent.
+// Day deletion has one queue op with a fixed set of IDs, making remote retries idempotent.
 import { supabase } from './supabase.js';
+import { directQuery, hasOfflineDependency, offlineActive, retainLegacyEntry } from './offline.js';
 import { cacheGet, cacheSet } from './cache.js';
 
 const KEY = 'nutri.outbox';
@@ -20,6 +20,8 @@ const listeners = new Set();
 let owner = null; // uid stamped on each op; flush skips ops of another user (see below)
 let inflight = null;
 let sending = null;
+let retryTimer;
+let retryWait = 1000;
 
 function read() {
   try { return JSON.parse(localStorage.getItem(KEY) || '[]'); }
@@ -54,7 +56,10 @@ export function onOutbox(fn) {
 /** The signed-in user's uid. Ops are stamped with it so a queue left behind by one
  *  account is never written under another's (entries.owner defaults to auth.uid()). */
 export function setOutboxOwner(uid) {
+  if (owner === uid) return;
   owner = uid;
+  clearTimeout(retryTimer);
+  retryWait = 1000;
 }
 
 function enqueue(next) {
@@ -65,7 +70,11 @@ function enqueue(next) {
 }
 
 export function queueInsert(payload, row) {
-  return enqueue([...ops, { id: payload.id, op: 'insert', owner, payload, row }]);
+  return queueInsertMany([{ payload, row }]);
+}
+
+export function queueInsertMany(items) {
+  return enqueue([...ops, ...items.map(({ payload, row }) => ({ id: payload.id, op: 'insert', owner, payload, row }))]);
 }
 
 /** Patches a row. Only an insert never attempted on the network can be rewritten. */
@@ -182,18 +191,34 @@ const TRANSIENT_CODES = new Set(['42501', 'PGRST301', 'PGRST302']);
 const PERMANENT_CODE = /^(?:[0-9A-Z]{5}|PGRST\d{3})$/;
 const isPermanent = (error) => PERMANENT_CODE.test(error.code || '') && !TRANSIENT_CODES.has(error.code);
 
+function mutationFor(op) {
+  const common = { p_id: op.operationId, p_kind: op.op, p_resource: 'entries', p_body: op.payload ?? null,
+    p_filter: { id: `eq.${op.id}` }, p_expected: null, p_on_conflict: null };
+  if (op.op === 'insert') return { ...common, p_filter: {} };
+  if (op.op === 'update' && op.editId) return { ...common, p_kind: 'rpc', p_resource: 'edit_entry', p_filter: {},
+    p_body: { p_id: op.id, p_edit_id: op.editId, p_expected: op.expected, p_changes: op.payload } };
+  if (op.op === 'reorder') return { ...common, p_kind: 'rpc', p_resource: 'reorder_entries', p_filter: {},
+    p_body: { p_day: op.day, p_changes: op.payload } };
+  if (op.op === 'delete-many') return { ...common, p_kind: 'delete', p_filter: { id: `in.(${op.ids.join(',')})`, day: `eq.${op.day}` } };
+  return common;
+}
+
 async function send(op) {
-  if (op.op === 'insert') return supabase.from('entries').insert({ ...op.payload, owner: op.owner });
+  if (offlineActive() && op.operationId) {
+    const { error, data } = await directQuery(supabase.rpc('offline_mutation', mutationFor(op)), op.owner);
+    return { error, data: data?.value };
+  }
+  if (op.op === 'insert') return directQuery(supabase.from('entries').insert({ ...op.payload, owner: op.owner }));
   if (op.op === 'update' && op.editId) return supabase.rpc('edit_entry', {
     p_id: op.id, p_edit_id: op.editId, p_expected: op.expected, p_changes: op.payload,
   });
-  if (op.op === 'update') return supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner);
+  if (op.op === 'update') return directQuery(supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner));
   if (op.op === 'reorder') return supabase.rpc('reorder_entries', { p_day: op.day, p_changes: op.payload });
   if (op.op === 'delete-many') {
     const request = supabase.from('entries').delete().in('id', op.ids).eq('day', op.day);
-    return request.eq('owner', op.owner);
+    return directQuery(request.eq('owner', op.owner));
   }
-  return supabase.from('entries').delete().eq('id', op.id).eq('owner', op.owner);
+  return directQuery(supabase.from('entries').delete().eq('id', op.id).eq('owner', op.owner));
 }
 
 // Advance the base before removing a confirmed move, a write it depends on, or
@@ -243,9 +268,13 @@ async function drain() {
     const at = ops.findIndex((op) => op.owner === started);
     if (at === -1) break;
     let op = ops[at];
+    if (typeof window !== 'undefined' && globalThis.navigator?.onLine === false) { stopped = true; break; }
+    if (offlineActive() && await hasOfflineDependency([op.payload?.food_id, op.payload?.recipe_id, op.payload?.meal_label_id, op.id].filter(Boolean))) { stopped = true; break; }
+    if (owner !== started) break;
+    if (ops[at] !== op) continue;
     // Persist the attempted flag before sending. A timeout may follow a commit.
-    if (!op.attempted) {
-      op = { ...op, attempted: true };
+    if (!op.attempted || offlineActive() && !op.operationId) {
+      op = { ...op, attempted: true, ...(offlineActive() ? { operationId: op.operationId ?? crypto.randomUUID() } : {}) };
       if (!write(ops.map((queued, i) => i === at ? op : queued))) {
         storageError = true;
         break;
@@ -260,7 +289,8 @@ async function drain() {
     }
     sending = null;
     const failed = error && !(op.op === 'insert' && error.code === DONE);
-    if (failed && (!isPermanent(error) || (op.editId && error.code === 'PGRST202'))) { stopped = true; break; }
+    if (failed && (!isPermanent(error) || ((op.editId || op.operationId) && error.code === 'PGRST202'))) { stopped = true; break; }
+    if (failed && op.operationId && !await retainLegacyEntry(op, mutationFor(op), error)) { storageError = true; break; }
     let remaining = ops.filter((queued) => queued !== op);
     const batch = op.op === 'delete-many';
     if (batch && !failed) {
@@ -268,7 +298,7 @@ async function drain() {
       remaining = remaining.filter((queued) => queued.owner !== started || !ids.has(queued.id)
         || (queued.row?.day && queued.row.day !== op.day));
     }
-    if (failed && op.op === 'insert') {
+    if (failed && op.op === 'insert' && !op.operationId) {
       remaining = remaining.filter((queued) => queued.owner !== started || queued.id !== op.id);
     }
     const removed = ops.length - remaining.length;
@@ -289,8 +319,13 @@ async function drain() {
 /** Sends the queue. Concurrent calls share the in-flight drain. Never throws. */
 export function flushOutbox() {
   if (!inflight) {
+    clearTimeout(retryTimer);
     inflight = drain().then((stopped) => {
       inflight = null;
+      if (typeof window !== 'undefined' && owner && stopped && navigator.onLine !== false) {
+        retryTimer = setTimeout(flushOutbox, retryWait);
+        retryWait = Math.min(retryWait * 2, 30000);
+      } else if (!stopped) retryWait = 1000;
       // Queued while draining, right after the loop saw an empty queue.
       if (!stopped && owner && ops.some((op) => op.owner === owner)) flushOutbox();
     });

@@ -405,7 +405,7 @@ struct TodayView: View {
                     if !desktop && !nutriPhoneLayout { waterPanel }
                     if failedDay == day {
                         VStack(spacing: 8) {
-                            Text(store.tr("No se pudo cargar el día — revisa tu conexión."))
+                            Text(store.offline ? store.cacheMissMessage : store.tr("No se pudo cargar el día — revisa tu conexión."))
                                 .font(.nutriSans(14)).foregroundStyle(palette.text2).multilineTextAlignment(.center)
                             Button(store.tr("Reintentar")) { run { await loadDay() } }
                                 .buttonStyle(NutriButtonStyle(.secondary)).disabled(busy)
@@ -1184,7 +1184,7 @@ struct TodayView: View {
 
     private func loadLabels() async {
         if let cached = store.cached("meal_labels", journalLabelsQuery) { labels = cached }
-        do { labels = try await store.read("meal_labels", journalLabelsQuery) } catch { store.report(error, as: "No se pudieron cargar las etiquetas — revisa tu conexión.") }
+        do { labels = try await store.activeLabels() } catch { store.report(error, as: "No se pudieron cargar las etiquetas — revisa tu conexión.") }
     }
 
     private func loadReference() async {
@@ -1258,6 +1258,7 @@ struct TodayView: View {
         var food: Record?
         if !waterID.isEmpty {
             do { food = try await store.read("foods", ["id": "eq." + waterID]).first(where: Domain.water) }
+            catch let error as NutriError where error.code == "LOCAL_CACHE_MISS" { food = ["id": .string(waterID)] }
             catch let error as URLError where error.code != .cancelled { food = ["id": .string(waterID)] }
         }
         if food == nil {
@@ -2009,7 +2010,7 @@ struct MealLabelsView: View {
     }
 
     private func reload() async throws {
-        labels = try await store.read("meal_labels", journalLabelsQuery)
+        labels = try await store.activeLabels()
         NotificationCenter.default.post(name: .nutriLabelsChanged, object: nil)
     }
 

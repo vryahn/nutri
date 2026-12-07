@@ -481,6 +481,11 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
                 }
                 let rows: [Record]
                 switch (method, table) {
+                case ("POST", "offline_mutation"): return try offlineResponse(fixture: &Self.fixture)
+                case ("POST", _) where url.path.hasPrefix("/rest/v1/rpc/"):
+                    let body = try JSONDecoder().decode(Record.self, from: requestBody())
+                    let value = try Self.fixture.rpc(table, body)
+                    return (200, try JSONEncoder().encode(value))
                 case ("GET", _): rows = Self.fixture.read(table, query)
                 case ("POST", "entries"):
                     let body = try JSONDecoder().decode(JSONValue.self, from: requestBody())
@@ -515,6 +520,10 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
         }
         let table = url.lastPathComponent
         switch (method, url.path) {
+        case ("POST", "/rest/v1/rpc/offline_mutation"):
+            let response = try offlineResponse(fixture: &fixture)
+            try persist()
+            return response
         case ("POST", "/rest/v1/entries"):
             let payload = try JSONDecoder().decode(JSONValue.self, from: requestBody())
             let id = payload.object?.text("id") ?? ""
@@ -540,6 +549,28 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
         case ("GET", _): return (200, try JSONEncoder().encode(fixture.read(table, query)))
         default: throw URLError(.unsupportedURL)
         }
+    }
+
+    private func offlineResponse(fixture: inout DemoData) throws -> (Int, Data) {
+        let request = try JSONDecoder().decode(Record.self, from: requestBody())
+        let resource = request.text("p_resource")
+        let result: JSONValue
+        do {
+            switch request.text("p_kind") {
+            case "rpc": result = try fixture.rpc(resource, request.object("p_body"))
+            case let kind:
+                var query = request.object("p_filter").compactMapValues(\.string)
+                if let conflict = request["p_on_conflict"]?.string { query["on_conflict"] = conflict }
+                if kind == "insert", resource == "entries" { query["on_conflict"] = "id" }
+                let method = kind == "delete" ? "DELETE" : kind == "update" ? "PATCH" : "POST"
+                result = .array(fixture.mutate(method, resource, query: query, body: request["p_body"]).map(JSONValue.object))
+            }
+        } catch let error as NutriError {
+            let payload: Record = ["code": .string(error.code ?? "22023"), "message": .string(error.message)]
+            return (409, try JSONEncoder().encode(payload))
+        }
+        let response: Record = ["value": result, "snapshots": .object([:])]
+        return (200, try JSONEncoder().encode(response))
     }
 
     private struct BodyPhotoServer: Codable {
