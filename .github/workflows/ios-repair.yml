@@ -1,0 +1,63 @@
+name: Verify iPhone repair
+run-name: "ios-repair:${{ inputs.correlation }}:${{ inputs.variant }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Exact commit on main to test
+        required: true
+        type: string
+      variant:
+        description: Baseline or candidate
+        required: true
+        type: choice
+        options: [baseline, candidate]
+      test_ids:
+        description: JSON array of one or two XCTest method identifiers
+        required: true
+        type: string
+      change:
+        description: Candidate JSON object with path, before and after
+        type: string
+        default: ''
+      correlation:
+        description: Unique 64-character hexadecimal request ID
+        required: true
+        type: string
+      original_run_id:
+        description: Original Nutri iPhone CI run ID
+        required: true
+        type: string
+      original_run_attempt:
+        description: Original Nutri iPhone CI run attempt
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'vryahn/nutri' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify selected XCTest methods
+        run: |
+          cp .github/scripts/ios_repair.py "$RUNNER_TEMP/ios_repair.py"
+          /usr/bin/python3 -I "$RUNNER_TEMP/ios_repair.py"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ios-repair-evidence
+          path: ${{ runner.temp }}/evidence.json
+          if-no-files-found: ignore
+          retention-days: 7
