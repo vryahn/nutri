@@ -168,8 +168,13 @@ struct BodyImportRow: Identifiable {
 private struct BodyDraft: Codable, Equatable {
     var metrics: [String: String] = [:]
     var note: String?
+    var startedWithoutBaseline: Bool?
 
     var isEmpty: Bool { metrics.isEmpty && note == nil }
+
+    func requiresColdCapture(_ row: Record?) -> Bool {
+        startedWithoutBaseline == true && row?["_uncached_capture"] != .bool(true)
+    }
 
     func applying(to row: Record?) throws -> (metrics: Record, note: JSONValue) {
         var next = row?.object("metrics") ?? [:]
@@ -846,6 +851,10 @@ struct BodyView: View {
         do {
             let file = try draftFile(owner: owner, day: dayKey)
             var changed = try file?.read() ?? edits
+            if changed.isEmpty, dayCoverageMissing,
+               store.cached("body_metrics", ["day": "eq." + dayKey])?.first == nil {
+                changed.startedWithoutBaseline = true
+            }
             if field == "note" { changed.note = value }
             else { changed.metrics[field] = value }
             try file?.write(changed)
@@ -986,11 +995,14 @@ struct BodyView: View {
                 try Task.checkCancellation()
             }
             #endif
-            let baseline = try await latestRecord(day: key, owner: owner)
-            let next = try snapshot.applying(to: baseline.row)
+            let cached = store.cached("body_metrics", ["day": "eq." + key])?.first
+            let baseline: (row: Record?, unavailable: Bool)
+            if snapshot.requiresColdCapture(cached) { baseline = (cached, true) }
+            else { baseline = try await latestRecord(day: key, owner: owner) }
+            let next = try snapshot.applying(to: baseline.unavailable ? nil : baseline.row)
             let confirmed: Record?
             if baseline.unavailable {
-                confirmed = try await store.captureUncachedBody(key, metrics: next.metrics, note: next.note)
+                confirmed = try await store.captureUncachedBody(key, metrics: next.metrics, note: next.note) ?? baseline.row
             } else if let latest = baseline.row {
                 var patch: Record = [:]
                 if next.metrics != latest.object("metrics") { patch["metrics"] = .object(next.metrics) }
@@ -1147,6 +1159,11 @@ func checkBodyDraftRecovery() throws {
     try disk.write(latestEdit)
     guard try disk.read().isEmpty else {
         throw FeatureError("Module check failed · confirmation removes the body draft")
+    }
+    try disk.write(BodyDraft(metrics: ["peso_kg": "73.1"], startedWithoutBaseline: true))
+    let cold = try disk.read()
+    guard cold.requiresColdCapture(server), !cold.requiresColdCapture(["_uncached_capture": .bool(true)]) else {
+        throw FeatureError("Cold draft must remain guarded after reconnect without overwriting a newly seen row.")
     }
 }
 #endif
