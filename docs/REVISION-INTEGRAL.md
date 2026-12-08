@@ -125,6 +125,8 @@ Cada caso tiene un ID estable, un resultado esperado, un entorno y un responsabl
 
 Para Q-01 a Q-06, repite con un alimento nuevo usado como ingrediente y registrado en Hoy, una receta editada dos veces, peso y nota en Medidas, una excepción de Objetivos, una etiqueta archivada y recuperada, el avatar y un rango guardado de Dashboard. Descarga primero los datos que requiere el editor. Cierra y reabre sin señal antes de reconectar. Comprueba el estado pendiente, la identidad de cada fila, el valor final en otro cliente y el orden de las dependencias. Para Q-06, guarda también una edición incompatible en otra sesión y comprueba que el intento obsoleto queda disponible para revisión y conserva sus datos locales.
 
+En Medidas, repite Q-02 sin haber descargado el día. Abre Medidas en modo avión, escribe la cintura y cierra la app. Debes poder editar sin una alerta modal y recuperar la captura al reabrir sin red. Restablece la conexión y comprueba la cintura en otra sesión. Si el día ya tenía peso, una nota o fotos, deben seguir presentes. Repite con una cintura distinta ya guardada para comprobar el conflicto y la conservación de la captura local.
+
 ### Alimentos
 
 | ID | Caso | Oráculo | Entorno | Resp. |

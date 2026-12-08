@@ -1055,6 +1055,61 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
+    func testUncachedMeasurementsCanBeCapturedOffline() {
+        let fixture = ["--ios-ui-catalog", "--ios-ui-catalog-order=\(UUID().uuidString)"]
+        let offline = "--ios-ui-catalog-offline"
+        let waistID = "body.metric.cintura_cm"
+        let errorTitle = "Error de Nutri"
+
+        func openWaist(in app: XCUIApplication) -> XCUIElement {
+            openProgress("Medidas", in: app)
+            let waist = app.textFields[waistID]
+            if !waist.exists {
+                let more = app.buttons["Más medidas ▾"]
+                reveal(more, in: app)
+                more.tap()
+            }
+            reveal(waist, in: app)
+            return waist
+        }
+
+        let first = launch(demo: true, arguments: fixture + ["--ios-ui-catalog-reset", offline])
+        let waist = openWaist(in: first)
+        XCTAssertTrue(waist.waitForExistence(timeout: 10), first.debugDescription)
+        let enabled = NSPredicate(format: "enabled == true")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: enabled, object: waist)], timeout: 10), .completed)
+        XCTAssertFalse(first.alerts[errorTitle].exists, first.debugDescription)
+        waist.tap()
+        waist.typeText("81")
+        first.buttons["keyboard.done"].tap()
+        XCTAssertFalse(first.alerts[errorTitle].exists, first.debugDescription)
+        first.terminate()
+
+        let captured = NSPredicate(format: "value == %@", "81")
+        let reopened = launch(demo: true, arguments: fixture + [offline])
+        let reopenedWaist = openWaist(in: reopened)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: captured, object: reopenedWaist)], timeout: 10), .completed)
+        XCTAssertFalse(reopened.alerts[errorTitle].exists, reopened.debugDescription)
+        reopened.terminate()
+
+        let connected = launch(demo: true, arguments: fixture)
+        let connectedWaist = openWaist(in: connected)
+        let priorWeight = NSPredicate(format: "value == %@", "72")
+        let weight = connected.textFields["body.metric.peso_kg"]
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: priorWeight, object: weight)], timeout: 15), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: captured, object: connectedWaist)], timeout: 10), .completed)
+        let sync = connected.buttons.matching(NSPredicate(format: "label CONTAINS %@", "pendientes")).firstMatch
+        XCTAssertTrue(sync.waitForNonExistence(timeout: 15), connected.debugDescription)
+        XCTAssertFalse(connected.alerts[errorTitle].exists, connected.debugDescription)
+        connected.terminate()
+
+        let readback = launch(demo: true, arguments: fixture + ["--ios-ui-catalog-order-readback"])
+        let syncedWaist = openWaist(in: readback)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: captured, object: syncedWaist)], timeout: 10), .completed)
+        XCTAssertEqual(readback.textFields["body.metric.peso_kg"].value as? String, "72")
+    }
+
+    @MainActor
     func testBodyDraftSurvivesTerminationDuringSave() {
         let fixture = "--body-draft-qa=" + UUID().uuidString
         let first = launch(demo: true, arguments: [fixture, "--body-draft-hold"])

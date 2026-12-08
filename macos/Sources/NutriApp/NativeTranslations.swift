@@ -5,6 +5,7 @@ let nativeTranslations: [String: String] = [
     "No se pudo abrir la cola de cambios de esta cuenta.": "Could not open this account’s change queue.",
     "Estos datos aún no están guardados en el dispositivo. Abre esta sección con conexión e inténtalo de nuevo.": "This data is not saved on this device yet. Open this section online and try again.",
     "No se pudo guardar el cambio en este dispositivo. Tu borrador sigue abierto.": "Could not save this change on this device. Your draft is still open.",
+    "La medida cambió en otra sesión. Revisa tu cambio guardado en este dispositivo.": "This measurement changed in another session. Review the change saved on this device.",
     "Un cambio requiere revisión. Sigue guardado en este dispositivo.": "A change needs review. It is still saved on this device.",
     "Primero revisa el alimento, la receta o la etiqueta de este registro.": "Review the food, recipe, or label for this entry first.",
     "No se pudo sincronizar un registro. El cambio sigue guardado en este dispositivo.": "Could not sync an entry. The change is still saved on this device.",

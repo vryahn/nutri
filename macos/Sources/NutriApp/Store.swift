@@ -17,6 +17,7 @@ final class Store: ObservableObject {
     @Published private(set) var bodyPhotoOperations: [BodyPhotoOperation] = []
     @Published private(set) var bodyPhotosSyncing = false
     @Published private(set) var bodyPhotoVersion = 0
+    @Published private(set) var bodyRecordVersion = 0
     @Published private(set) var entryVersion = 0
     @Published private(set) var journalCatalog = JournalCatalog()
     @Published private(set) var journalCatalogLoading = false
@@ -78,6 +79,7 @@ final class Store: ObservableObject {
     private var knownRPC: [String: JSONValue] = [:]
     private var confirmedReferences: [String: String] = [:]
     private var bodyPhotoOutbox: BodyPhotoOutbox?
+    private var bodyPrefetchTask: Task<Void, Never>?
     private var bodyPhotoTask: Task<Void, Never>?
     private var bodyPhotoRetry: Task<Void, Never>?
     private var bodyPhotoFailures = 0
@@ -151,6 +153,10 @@ final class Store: ObservableObject {
         offline = true
         networkAvailable = false
         activate(auth)
+    }
+
+    func acknowledgeBodyFixture(_ capture: RecordMutation, row: Record) throws {
+        try acknowledgeRecord(capture, value: .array([.object(row)]), snapshots: [:])
     }
 
     #if os(iOS)
@@ -283,6 +289,8 @@ final class Store: ObservableObject {
         drainTask = nil
         retryTask?.cancel()
         retryTask = nil
+        bodyPrefetchTask?.cancel()
+        bodyPrefetchTask = nil
         bodyPhotoTask?.cancel()
         bodyPhotoTask = nil
         bodyPhotoRetry?.cancel()
@@ -326,6 +334,7 @@ final class Store: ObservableObject {
         guard let uid = owner else { return }
         flushBodyPhotos()
         refreshJournalCatalog()
+        prefetchBodyCoverage()
         do {
             let rows = try await read("prefs", ["select": "data"])
             if owner == uid {
@@ -370,8 +379,9 @@ final class Store: ObservableObject {
             errorMessage = message
             return
         }
+        guard (error as? NutriError)?.code != "LOCAL_CACHE_MISS" else { return }
         // A deliberate local NutriError (no status/code) already carries its own message.
-        let local = (error as? NutriError).map { $0.status == nil && ($0.code == nil || $0.code == "LOCAL_CACHE_MISS") } ?? false
+        let local = (error as? NutriError).map { $0.status == nil && $0.code == nil } ?? false
         errorMessage = tr(local ? error.localizedDescription : (message ?? error.localizedDescription))
     }
 
@@ -434,6 +444,10 @@ final class Store: ObservableObject {
                outbox?.operations.contains(where: { $0.row?.text("day") == String(day.dropFirst(3)) }) == true {
                 return project([], table, query)
             }
+            if table == "body_metrics", query == Self.bodyHistoryQuery() {
+                let localRows = project([], table, query)
+                return localRows.isEmpty ? nil : localRows
+            }
             return known ? project([], table, query) : nil
         }
         guard let complete else { return nil }
@@ -486,6 +500,50 @@ final class Store: ObservableObject {
             try cache?.write(key, row.map { [$0] } ?? [])
         }
         dayCacheVersion[key, default: 0] += 1
+    }
+
+    var bodyDraftDirectory: URL { root }
+
+    static func isMissingOfflineData(_ error: Error) -> Bool {
+        (error as? NutriError)?.code == "LOCAL_CACHE_MISS" || transportFailure(error)
+    }
+
+    static func bodyHistoryQuery() -> [String: String] {
+        ["select": "day,metrics", "day": "gte.\(Day.key(addingDays(-179, to: Date())))", "order": "day.asc"]
+    }
+
+    func captureUncachedBody(_ day: String, metrics: Record, note: JSONValue) async throws -> Record? {
+        guard let owner, Day.date(day).map(Day.key) == day else { throw CancellationError() }
+        guard !metrics.isEmpty || note.string?.isEmpty == false else { return nil }
+        guard metrics.values.allSatisfy({ value in
+            if case .number(let number) = value { return number.isFinite && number >= 0 }
+            return false
+        }) else { throw NutriError("Valor inválido.") }
+        let id = UUID()
+        var row: Record = ["id": .string(id.uuidString.lowercased()), "owner": .string(owner), "day": .string(day),
+                           "metrics": .object(metrics), "_uncached_capture": .bool(true)]
+        if let value = note.string { row["note"] = .string(value) }
+        var operation = RecordMutation(id: id, owner: owner, kind: .upsert, resource: "body_metrics", body: .object(row),
+            onConflict: "owner,day", changes: [RecordChange("body_metrics", keys: ["owner", "day"], after: row)])
+        operation.uncachedBodyCapture = true
+        let result = try await submit(operation, optimistic: .array([.object(row)]))
+        return result.array?.first?.object
+    }
+
+    static func bodyRecordFilter(_ row: Record, fields: [String]) throws -> [String: String] {
+        let id = row.text("id")
+        guard !id.isEmpty else { throw FeatureError("Registro no disponible.") }
+        var filter = ["id": "eq.\(id)"]
+        for field in fields {
+            switch row[field] {
+            case nil, .null: filter[field] = "is.null"
+            case let .string(value): filter[field] = "eq.\(value)"
+            case let value?:
+                let data = try JSONEncoder().encode(value)
+                filter[field] = "eq." + String(decoding: data, as: UTF8.self)
+            }
+        }
+        return filter
     }
 
     static func bodyPhotosQuery(_ day: String) -> [String: String] {
@@ -581,9 +639,7 @@ final class Store: ObservableObject {
             do { try cache?.write(key, rows) } catch { report(error) }
             return project(rows, table, query)
         } catch {
-            let code = (error as? NutriError)?.status ?? 0
-            let transport = error is URLError && (error as? URLError)?.code != .cancelled
-            if allowCached, identity == current, transport || code >= 500 {
+            if allowCached, identity == current, Self.transportFailure(error) {
                 offline = true
                 if let rows = cached(table, query) { return rows }
                 throw cacheMiss()
@@ -748,6 +804,23 @@ final class Store: ObservableObject {
         flush(resetBackoff: true)
         flushBodyPhotos()
         refreshJournalCatalog(restart: reconnected)
+        prefetchBodyCoverage()
+    }
+
+    private func prefetchBodyCoverage() {
+        guard owner != nil, networkAvailable, !demoActive, !usesUITestFixture, bodyPrefetchTask == nil else { return }
+        let today = ["day": "eq." + Day.key(.now)]
+        let queries = [today, Self.bodyHistoryQuery()].filter { cache?.read(AccountCache.key("body_metrics", $0)) == nil }
+        guard !queries.isEmpty else { return }
+        let current = identity
+        bodyPrefetchTask = Task {
+            defer { if identity == current { bodyPrefetchTask = nil } }
+            for query in queries where identity == current && !Task.isCancelled {
+                do { _ = try await read("body_metrics", query) }
+                catch let error as NutriError where error.code == Supabase.sessionExpiredCode { report(error); return }
+                catch {}
+            }
+        }
     }
 
     private func legacyJournalCatalog() -> JournalCatalog {
@@ -1141,7 +1214,11 @@ private extension Store {
         "save_target_phase_checked", "save_target_override_checked", "delete_target_override", "restore_target_override", "save_targets_wizard"]
 
     static func transportFailure(_ error: Error) -> Bool {
-        if let url = error as? URLError { return url.code != .cancelled }
+        if let url = error as? URLError {
+            return [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+                    .cannotConnectToHost, .dnsLookupFailed, .resourceUnavailable, .dataNotAllowed,
+                    .internationalRoamingOff].contains(url.code)
+        }
         let status = (error as? NutriError)?.status ?? 0
         return status >= 500 || status == 408 || status == 429
     }
@@ -1445,7 +1522,12 @@ private extension Store {
             operation.attempted = true
             try recordOutbox?.save(operation)
             try await uploadAvatar(operation, using: api)
-            let response = try await api.rpc("offline_mutation", operation.request, owner: operation.owner)
+            let response: JSONValue
+            if let capture = operation.bodyCaptureRequest {
+                response = try await api.rpc("offline_body_capture", capture, owner: operation.owner)
+            } else {
+                response = try await api.rpc("offline_mutation", operation.request, owner: operation.owner)
+            }
             guard identity == current, !Task.isCancelled, !signingOut else { return false }
             let value = response.object?["value"] ?? response
             let snapshots = response.object?.object("snapshots") ?? [:]
@@ -1464,6 +1546,7 @@ private extension Store {
                     operation.failure = tr(error.localizedDescription)
                     try recordOutbox?.save(operation)
                     changedRecords()
+                    if operation.resource == "body_metrics" { bodyRecordVersion += 1 }
                     mutationWaiters.removeValue(forKey: operation.id)?.resume(throwing: error)
                     toast(tr("Un cambio requiere revisión. Sigue guardado en este dispositivo."))
                     return true
@@ -1579,8 +1662,14 @@ private extension Store {
             try cache?.write(AccountCache.key("prefs", ["select": "data"]), [["data": .object(data)]])
         }
         let stagedOperations: [RecordMutation] = recordOutbox?.operations ?? []
-        let remaining = stagedOperations.filter { $0.id != operation.id }.map { staged -> RecordMutation in
+        var confirmedBody = operation.uncachedBodyCapture == true ? changes.first?.after : nil
+        let remaining = try stagedOperations.filter { $0.id != operation.id }.map { staged -> RecordMutation in
             guard !staged.attempted else { return staged }
+            if let baseline = confirmedBody,
+               let rebased = try rebaseBodyEdit(staged, onto: baseline) {
+                if rebased.failure == nil { confirmedBody = rebased.changes.first?.after }
+                return rebased
+            }
             var next = staged
             if let expected = staged.expected,
                let local = operation.changes.first(where: { change in
@@ -1614,7 +1703,37 @@ private extension Store {
         confirmedReferences.merge(replacements.filter { $0.key.hasPrefix("local:") || UUID(uuidString: $0.key) != nil }) { _, new in new }
         recordCacheVersion += 1
         changedRecords()
+        if operation.resource == "body_metrics" { bodyRecordVersion += 1 }
         flushBodyPhotos(resetBackoff: false)
+    }
+
+    func rebaseBodyEdit(_ operation: RecordMutation, onto baseline: Record) throws -> RecordMutation? {
+        guard operation.resource == "body_metrics", operation.kind == .update, let change = operation.changes.first,
+              let before = change.before, let after = change.after, before["_uncached_capture"] == .bool(true),
+              before.text("day") == baseline.text("day"), var patch = operation.body?.object else { return nil }
+        var result = operation
+        let conflict = tr("La medida cambió en otra sesión. Revisa tu cambio guardado en este dispositivo.")
+        if patch["metrics"] != nil {
+            let previous = before.object("metrics"), edited = after.object("metrics")
+            var metrics = baseline.object("metrics")
+            for key in Set(previous.keys).union(edited.keys) where previous[key] != edited[key] {
+                guard metrics[key] == previous[key] || metrics[key] == edited[key] else {
+                    result.failure = conflict
+                    return result
+                }
+                metrics[key] = edited[key]
+            }
+            patch["metrics"] = .object(metrics)
+        }
+        if let note = patch["note"], (baseline["note"] ?? .null) != (before["note"] ?? .null), (baseline["note"] ?? .null) != note {
+            result.failure = conflict
+            return result
+        }
+        result.body = .object(patch)
+        result.filter = try Self.bodyRecordFilter(baseline, fields: Array(patch.keys))
+        result.expected = Dictionary(uniqueKeysWithValues: patch.keys.map { ($0, baseline[$0] ?? .null) })
+        result.changes = [RecordChange("body_metrics", before: baseline, after: baseline.merging(patch) { _, new in new })]
+        return result
     }
 
     func replaceReferences(_ value: JSONValue, in replacements: [String: String]) -> JSONValue {

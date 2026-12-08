@@ -3,6 +3,7 @@ import { useEffect, useState, useSyncExternalStore, lazy, Suspense } from 'react
 import { Routes, Route, Navigate, NavLink, useLocation, useMatch } from 'react-router-dom';
 import { CalendarDays, Apple, ChefHat, Target, BarChart3, Ruler, MoreHorizontal, Plus } from 'lucide-react';
 import { supabase, isDemo, isSeedingDemo } from './lib/supabase.js';
+import { recoverUnseenBodyDrafts } from './lib/bodyDraft.js';
 import { getSessionCache, setCacheOwner } from './lib/cache.js';
 import { setCatalogOwner } from './lib/catalog.js';
 import { flushOutbox, onOutbox, outboxOps, setOutboxOwner } from './lib/outbox.js';
@@ -54,6 +55,9 @@ function useSession() {
     });
     return () => sub.subscription.unsubscribe();
   }, []);
+
+  const owner = session?.user?.id;
+  useEffect(() => { if (owner) void recoverUnseenBodyDrafts(owner); }, [owner]);
 
   // Registers the user to persist language and units in prefs (cross-device)
   // and applies prefs.data.{lang,units} if they differ from what localStorage detected.
@@ -235,8 +239,8 @@ function queuedOperationLabel({ mutation, localResult }) {
     foods: 'Alimentos', entries: 'Hoy', recipes: 'Recetas', body_metrics: 'Medidas', meal_labels: 'Etiquetas',
     merge_prefs: 'Preferencias', targets: 'Objetivos',
   };
-  const key = mutation.p_resource.includes('target') ? 'targets' : mutation.p_resource.includes('recipe') ? 'recipes' : mutation.p_resource;
-  const name = body?.name || body?.day || body?.p_name || body?.p_row?.day || body?.p_valid_from || body?.p_new_valid_from || localResult?.recipe?.name;
+  const key = mutation.p_resource === 'offline_body_capture' ? 'body_metrics' : mutation.p_resource.includes('target') ? 'targets' : mutation.p_resource.includes('recipe') ? 'recipes' : mutation.p_resource;
+  const name = body?.name || body?.day || body?.p_name || body?.p_row?.day || body?.p_valid_from || body?.p_new_valid_from || body?.p_day || localResult?.recipe?.name;
   const label = t(labels[key] || 'Cambio');
   return name ? `${label} · ${name}` : label;
 }

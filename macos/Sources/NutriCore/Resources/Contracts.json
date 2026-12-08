@@ -754,6 +754,7 @@
     "Intervalo inválido": "Invalid range",
     "Elige un intervalo de días terminados o usa el rango Hoy.": "Choose a range of completed days or use the Today preset.",
     "El borrado del día está pendiente de sincronización.": "Day deletion is waiting to sync.",
+    "Este día aún no está descargado. Puedes registrar medidas y una nota.": "This day hasn’t been downloaded yet. You can record measurements and a note.",
     "No se pudieron cargar las medidas.": "Measurements could not be loaded.",
     "Borrador de medidas pendiente de guardar.": "A measurements draft is waiting to save.",
     "Las medidas cambiaron en otra sesión. Tu borrador sigue disponible.": "Measurements changed in another session. Your draft is still available.",

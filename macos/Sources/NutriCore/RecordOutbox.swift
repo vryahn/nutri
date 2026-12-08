@@ -16,6 +16,7 @@ public struct RecordMutation: Codable, Identifiable, Sendable {
     public var failure: String?
     public var attempted = false
     public var avatar: Avatar?
+    public var uncachedBodyCapture: Bool?
 
     public struct Avatar: Codable, Sendable {
         public let path: String
@@ -39,6 +40,12 @@ public struct RecordMutation: Codable, Identifiable, Sendable {
         self.expected = expected
         self.onConflict = onConflict
         self.changes = changes
+    }
+
+    public var bodyCaptureRequest: Record? {
+        guard uncachedBodyCapture == true, let row = body?.object else { return nil }
+        return ["p_id": .string(id.uuidString.lowercased()), "p_day": .string(row.text("day")),
+                "p_metrics": .object(row.object("metrics")), "p_note": row["note"] ?? .null]
     }
 
     public var request: Record {
@@ -126,7 +133,10 @@ public struct RecordChange: Codable, Sendable {
             if let index, change.after == nil { result.remove(at: index); continue }
             guard let after = change.after else { continue }
             let previous = index.map { result[$0] } ?? [:]
-            let merged = previous.merging(after) { _, new in new }
+            var merged = previous.merging(after) { _, new in new }
+            if table == "body_metrics", change.before == nil, after["_uncached_capture"] == .bool(true) {
+                merged["metrics"] = .object(previous.object("metrics").merging(after.object("metrics")) { _, new in new })
+            }
             guard matches(merged, query, unknownMatches: index != nil) else {
                 if let index { result.remove(at: index) }
                 continue

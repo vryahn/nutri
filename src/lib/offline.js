@@ -1,12 +1,13 @@
-import { filtersFrom, getProjection, insertedEntryRows, matchesOfflineFilter, readFilters, recipeEffects, rowsOf, selectRows, targetEffects } from './offlineProjection.js';
+import { bodyCaptureEffect, filtersFrom, getProjection, insertedEntryRows, matchesOfflineFilter, readFilters, rebaseBodyCapture, recipeEffects, rowsOf, selectRows, targetEffects } from './offlineProjection.js';
 
 const TABLES = new Set(['foods', 'entries', 'recipes', 'recipe_items', 'targets', 'body_metrics', 'meal_labels']);
 const WRITE_RPCS = new Set(['merge_prefs', 'save_recipe_checked', 'delete_recipe_with_snapshot', 'restore_recipe',
-  'save_target_phase_checked', 'save_target_override_checked', 'delete_target_override', 'restore_target_override', 'save_targets_wizard']);
+  'offline_body_capture', 'save_target_phase_checked', 'save_target_override_checked', 'delete_target_override', 'restore_target_override', 'save_targets_wizard']);
 const READ_RPCS = new Set(['target_edit_rows', 'targets_wizard_snapshot', 'recipe_edit_snapshot']);
 const READ_TABLES = new Set([...TABLES, 'prefs', 'entry_nutrients', 'recipe_per_100g', 'daily_totals']);
 const MAX_SNAPSHOTS = 128;
 const CACHE_MISS = 'LOCAL_CACHE_MISS';
+const BODY_CAPTURE = 'offline_body_capture';
 const BYPASS = 'x-nutri-direct';
 const BASELINE = 'x-nutri-baseline';
 const DIRECT_OWNER = 'x-nutri-direct-owner';
@@ -36,6 +37,7 @@ export function subscribeOffline(listener) {
 }
 export const offlineActive = () => !!active;
 export const getOfflineAvatar = (path) => active?.operations.findLast(op => op.attachment?.path === path)?.attachment?.blob ?? null;
+export const withOfflineOwner = (query, owner) => query.setHeader ? query.setHeader(DIRECT_OWNER, owner) : query;
 export const withOfflineBaseline = (query, row) => query.setHeader(BASELINE, encodeURIComponent(JSON.stringify(row)));
 export function directQuery(query, owner) {
   if (!query.setHeader) return query;
@@ -133,6 +135,10 @@ const storageError = () => errorResponse('LOCAL_STORAGE_ERROR', 'Unable to durab
 const cacheError = () => errorResponse(CACHE_MISS, 'Open this record online to download its current data');
 const canNetwork = () => globalThis.navigator?.onLine !== false;
 const optimistic = (scope) => scope.operations.filter(op => !op.error);
+export const isOfflineCacheMiss = error => error?.code === CACHE_MISS;
+export const hasPendingBodyCapture = (owner, day) => active?.owner === owner && optimistic(active).some(op =>
+  op.mutation.p_resource === BODY_CAPTURE && op.mutation.p_body.p_day === day);
+
 
 function byResource(scope, resource) {
   return [...scope.reads.values()].filter(record => record.resource === resource);
@@ -263,7 +269,8 @@ async function read(scope, resource, url, init) {
     const base = cachedBase(scope, resource, key, params);
     const current = optimistic(scope);
     const value = projection(base, current);
-    if (base !== undefined || (value != null && !Array.isArray(value)) || (comparisonOnId(params) && value?.length)) return render(value);
+    const bodyDay = resource === 'body_metrics' && params.get('day')?.startsWith('eq.') && params.get('owner') === `eq.${scope.owner}`;
+    if (base !== undefined || (value != null && !Array.isArray(value)) || ((comparisonOnId(params) || bodyDay) && value?.length)) return render(value);
     return cacheError();
   };
   if (!canNetwork()) return fromCache();
@@ -334,6 +341,15 @@ function exactBase(scope, url, resource) {
 
 function prepareRpc(scope, op, baseline) {
   const { p_resource: resource, p_body: body } = op.mutation;
+  if (resource === BODY_CAPTURE) {
+    if (typeof body.p_id !== 'string' || typeof body.p_day !== 'string') return CACHE_MISS;
+    const row = { id: body.p_id, owner: scope.owner, day: body.p_day, metrics: body.p_metrics };
+    if (body.p_note != null) row.note = body.p_note;
+    op.localResult = [row];
+    op.provides = [row.id];
+    op.effects = [bodyCaptureEffect(row)];
+    return;
+  }
   if (resource === 'merge_prefs') {
     const base = byResource(scope, 'prefs').sort((a, b) => a.updated - b.updated).at(-1);
     if (base) {
@@ -402,7 +418,7 @@ function resultResponse(op, result, url, headers, pending = false) {
 async function save(scope, resource, rpc, url, init, attachment) {
   if (scope !== active) return sessionError();
   const mutation = parseMutation(resource, rpc, url, init, scope.owner);
-  const op = { id: mutation.p_id, owner: scope.owner, mutation, created: Date.now(), endpoint: `${url.origin}/rest/v1/rpc/offline_mutation`,
+  const op = { id: resource === BODY_CAPTURE ? mutation.p_body?.p_id : mutation.p_id, owner: scope.owner, mutation, created: Date.now(), endpoint: `${url.origin}/rest/v1/rpc/${resource === BODY_CAPTURE ? BODY_CAPTURE : 'offline_mutation'}`,
     apiKey: new Headers(init.headers).get('apikey'), attachment };
   const headers = new Headers(init.headers);
   if (rpc) {
@@ -438,7 +454,25 @@ async function save(scope, resource, rpc, url, init, attachment) {
   }
   // The first surviving durable copy is the operation itself. UI changes only after commit.
   try {
-    op.order = await transaction(['journal'], 'readwrite', tx => tx.objectStore('journal').add(op));
+    if (resource === BODY_CAPTURE) {
+      let existing;
+      await transaction(['journal'], 'readwrite', tx => {
+        const store = tx.objectStore('journal');
+        const find = store.index('owner').getAll(scope.owner);
+        find.onsuccess = () => {
+          existing = find.result.find(row => row.id === op.id);
+          if (existing) return;
+          const add = store.add(op);
+          add.onsuccess = () => { op.order = add.result; };
+        };
+      });
+      if (existing) {
+        if (scope !== active) return sessionError();
+        if (JSON.stringify(existing.mutation.p_body) !== JSON.stringify(op.mutation.p_body)) return errorResponse('PT409', 'Capture identifier already used');
+        if (existing.error) return localResponse(existing.error, 409);
+        return resultResponse(existing, existing.localResult, url, headers, true);
+      }
+    } else op.order = await transaction(['journal'], 'readwrite', tx => tx.objectStore('journal').add(op));
   } catch { safeStorageError(scope); return storageError(); }
   if (scope !== active) return sessionError();
   scope.version++;
@@ -475,6 +509,7 @@ export async function offlineFetch(input, init = {}) {
   }
   const scope = active;
   if (!resource) return url.pathname.startsWith('/storage/v1/') ? network(input, init, undefined, 10000) : fetch(input, init);
+  if (headers.has(DIRECT_OWNER) && scope?.owner !== headers.get(DIRECT_OWNER)) return sessionError();
   if (!scope) {
     if ((!type && TABLES.has(resource) && ['POST', 'PATCH', 'DELETE'].includes(init.method)) || WRITE_RPCS.has(resource)) return sessionError();
     return fetch(input, init);
@@ -511,6 +546,7 @@ function changesWithReceipt(op, receipt) {
   const result = op.mutation.p_resource === 'targets' && op.mutation.p_kind === 'update'
     ? rowsOf(receipt.value).map(row => receipt.snapshots?.targets?.find(target => target.id === row.id) ?? row) : receipt.value;
   const confirmed = { ...op, result, confirmation: receipt.snapshots };
+  if (op.mutation.p_resource === BODY_CAPTURE) confirmed.effects = rowsOf(result).map(row => bodyCaptureEffect(row, { confirmed: true }));
   if (receipt.snapshots?.recipe?.recipe && op.recipeSnapshot) {
     confirmed.effects = recipeEffects({ ...confirmed, recipeSnapshot: receipt.snapshots.recipe }, op.owner);
   }
@@ -604,6 +640,14 @@ async function acknowledge(scope, op, receipt) {
         store.put(next);
         reads.push(next);
       }
+      if (op.mutation.p_resource === BODY_CAPTURE && confirmed.result?.[0]) {
+        const row = confirmed.result[0];
+        const params = new URLSearchParams({ day: `eq.${row.day}`, owner: `eq.${scope.owner}`, select: '*' });
+        const record = { owner: scope.owner, resource: 'body_metrics', key: `body_metrics?${params}`, params: String(params),
+          data: [row], complete: true, updated: Date.now() };
+        store.put(record);
+        reads.push(record);
+      }
       if (confirmed.recipeSnapshot?.recipe?.id && receipt.snapshots?.recipe) {
         const params = new URLSearchParams({ arguments: JSON.stringify({ p_recipe_id: confirmed.recipeSnapshot.recipe.id }) });
         const record = { owner: scope.owner, resource: 'recipe_edit_snapshot', key: `recipe_edit_snapshot?${params}`, params: String(params),
@@ -613,8 +657,10 @@ async function acknowledge(scope, op, receipt) {
       }
     };
     allOps.onsuccess = () => {
+      let bodyRow = op.mutation.p_resource === BODY_CAPTURE ? confirmed.result?.[0] : null;
       for (const candidate of allOps.result.filter(candidate => candidate.order > op.order)) {
-        const next = rebaseAfter(confirmed, candidate);
+        let next = rebaseAfter(confirmed, candidate);
+        if (bodyRow) ({ candidate: next, actual: bodyRow } = rebaseBodyCapture(next, op.mutation.p_body.p_id, bodyRow));
         if (next === candidate) continue;
         journal.put(next);
         updates.push(next);
@@ -722,7 +768,7 @@ async function drain(scope) {
       if (scope !== active) return false;
       response = await network(op.endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Profile': 'nutri',
-          apikey: op.apiKey, Authorization: `Bearer ${scope.token}` }, body: JSON.stringify(op.mutation),
+          apikey: op.apiKey, Authorization: `Bearer ${scope.token}` }, body: JSON.stringify(op.mutation.p_resource === BODY_CAPTURE ? op.mutation.p_body : op.mutation),
       }, scope.controller.signal);
     } catch { return true; }
     if (scope !== active) return false;

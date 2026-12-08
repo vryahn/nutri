@@ -1,5 +1,5 @@
 import { matchBodyRow, readBodyDay } from './bodyPhotos.js';
-import { offlineActive, withOfflineBaseline } from './offline.js';
+import { isOfflineCacheMiss, offlineActive, withOfflineBaseline, withOfflineOwner } from './offline.js';
 import { supabase } from './supabase.js';
 
 const storageKey = (owner, day) => `nutri.bodyDraft:${owner}:${day}`;
@@ -29,9 +29,25 @@ export function writeBodyDraft(owner, day, draft) {
 
 export class BodyDraftConflict extends Error {}
 
-export async function saveBodyDraft({ owner, day, base, fields }) {
+// With no downloaded row, only values explicitly added to the draft can be
+// applied. In particular, blank inputs do not represent known deletions.
+async function captureWithoutBaseline(owner, day, base, fields, captureId) {
+  const metrics = Object.fromEntries(Object.entries(fields.metrics).filter(([key, value]) => value !== base.metrics[key]));
+  const note = fields.note === base.note ? null : fields.note;
+  if (!Object.keys(metrics).length && note == null) return { fields: base };
+  const { error } = await withOfflineOwner(supabase.rpc('offline_body_capture', {
+    p_id: captureId ?? crypto.randomUUID(), p_day: day, p_metrics: metrics, p_note: note,
+  }), owner);
+  if (error?.code === 'PT409') throw new BodyDraftConflict();
+  if (error) throw error;
+  return { fields };
+}
+
+export async function saveBodyDraft({ owner, day, base, fields, captureId }) {
+  if (captureId) return captureWithoutBaseline(owner, day, base, fields, captureId);
   for (let attempt = 0; attempt < 3; attempt++) {
     const { data: row, error } = await readBodyDay(owner, day);
+    if (isOfflineCacheMiss(error)) return captureWithoutBaseline(owner, day, base, fields, captureId);
     if (error) throw error;
     const current = bodyFields(row);
     if (sameBodyFields(current, fields)) return { fields };
@@ -52,4 +68,27 @@ export async function saveBodyDraft({ owner, day, base, fields }) {
     if (data?.length) return { fields, deleted: deleting ? row : null };
   }
   throw new BodyDraftConflict();
+}
+
+// The form stages immediately. Recover an unseen capture even when the next
+// launch opens a different route before the blur/hide commit had time to finish.
+export async function recoverUnseenBodyDrafts(owner) {
+  const prefix = storageKey(owner, '');
+  let days;
+  try {
+    days = Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+  } catch { return; }
+  for (const day of days) {
+    const draft = readBodyDraft(owner, day);
+    if (!draft?.captureId) continue;
+    try {
+      const saved = await saveBodyDraft(draft);
+      const latest = readBodyDraft(owner, day);
+      if (latest?.captureId !== draft.captureId) continue;
+      const unchanged = latest.writer === draft.writer && sameBodyFields(latest.base, draft.base) && sameBodyFields(latest.fields, draft.fields);
+      // Once accepted, this capture ID belongs to the exact original payload.
+      // Any newer same-ID draft keeps its edits with a checked baseline.
+      writeBodyDraft(owner, day, unchanged ? null : { ...latest, base: saved.fields, captureId: undefined });
+    } catch { /* The draft is still available in Body and conflicts in the shared journal. */ }
+  }
 }

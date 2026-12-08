@@ -25,6 +25,8 @@ Los contratos `save_recipe_atomic` y `replace_phase_atomic` siguen disponibles p
 
 El aviso `auth_allow_anonymous_sign_ins` de Supabase es esperado para los comprobantes. Las demos usan el rol `authenticated` con un UID propio. La política permite a cada cuenta acceder solo a sus comprobantes y el RPC se concede únicamente a ese rol. [Sesiones anónimas de Supabase](https://supabase.com/docs/guides/auth/auth-anonymous)
 
+`offline_body_capture` recibe solo los campos capturados cuando el día carece de datos descargados. Inserta una fila o la integra bajo bloqueo con la existente y devuelve su identidad confirmada. Si el campo ya tenía otro valor, devuelve `PT409` y revierte la escritura. El comprobante se guarda en la misma transacción. [Migración 032](../supabase/migrations/032_offline_body_capture.sql) · [Prueba con rollback](../supabase/tests/032_offline_body_capture_rollback.sql)
+
 **Recuperación de fotos.** Cada cliente guarda la operación en el dispositivo antes de enviar el archivo. Los reintentos reutilizan su ruta y actualizan solo esa referencia al releer la fila del día. Ante una respuesta perdida, el cliente contrasta la existencia con los metadatos de Storage y, para una subida ambigua, verifica los bytes. Una descarga autenticada puede seguir devolviendo una copia en caché justo después de borrar el objeto. [Web](../src/lib/bodyPhotos.js) · [Swift](../macos/Sources/NutriCore/BodyPhotos.swift)
 
 Reglas que afectan a varias rutas

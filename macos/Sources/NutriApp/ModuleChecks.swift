@@ -117,6 +117,7 @@ func runModuleChecks() async throws {
     try checkJournalFidelity()
     try await checkJournalCatalog()
     try await checkOfflineStore()
+    try await checkUncachedBodyCapture()
     print("Nutri module checks passed")
 }
 
@@ -158,6 +159,58 @@ private func checkOfflineStore() async throws {
         _ = try await different.read("entry_nutrients", Store.entriesQuery(day))
         throw FeatureError("Offline store represented an unopened day as empty.")
     } catch let error as NutriError where error.code == "LOCAL_CACHE_MISS" {}
+}
+
+
+@MainActor
+private func checkUncachedBodyCapture() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent("nutri-body-capture-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = UUID().uuidString.lowercased()
+    let auth = try JSONDecoder().decode(AuthSession.self, from: Data("""
+    {"access_token":"fixture","refresh_token":"fixture","expires_in":3600,"user":{"id":"\(owner)"}}
+    """.utf8))
+    let day = Day.key(.now)
+    let query = ["day": "eq." + day]
+    let store = Store(offlineFixture: auth, root: root)
+    do {
+        _ = try await store.read("body_metrics", query)
+        throw FeatureError("Unseen body day must not look confirmed empty.")
+    } catch let error as NutriError where error.code == "LOCAL_CACHE_MISS" { store.report(error) }
+    guard store.errorMessage == nil else { throw FeatureError("Unseen body day must not present a global alert.") }
+    _ = try await store.captureUncachedBody(day, metrics: [:], note: .null)
+    guard store.pending == 0 else { throw FeatureError("Clearing unseen values must not enqueue a deletion or insert.") }
+    let captured = try await store.captureUncachedBody(day, metrics: ["peso_kg": .number(72)], note: .null)
+    let reopened = Store(offlineFixture: auth, root: root)
+    let provisional = try await reopened.read("body_metrics", query).first
+    let history = try await reopened.read("body_metrics", Store.bodyHistoryQuery())
+    let queued = try RecordOutbox(directory: root, owner: owner).operations
+    guard let capture = queued.first, let provisional, let captured, reopened.pending == 1,
+          provisional.text("id") == captured.text("id"), history.first?.object("metrics").number("peso_kg") == 72,
+          capture.bodyCaptureRequest == ["p_id": captured["id"] ?? .null, "p_day": .string(day), "p_metrics": .object(["peso_kg": .number(72)]), "p_note": .null] else {
+        throw FeatureError("Cold capture must survive restart with a sparse body RPC and appear in local history.")
+    }
+
+    let filter = try Store.bodyRecordFilter(provisional, fields: ["metrics"])
+    guard let edited = try await reopened.update("body_metrics", filter, ["metrics": .object(["peso_kg": .number(73)])]).first else {
+        throw FeatureError("Cold capture cannot be edited before it synchronizes.")
+    }
+    _ = try await reopened.update("body_metrics", Store.bodyRecordFilter(edited, fields: ["metrics"]),
+                                  ["metrics": .object(["peso_kg": .number(73), "cintura_cm": .number(89)])])
+    let remoteID = UUID().uuidString.lowercased()
+    let remoteMetrics: Record = ["peso_kg": .number(72), "grasa_pct": .number(24), "cintura_cm": .number(80)]
+    let remote: Record = ["id": .string(remoteID), "owner": .string(owner), "day": .string(day), "metrics": .object(remoteMetrics),
+                          "note": .string("Conservar"), "photo_paths": .array([.string(owner + "/fixture.jpg")])]
+    try reopened.acknowledgeBodyFixture(capture, row: remote)
+    let rebased = try RecordOutbox(directory: root, owner: owner).operations
+    let visible = try await reopened.read("body_metrics", query).first
+    let expectedMetrics = remoteMetrics.merging(["peso_kg": .number(73)]) { _, new in new }
+    guard rebased.count == 2, rebased.first?.filter["id"] == "eq." + remoteID,
+          rebased.first?.expected == ["metrics": .object(remoteMetrics)], rebased.first?.body?.object?.object("metrics") == expectedMetrics,
+          rebased.last?.failure != nil, visible?.text("id") == remoteID, visible?.object("metrics") == expectedMetrics,
+          visible?["note"] == remote["note"], visible?["photo_paths"] == remote["photo_paths"] else {
+        throw FeatureError("Follow-up edits must use the real ID, keep untouched data and refuse a conflicting unseen field.")
+    }
 }
 
 #endif

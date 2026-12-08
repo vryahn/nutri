@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, Upload, Camera, X, Star, Moon, HelpCircle } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { supabase, isDemo } from '../lib/supabase.js';
+import { hasPendingBodyCapture, isOfflineCacheMiss, subscribeOffline } from '../lib/offline.js';
 import { toJpegBlob } from '../lib/ai.js';
 import {
   bodyPhotoSession, bodyPhotoState, queueBodyPhotos, readBodyDay,
@@ -138,7 +139,8 @@ export default function Body({ userId }) {
       const { data, error } = await readBodyDay(userId, date);
       if (!alive) return;
       const draft = drafts.current.get(date) ?? readBodyDraft(userId, date);
-      if (!error || draft) {
+      const unseen = isOfflineCacheMiss(error);
+      if (!error || unseen || draft) {
         const baseline = draft?.base ?? bodyFields(data);
         const fields = draft?.fields ?? baseline;
         baselines.current.set(date, baseline);
@@ -148,7 +150,7 @@ export default function Body({ userId }) {
         setDraftStatus(draft ? { day: date, kind: 'pending' } : null);
         if (photoRevision.current === revision) setPhotos(data?.photo_paths || []);
       }
-      setLoaded({ key: loadKey, error: !!error && !draft });
+      setLoaded({ key: loadKey, error: !!error && !unseen && !draft, unseen, partial: unseen || hasPendingBodyCapture(userId, date) });
     }
     void load();
     return () => { alive = false; };
@@ -160,6 +162,12 @@ export default function Body({ userId }) {
     window.addEventListener('online', reload);
     return () => window.removeEventListener('online', reload);
   }, [loadError]);
+
+  useEffect(() => subscribeOffline(change => {
+    if (change?.type !== 'confirmed' || change.op.owner !== userId || change.op.mutation.p_resource !== 'offline_body_capture' ||
+      change.op.mutation.p_body.p_day !== date || dirty.current || writes.current.has(date)) return;
+    setReloadKey(key => key + 1);
+  }), [date, userId]);
 
   // Signed URLs for the thumbnails (private bucket: not visible without a signed URL).
   // Regenerated whenever the photo set or the day changes.
@@ -202,7 +210,8 @@ export default function Body({ userId }) {
     const prior = drafts.current.get(date);
     const fields = change(prior?.fields ?? base);
     const draft = sameBodyFields(base, fields) && !writes.current.has(date)
-      ? null : { owner: userId, day: date, base, fields, writer: draftWriter };
+      ? null : { owner: userId, day: date, base, fields, writer: draftWriter,
+        ...(loaded.unseen ? { captureId: crypto.randomUUID() } : {}) };
     if (draft) drafts.current.set(date, draft);
     else drafts.current.delete(date);
     const persisted = writeBodyDraft(userId, date, draft);
@@ -233,7 +242,12 @@ export default function Body({ userId }) {
       const { fields, deleted } = await saveBodyDraft(draft);
       baselines.current.set(date, fields);
       const latest = drafts.current.get(date);
-      const next = latest && !sameBodyFields(latest.fields, fields) ? { ...latest, base: fields } : null;
+      const next = latest && !sameBodyFields(latest.fields, fields) ? { ...latest, base: fields, captureId: undefined } : null;
+      if (draft.captureId) {
+        const pendingCapture = hasPendingBodyCapture(userId, date);
+        if (!pendingCapture && !next && writes.current.get(date) === pending) setReloadKey(key => key + 1);
+        else setLoaded(value => value?.key === loadKey ? { ...value, unseen: false } : value);
+      }
       if (next) drafts.current.set(date, next);
       else drafts.current.delete(date);
       const stored = readBodyDraft(userId, date);
@@ -513,6 +527,7 @@ export default function Body({ userId }) {
             <button onClick={() => setReloadKey((key) => key + 1)} className="min-h-[44px] px-2 underline press">{t('Reintentar')}</button>
           </div>
         ) : <p className="text-sm text-text-3" role="status">{t('Cargando…')}</p>)}
+        {ready && loaded.partial && <p className="text-sm text-text-3" role="status">{t('Este día aún no está descargado. Puedes registrar medidas y una nota.')}</p>}
         {ready && draftStatus?.day === date && (
           <div className="flex flex-wrap items-center gap-x-2 text-sm text-warn" role="status">
             <span>{t(draftStatus.kind === 'conflict' ? 'Las medidas cambiaron en otra sesión. Tu borrador sigue disponible.'

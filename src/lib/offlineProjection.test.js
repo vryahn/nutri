@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getProjection, targetEffects } from './offlineProjection.js';
+import { bodyCaptureEffect, getProjection, rebaseBodyCapture, targetEffects } from './offlineProjection.js';
 
 const params = (query) => new URLSearchParams(query);
 const op = (kind, resource, body, filter = {}) => ({ id: 'local-edit', mutation: {
@@ -7,6 +7,24 @@ const op = (kind, resource, body, filter = {}) => ({ id: 'local-edit', mutation:
 } });
 
 describe('offline record projections', () => {
+  it('shows the sparse new measurement then rebases dependent edits to the actual existing row', () => {
+    const partial = { id: 'local', owner: 'a', day: '2026-12-07', metrics: { peso_kg: 74 } };
+    const capture = { ...op('rpc', 'offline_body_capture', {}), effects: [bodyCaptureEffect(partial)] };
+    expect(getProjection(undefined, 'body_metrics', params('owner=eq.a&day=eq.2026-12-07'), [capture])).toEqual([{ ...partial, note: null, photo_paths: [] }]);
+    const actual = { ...partial, id: 'database', metrics: { peso_kg: 74, cintura_cm: 80 }, note: 'anterior', photo_paths: ['original.jpg'] };
+    const edit = op('update', 'body_metrics', { metrics: { peso_kg: 75 }, note: null }, { id: 'eq.local' });
+    edit.mutation.p_expected = { metrics: partial.metrics, note: null };
+    const rebased = rebaseBodyCapture(edit, partial.id, actual);
+    expect(rebased.candidate.mutation).toMatchObject({ p_filter: { id: 'eq.database' }, p_body: { metrics: { peso_kg: 75, cintura_cm: 80 }, note: 'anterior' }, p_expected: { metrics: actual.metrics, note: 'anterior' } });
+    expect(rebased.actual.photo_paths).toEqual(['original.jpg']);
+    const remove = op('delete', 'body_metrics', null, { id: 'eq.local' });
+    remove.mutation.p_expected = { metrics: partial.metrics, note: null };
+    expect(rebaseBodyCapture(remove, partial.id, actual).candidate.mutation).toMatchObject({ p_kind: 'update', p_body: { metrics: { cintura_cm: 80 }, note: 'anterior' } });
+    const competing = op('update', 'body_metrics', { metrics: { ...partial.metrics, cintura_cm: 90 }, note: null }, { id: 'eq.local' });
+    competing.mutation.p_expected = { metrics: partial.metrics, note: null };
+    expect(rebaseBodyCapture(competing, partial.id, actual).candidate.mutation.p_expected).toEqual(competing.mutation.p_expected);
+  });
+
   it('shows only active labels after archiving and restoring known rows', () => {
     const archive = '2026-12-07T00:00:00Z';
     const row = { id: 'one', name: 'Comida', archived_at: null };

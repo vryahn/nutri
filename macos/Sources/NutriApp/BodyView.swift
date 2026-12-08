@@ -265,6 +265,7 @@ struct BodyView: View {
     @State private var requestedDay: Date?
     @State private var loadingDay = true
     @State private var dayLoadFailed = false
+    @State private var dayCoverageMissing = false
     @State private var dayRequest = UUID()
     @State private var values: [String: String] = [:]
     @State private var note = ""
@@ -304,12 +305,7 @@ struct BodyView: View {
     #endif
 
     private func draftFile(owner: String, day: String) throws -> BodyDraftFile? {
-        #if DEBUG && os(iOS)
-        if let fixtureDirectory = DemoCatalogHTTP.bodyPhotoRoot {
-            return try BodyDraftFile(directory: fixtureDirectory, owner: owner, day: day)
-        }
-        #endif
-        var directory = URL.applicationSupportDirectory.appendingPathComponent("NutriNative", isDirectory: true)
+        var directory = store.bodyDraftDirectory
         if store.demoActive {
             #if DEBUG
             let prefix = "--body-draft-qa="
@@ -369,10 +365,21 @@ struct BodyView: View {
         .onDisappear { autosave() }
         .onChange(of: scenePhase) { _, _ in autosave() }
         .onChange(of: store.networkAvailable) { _, online in
-            if online {
-                if dayLoadFailed { Task { await loadDay() } }
-                else { autosave() }
-            }
+            guard online else { return }
+            if dayLoadFailed || dayCoverageMissing {
+                Task {
+                    await flushEdits()
+                    await loadDay()
+                    await refreshHistory()
+                }
+            } else { autosave() }
+        }
+        .onChange(of: store.bodyRecordVersion) { _, _ in
+            guard ready, !loadingDay, !busy, !pending, focus == nil else { return }
+            let row = store.cached("body_metrics", ["day": "eq." + dayKey])?.first
+            dayCoverageMissing = row?["_uncached_capture"] == .bool(true)
+            apply(row)
+            Task { await refreshHistory() }
         }
         .nutriSectionActions([.init("importar", label: store.tr("Importar"), icon: "upload", action: openImport)])
         .preference(key: NutriPresentedModalKey.self, value: presentedModal)
@@ -481,6 +488,8 @@ struct BodyView: View {
                     }
                 } else if savedFlash {
                     Text(store.tr("Guardado.")).font(.nutriSans(12)).foregroundStyle(palette.accent)
+                } else if dayCoverageMissing {
+                    Text(store.tr("Sin conexión")).font(.nutriSans(12)).foregroundStyle(palette.text3)
                 }
             }.contentShape(Rectangle()).onTapGesture { focus = nil }
             LazyVGrid(columns: grid, spacing: 12) {
@@ -888,7 +897,7 @@ struct BodyView: View {
             photos = rows.first?.array("photo_paths").compactMap(\.string) ?? []
         } catch {
             guard !Task.isCancelled, store.identity == current, key == requestedKey else { return }
-            photoLoadFailed = true
+            photoLoadFailed = !Store.isMissingOfflineData(error)
             if (error as? NutriError)?.code == Supabase.sessionExpiredCode { store.report(error) }
         }
     }
@@ -903,6 +912,7 @@ struct BodyView: View {
         loadingDay = true
         ready = false
         dayLoadFailed = false
+        dayCoverageMissing = false
         defer { if request == dayRequest { loadingDay = false } }
         let cached = store.cached("body_metrics", query)
         do {
@@ -916,6 +926,7 @@ struct BodyView: View {
             guard request == dayRequest, key == requestedKey, store.owner == owner, !Task.isCancelled else { return }
             edits = try file?.read() ?? edits
             apply(result.first)
+            dayCoverageMissing = result.first?["_uncached_capture"] == .bool(true)
             ready = true
             message = ""
             savedFlash = false
@@ -924,13 +935,22 @@ struct BodyView: View {
         } catch is CancellationError {
         } catch {
             guard request == dayRequest, key == requestedKey, store.owner == owner, !Task.isCancelled else { return }
-            dayLoadFailed = true
-            showSaveError(error)
+            if Store.isMissingOfflineData(error) {
+                dayCoverageMissing = true
+                ready = true
+                message = ""
+                savedFlash = false
+                loadingDay = false
+                autosave()
+            } else {
+                dayLoadFailed = true
+                showSaveError(error)
+            }
         }
     }
 
     private func refreshHistory() async {
-        let query = ["select": "day,metrics", "day": "gte.\(Day.key(addingDays(-179, to: Date())))", "order": "day.asc"]
+        let query = Store.bodyHistoryQuery()
         if history.isEmpty, let cached = store.cached("body_metrics", query) { history = cached }
         do {
             let rows = try await store.read("body_metrics", query)
@@ -966,19 +986,22 @@ struct BodyView: View {
                 try Task.checkCancellation()
             }
             #endif
-            let latest = try await latestRecord(day: key, owner: owner)
-            let next = try snapshot.applying(to: latest)
+            let baseline = try await latestRecord(day: key, owner: owner)
+            let next = try snapshot.applying(to: baseline.row)
             let confirmed: Record?
-            if let latest {
+            if baseline.unavailable {
+                confirmed = try await store.captureUncachedBody(key, metrics: next.metrics, note: next.note)
+            } else if let latest = baseline.row {
                 var patch: Record = [:]
                 if next.metrics != latest.object("metrics") { patch["metrics"] = .object(next.metrics) }
                 if next.note != (latest["note"] ?? .null) { patch["note"] = next.note }
                 if patch.isEmpty { confirmed = latest }
-                else if next.metrics.isEmpty, cleanText(next.note.string ?? "").isEmpty, latest.array("photo_paths").isEmpty {
+                else if next.metrics.isEmpty, cleanText(next.note.string ?? "").isEmpty,
+                        latest.array("photo_paths").isEmpty, latest["_uncached_capture"] != .bool(true) {
                     try await remove(latest)
                     confirmed = nil
                 } else {
-                    let filter = try recordFilter(latest, matching: Array(patch.keys))
+                    let filter = try Store.bodyRecordFilter(latest, fields: Array(patch.keys))
                     guard let written = try await store.update("body_metrics", filter, patch).first else {
                         throw FeatureError("El registro cambió. Vuelve a salir del campo para reintentar.")
                     }
@@ -990,14 +1013,15 @@ struct BodyView: View {
                 ])
             } else { confirmed = nil }
             guard store.owner == owner, dayKey == key else { return }
-            try store.rememberBodyDay(key, row: confirmed)
+            if !baseline.unavailable || confirmed != nil { try store.rememberBodyDay(key, row: confirmed) }
             var remainder = try file?.read() ?? edits
             remainder.acknowledge(snapshot)
             try file?.write(remainder)
             edits = remainder
             apply(confirmed)
+            dayCoverageMissing = confirmed?["_uncached_capture"] == .bool(true) || (baseline.unavailable && confirmed == nil)
             message = ""
-            savedFlash = true
+            savedFlash = confirmed != nil || !baseline.unavailable
             Task { try? await Task.sleep(for: .milliseconds(1200)); savedFlash = false }
             await refreshHistory()
         } catch is CancellationError {
@@ -1006,33 +1030,23 @@ struct BodyView: View {
         }
     }
 
-    private func latestRecord(day key: String, owner: String) async throws -> Record? {
-        let result = try await store.read("body_metrics", ["day": "eq.\(key)"])
-        guard store.owner == owner, !Task.isCancelled else { throw CancellationError() }
-        return result.first
-    }
-
-    private func recordFilter(_ row: Record, matching fields: [String]) throws -> [String: String] {
-        let id = row.text("id")
-        guard !id.isEmpty else { throw FeatureError("Registro no disponible.") }
-        var filter = ["id": "eq.\(id)"]
-        for field in fields {
-            switch row[field] {
-            case nil, .null: filter[field] = "is.null"
-            case let .string(value): filter[field] = "eq.\(value)"
-            case let value?:
-                let data = try JSONEncoder().encode(value)
-                filter[field] = "eq." + String(decoding: data, as: UTF8.self)
-            }
+    private func latestRecord(day key: String, owner: String) async throws -> (row: Record?, unavailable: Bool) {
+        do {
+            let result = try await store.read("body_metrics", ["day": "eq.\(key)"])
+            guard store.owner == owner, !Task.isCancelled else { throw CancellationError() }
+            return (result.first, false)
+        } catch {
+            guard store.owner == owner, !Task.isCancelled else { throw CancellationError() }
+            guard Store.isMissingOfflineData(error) else { throw error }
+            return (nil, true)
         }
-        return filter
     }
 
     private func remove(_ row: Record) async throws {
         guard row.array("photo_paths").isEmpty else {
             throw FeatureError("Elimina primero las fotos del registro.")
         }
-        guard let deleted = try await store.delete("body_metrics", recordFilter(row, matching: ["metrics", "note", "photo_paths"])).first else {
+        guard let deleted = try await store.delete("body_metrics", Store.bodyRecordFilter(row, fields: ["metrics", "note", "photo_paths"])).first else {
             throw FeatureError("El servidor no confirmó el borrado.")
         }
         store.undo(store.tr("Medida borrada")) {

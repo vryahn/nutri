@@ -81,10 +81,51 @@ function apply(rows, effect, filters) {
     const old = updated.find(candidate => same(candidate, row, keys));
     updated = updated.filter(candidate => candidate !== old);
     const next = { ...old, ...row };
+    if (effect.mergeMetrics) {
+      next.metrics = { ...old?.metrics, ...row.metrics };
+      next.note = row.note ?? old?.note ?? null;
+      next.photo_paths = old?.photo_paths ?? [];
+    }
     if (kind === 'upsert' && old?.id && !effect.replaceId) next.id = old.id;
     if (matchesOfflineFilter(next, filters)) updated.push(next);
   }
   return updated;
+}
+
+export function bodyCaptureEffect(row, { confirmed = false } = {}) {
+  return { kind: 'upsert', resource: 'body_metrics', body: row, keys: ['day'],
+    mergeMetrics: !confirmed, replaceId: confirmed };
+}
+
+// A subsequent edit was composed against a partial projected row. Transfer its
+// exact field changes onto the acknowledged row without clearing unseen data.
+export function rebaseBodyCapture(candidate, provisionalId, actual) {
+  const prior = candidate.mutation;
+  if (candidate.attempted || prior.p_resource !== 'body_metrics' || prior.p_filter.id !== `eq.${provisionalId}` || !prior.p_expected?.metrics) {
+    return { candidate, actual };
+  }
+  const before = prior.p_expected;
+  const desired = prior.p_kind === 'delete' ? { metrics: {}, note: null } : prior.p_body;
+  const metrics = { ...actual.metrics };
+  let conflict = false;
+  const wanted = desired.metrics ?? before.metrics;
+  for (const key of new Set([...Object.keys(before.metrics), ...Object.keys(wanted)])) {
+    if (wanted[key] === before.metrics[key]) continue;
+    if (metrics[key] !== before.metrics[key] && metrics[key] !== wanted[key]) conflict = true;
+    if (Object.hasOwn(wanted, key)) metrics[key] = wanted[key];
+    else delete metrics[key];
+  }
+  const noteChanged = Object.hasOwn(desired, 'note') && desired.note !== before.note;
+  if (noteChanged && actual.note !== before.note && actual.note !== desired.note) conflict = true;
+  const note = noteChanged ? desired.note : actual.note;
+  const deleting = prior.p_kind === 'delete' && !Object.keys(metrics).length && !note && !actual.photo_paths?.length;
+  const mutation = {
+    ...prior, p_filter: { ...prior.p_filter, id: `eq.${actual.id}` }, p_kind: deleting ? 'delete' : 'update',
+    p_body: deleting ? null : { metrics, note },
+    p_expected: conflict ? before : { metrics: actual.metrics, note: actual.note, ...(deleting ? { photo_paths: actual.photo_paths } : {}) },
+  };
+  const projected = { ...actual, metrics, note };
+  return { candidate: { ...candidate, mutation, baseline: [actual], localResult: [deleting ? actual : projected] }, actual: projected };
 }
 
 export function getProjection(base, resource, params, operations) {

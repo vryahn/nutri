@@ -9,6 +9,21 @@ struct DemoData {
     var prefs: Record = ["lang": .string("es"), "units": .string("metric"), "profile": .object(["first_name": .string("Demo"), "height_cm": .number(175)])]
     private var tables: [String: [Record]] = [:]
     private var files: [String: Data] = [:]
+    private var bodyCaptureReceipts: [String: Record] = [:]
+
+    struct BodyCaptureState: Codable {
+        let rows: [Record]
+        let receipts: [String: Record]
+    }
+
+    var bodyCaptureState: BodyCaptureState {
+        .init(rows: tables["body_metrics"] ?? [], receipts: bodyCaptureReceipts)
+    }
+
+    mutating func restoreBodyCaptureState(_ state: BodyCaptureState) {
+        tables["body_metrics"] = state.rows
+        bodyCaptureReceipts = state.receipts
+    }
 
     init(longJournal: Bool = false) {
         owner = "00000000-0000-4000-8000-000000000001"
@@ -240,6 +255,40 @@ struct DemoData {
 
     mutating func rpc(_ name: String, _ body: Record) throws -> JSONValue {
         switch name {
+        case "offline_body_capture":
+            let id = body.text("p_id"), day = body.text("p_day")
+            if let receipt = bodyCaptureReceipts[id] {
+                guard receipt["request"] == .object(body) else { throw NutriError("Operation changed", code: "PT409") }
+                return receipt["result"] ?? .array([])
+            }
+            let metrics = body.object("p_metrics"), note = body["p_note"]?.string
+            guard UUID(uuidString: id) != nil, Day.date(day).map(Day.key) == day, !metrics.isEmpty || note != nil,
+                  metrics.values.allSatisfy({ $0.number.map { $0 >= 0 } == true }) else {
+                throw NutriError("Invalid measurement", code: "22023")
+            }
+            let query = ["day": "eq." + day, "owner": "eq." + owner]
+            let before = read("body_metrics", query).first
+            var merged = before?.object("metrics") ?? [:]
+            for (key, captured) in metrics {
+                if let value = merged[key], value != captured { throw NutriError("Measurement changed", code: "PT409") }
+                merged[key] = captured
+            }
+            var patch: Record = ["metrics": .object(merged)]
+            if let note {
+                if let existing = before?["note"]?.string, !existing.isEmpty, existing != note {
+                    throw NutriError("Note changed", code: "PT409")
+                }
+                patch["note"] = .string(note)
+            }
+            if before == nil {
+                patch["id"] = .string(id)
+                patch["day"] = .string(day)
+                patch["photo_paths"] = .array([])
+            }
+            let result = JSONValue.array(mutate(before == nil ? "POST" : "PATCH", "body_metrics", query: query,
+                                                body: .object(patch)).map(JSONValue.object))
+            bodyCaptureReceipts[id] = ["request": .object(body), "result": result]
+            return result
         case "edit_entry":
             let query = ["id": "eq." + body.text("p_id"), "owner": "eq." + owner]
             let changes = body.object("p_changes")
@@ -482,6 +531,7 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
                 let rows: [Record]
                 switch (method, table) {
                 case ("POST", "offline_mutation"): return try offlineResponse(fixture: &Self.fixture)
+                case ("POST", "offline_body_capture"): return try offlineResponse(fixture: &Self.fixture, bodyCapture: true)
                 case ("POST", _) where url.path.hasPrefix("/rest/v1/rpc/"):
                     let body = try JSONDecoder().decode(Record.self, from: requestBody())
                     let value = try Self.fixture.rpc(table, body)
@@ -509,7 +559,11 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
             return (401, Data("{}".utf8))
         }
         let file = root.appendingPathComponent("fixture-entries.json")
+        let bodyFile = root.appendingPathComponent("fixture-body.json")
         var fixture = Self.fixture
+        if FileManager.default.fileExists(atPath: bodyFile.path) {
+            fixture.restoreBodyCaptureState(try JSONDecoder().decode(DemoData.BodyCaptureState.self, from: Data(contentsOf: bodyFile)))
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             let saved = try JSONDecoder().decode([Record].self, from: Data(contentsOf: file))
             _ = fixture.mutate("POST", "entries", query: ["on_conflict": "id"], body: .array(saved.map(JSONValue.object)))
@@ -520,9 +574,15 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
         }
         let table = url.lastPathComponent
         switch (method, url.path) {
+        case ("POST", "/rest/v1/rpc/offline_body_capture"):
+            let response = try offlineResponse(fixture: &fixture, bodyCapture: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try JSONEncoder().encode(fixture.bodyCaptureState).write(to: bodyFile, options: .atomic)
+            return response
         case ("POST", "/rest/v1/rpc/offline_mutation"):
             let response = try offlineResponse(fixture: &fixture)
             try persist()
+            try JSONEncoder().encode(fixture.bodyCaptureState).write(to: bodyFile, options: .atomic)
             return response
         case ("POST", "/rest/v1/entries"):
             let payload = try JSONDecoder().decode(JSONValue.self, from: requestBody())
@@ -551,12 +611,13 @@ final class DemoCatalogHTTP: URLProtocol, @unchecked Sendable {
         }
     }
 
-    private func offlineResponse(fixture: inout DemoData) throws -> (Int, Data) {
+    private func offlineResponse(fixture: inout DemoData, bodyCapture: Bool = false) throws -> (Int, Data) {
         let request = try JSONDecoder().decode(Record.self, from: requestBody())
         let resource = request.text("p_resource")
         let result: JSONValue
         do {
-            switch request.text("p_kind") {
+            switch bodyCapture ? "body_capture" : request.text("p_kind") {
+            case "body_capture": result = try fixture.rpc("offline_body_capture", request)
             case "rpc": result = try fixture.rpc(resource, request.object("p_body"))
             case let kind:
                 var query = request.object("p_filter").compactMapValues(\.string)
