@@ -8,6 +8,12 @@ La [batería de regresión predeterminada](docs/REVISION-INTEGRAL.md#uso-de-la-b
 
 The core design commitment is accuracy. Nutri flags questionable values and preserves the difference between a measured zero and an unknown nutrient.
 
+## Product principle: AI-first, not AI-must
+
+Nutri uses AI where it saves work, such as interpreting a food photo or asking a question about your log. The user can always choose a manual or deterministic path for core workflows: logging food, looking it up by name, calculating nutrients, and following targets and phases. Estimates are labeled, editable, and reviewed before they become records. The same inputs and the same version of a rule produce the same result, without a model deciding whether a milestone was reached.
+
+**Design requirement:** the core workflows must keep working when the user turns off Nutri's AI or when a model is unavailable. A deterministic choice must never trigger a silent model fallback.
+
 ## Native macOS client
 
 [`macos/`](macos/README.md) contains the native SwiftUI client for the same Nutri account and backend. It includes the six authenticated modules, native file dialogs and charts, Keychain sessions, and a persistent entry outbox. It does not embed the website. The web app remains available alongside it.
