@@ -16,9 +16,16 @@ describe('nutrition tools over MCP', () => {
 
   const target = { id: 'target', day: '2026-12-01', bounds: { kcal: { max: 2200 }, protein_g: { min: 120 } } };
   const updateTarget = vi.fn(() => ({ eq: async () => ({ error: null }) }));
+  const upsertMeasurement = vi.fn((data) => ({
+    select: () => ({ single: async () => ({ data, error: null }) }),
+  }));
   const from = vi.fn((table) => {
     if (table === 'foods') return { insert };
     if (table === 'targets') return { select: async () => ({ data: [target], error: null }), update: updateTarget };
+    if (table === 'body_metrics') return {
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+      upsert: upsertMeasurement,
+    };
     throw new Error(`Unexpected table: ${table}`);
   });
 
@@ -31,6 +38,7 @@ describe('nutrition tools over MCP', () => {
     insert.mockClear();
     from.mockClear();
     updateTarget.mockClear();
+    upsertMeasurement.mockClear();
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     server = buildServer({ from }, 'test-user');
     client = new Client({ name: 'nutri-test', version: '1.0.0' });
@@ -45,14 +53,26 @@ describe('nutrition tools over MCP', () => {
 
   afterAll(() => vi.unstubAllEnvs());
 
+  it('reports the character counts of the published MCP catalog', async () => {
+    const response = await client.listTools();
+    const names = ['create_food', 'update_food', 'set_target_bounds', 'log_measurement'];
+    const selected = names.map((name) => response.tools.find((tool) => tool.name === name));
+    expect(selected.map((tool) => tool?.name)).toEqual(names);
+    console.info('MCP_SCHEMA_CHARS', JSON.stringify({
+      total: JSON.stringify(response).length,
+      selectedTotal: JSON.stringify(selected).length,
+      byTool: Object.fromEntries(selected.map((tool) => [tool.name, JSON.stringify(tool).length])),
+    }));
+  });
+
   it.each(['create_food', 'update_food'])('publishes the MICROS keys and units in %s', async (name) => {
     const { tools } = await client.listTools();
     const { micros, kcal } = tools.find((tool) => tool.name === name).inputSchema.properties;
-    expect(micros.additionalProperties).toBe(false);
-    expect(Object.keys(micros.properties)).toEqual(MICROS.map(({ key }) => key));
-    expect(micros.properties.alcohol_g.description).toContain('g por 100 g');
-    expect(micros.properties.sodio_mg.description).toContain('mg por 100 g');
-    expect(micros.properties.fibra_g.description).toContain('g por 100 g');
+    expect(micros.propertyNames.enum).toEqual(MICROS.map(({ key }) => key));
+    expect(micros.propertyNames.enum).toEqual(expect.arrayContaining(['alcohol_g', 'sodio_mg', 'fibra_g']));
+    expect(micros.additionalProperties).toEqual({ type: 'number' });
+    expect(micros).not.toHaveProperty('properties');
+    expect(micros.description).toContain('por 100 g');
     expect(kcal.description).toMatch(/7·alcohol_g.*− 2·fibra_g.*− 1.6·polioles/);
   });
 
@@ -66,13 +86,20 @@ describe('nutrition tools over MCP', () => {
     expect(from).not.toHaveBeenCalled();
   });
 
-  it('publishes the body metric keys and their units', async () => {
+  it('reports multiple invalid micro keys together', async () => {
+    const result = await client.callTool({ name: 'create_food', arguments: { ...food, micros: { sodium_mg: 1, fiber_g: 2 } } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(`Claves de micro inválidas: sodium_mg, fiber_g. Válidas: ${MICROS.map(({ key }) => key).join(', ')}`);
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('publishes the body metric keys and the sleep threshold unit', async () => {
     const { tools } = await client.listTools();
     const { metrics } = tools.find(({ name }) => name === 'log_measurement').inputSchema.properties;
-    expect(metrics.additionalProperties).toBe(false);
-    expect(Object.keys(metrics.properties)).toEqual(BODY_METRICS.map(({ key }) => key));
-    expect(metrics.properties.peso_kg.description).toBe('Peso: kg');
-    expect(metrics.properties.grasa_pct.description).toBe('Grasa corporal: %');
+    expect(metrics.propertyNames.enum).toEqual(BODY_METRICS.map(({ key }) => key));
+    expect(metrics.propertyNames.enum).toEqual(expect.arrayContaining(['peso_kg', 'grasa_pct']));
+    expect(metrics.additionalProperties).toEqual({ type: 'number' });
+    expect(metrics.description).toContain('sueno_corto: horas (umbral)');
   });
 
   it('reports all valid body metric keys for an invalid key', async () => {
@@ -89,16 +116,26 @@ describe('nutrition tools over MCP', () => {
     expect(from).not.toHaveBeenCalled();
   });
 
+  it('accepts a valid weight measurement', async () => {
+    const metrics = { peso_kg: 80 };
+    const result = await client.callTool({ name: 'log_measurement', arguments: { day: target.day, metrics } });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent.metrics).toEqual(metrics);
+    expect(upsertMeasurement).toHaveBeenCalledExactlyOnceWith(
+      { owner: 'test-user', day: target.day, metrics }, { onConflict: 'owner,day' },
+    );
+  });
+
   it('publishes all bound keys', async () => {
     const { tools } = await client.listTools();
     const { bounds } = tools.find(({ name }) => name === 'set_target_bounds').inputSchema.properties;
-    expect(bounds.additionalProperties).toBe(false);
-    expect(Object.keys(bounds.properties)).toEqual([...BOUND_KEYS]);
-    expect(Object.keys(bounds.properties)).toEqual(expect.arrayContaining(['kcal', 'protein_g', 'sodio_mg']));
+    expect(bounds.propertyNames.enum).toEqual([...BOUND_KEYS]);
+    expect(bounds.propertyNames.enum).toEqual(expect.arrayContaining(['kcal', 'protein_g', 'sodio_mg']));
+    expect(bounds).not.toHaveProperty('properties');
   });
 
   it('reports all valid bound keys before reading or writing targets', async () => {
-    const result = await client.callTool({ name: 'set_target_bounds', arguments: { bounds: { sodium: { max: 2300 } } } });
+    const result = await client.callTool({ name: 'set_target_bounds', arguments: { bounds: { sodium: { min: 1500 } } } });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain(`Claves de nutriente inválidas: sodium. Válidas: ${[...BOUND_KEYS].join(', ')}`);
     expect(from).not.toHaveBeenCalled();
@@ -111,6 +148,13 @@ describe('nutrition tools over MCP', () => {
     expect(result.structuredContent).toMatchObject({ scope: 'override', bounds: expected });
     expect(result.structuredContent.bounds).toEqual(expected);
     expect(updateTarget).toHaveBeenCalledExactlyOnceWith({ bounds: expected });
+  });
+
+  it('accepts a calorie bound with both sides', async () => {
+    const kcal = { min: 1800, max: 2200 };
+    const result = await client.callTool({ name: 'set_target_bounds', arguments: { day: target.day, bounds: { kcal } } });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent.bounds).toEqual({ kcal, protein_g: { min: 120 } });
   });
 
   it('shows rounded calories but estimates alcohol from the unrounded gap', async () => {

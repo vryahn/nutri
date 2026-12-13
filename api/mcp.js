@@ -62,31 +62,25 @@ function toolResult(summary, structured) {
 }
 
 const portionSchema = z.object({ name: z.string().min(1), grams: z.number().positive() });
-function strictKeySchema(entries, invalidLabel) {
-  const shape = Object.fromEntries(entries);
-  const valid = Object.keys(shape).join(', ');
-  return z.strictObject(shape, {
+function partialKeySchema(keys, valueSchema, invalidLabel) {
+  const valid = keys.join(', ');
+  return z.partialRecord(z.enum(keys), valueSchema, {
     error: (issue) => issue.code === 'unrecognized_keys'
       ? `${invalidLabel}: ${issue.keys.join(', ')}. Válidas: ${valid}`
       : undefined,
   });
 }
 
-const microsSchema = strictKeySchema(
-  MICROS.map(({ key, label, unit }) => [key, z.number().optional().describe(`${label}: ${unit} por 100 g`)]),
-  'Claves de micro inválidas',
-).describe('Micronutrientes y otros componentes por 100 g; usa las claves listadas.');
-const metricsSchema = strictKeySchema(
-  BODY_METRICS.map(({ key, label, unit, type }) => [
-    key, z.number().optional().describe(`${label}: ${unit ?? (type === 'check' ? 'h (umbral)' : 'sin unidad declarada')}`),
-  ]),
-  'Claves de medida inválidas',
-).describe('Mediciones corporales con las unidades indicadas; envía al menos una clave.');
-const boundSchema = z.object({ min: z.number().nullable().optional(), max: z.number().nullable().optional() }).nullable().optional();
-const boundsSchema = strictKeySchema(
-  [...BOUND_KEYS].map((key) => [key, boundSchema]),
-  'Claves de nutriente inválidas',
-).describe('{ clave: {min?, max?} | null }; null quita el límite.');
+const microsSchema = partialKeySchema(
+  MICROS.map(({ key }) => key), z.number(), 'Claves de micro inválidas',
+).describe('Micros por 100 g; unidades en las claves.');
+const metricsSchema = partialKeySchema(
+  BODY_METRICS.map(({ key }) => key), z.number(), 'Claves de medida inválidas',
+).describe('Medidas: unidades en las claves. sueno_corto: horas (umbral); grasa_visceral: nivel.');
+const boundSchema = z.object({ min: z.number().nullable().optional(), max: z.number().nullable().optional() }).nullable();
+const boundsSchema = partialKeySchema(
+  [...BOUND_KEYS], boundSchema, 'Claves de nutriente inválidas',
+).describe('Parche por nutriente: {min?, max?}; null quita el límite.');
 const kcalDescription = `Energía por 100 g. Atwater: ${ATWATER_FORMULA}. Cuando no hay un total positivo de polioles, se suman los polioles individuales.`;
 
 // ── Supabase calls (I/O). Validation/decision logic lives in src/lib/mcp.js. ──
