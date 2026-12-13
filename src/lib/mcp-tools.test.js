@@ -1,17 +1,26 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { MICROS } from './domain.js';
+import { BODY_METRICS, MICROS } from './domain.js';
+import { BOUND_KEYS } from './mcp.js';
 
 const food = { name: 'Bebida de prueba', protein_g: 0.4, carbs_g: 6, fat_g: 0.1, kcal: 62 };
 
-describe('food tools over MCP', () => {
+describe('nutrition tools over MCP', () => {
   let buildServer;
   let server;
   let client;
   const insert = vi.fn((data) => ({
     select: () => ({ single: async () => ({ data, error: null }) }),
   }));
+
+  const target = { id: 'target', day: '2026-12-01', bounds: { kcal: { max: 2200 }, protein_g: { min: 120 } } };
+  const updateTarget = vi.fn(() => ({ eq: async () => ({ error: null }) }));
+  const from = vi.fn((table) => {
+    if (table === 'foods') return { insert };
+    if (table === 'targets') return { select: async () => ({ data: [target], error: null }), update: updateTarget };
+    throw new Error(`Unexpected table: ${table}`);
+  });
 
   beforeAll(async () => {
     vi.stubEnv('VITE_SUPABASE_URL', 'https://test.supabase.co');
@@ -20,8 +29,10 @@ describe('food tools over MCP', () => {
 
   beforeEach(async () => {
     insert.mockClear();
+    from.mockClear();
+    updateTarget.mockClear();
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    server = buildServer({ from: () => ({ insert }) }, 'test-user');
+    server = buildServer({ from }, 'test-user');
     client = new Client({ name: 'nutri-test', version: '1.0.0' });
     await server.connect(serverTransport);
     await client.connect(clientTransport);
@@ -45,11 +56,61 @@ describe('food tools over MCP', () => {
     expect(kcal.description).toMatch(/7·alcohol_g.*− 2·fibra_g.*− 1.6·polioles/);
   });
 
-  it('rejects an unknown micro key before writing', async () => {
-    const result = await client.callTool({ name: 'create_food', arguments: { ...food, micros: { sodium_mg: 1 } } });
+  it.each([
+    ['create_food', food],
+    ['update_food', { food_id: '00000000-0000-4000-8000-000000000001' }],
+  ])('reports all valid micro keys before %s can write', async (name, input) => {
+    const result = await client.callTool({ name, arguments: { ...input, micros: { sodium_mg: 1 } } });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toMatch(/sodium_mg/);
-    expect(insert).not.toHaveBeenCalled();
+    expect(result.content[0].text).toContain(`Claves de micro inválidas: sodium_mg. Válidas: ${MICROS.map(({ key }) => key).join(', ')}`);
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('publishes the body metric keys and their units', async () => {
+    const { tools } = await client.listTools();
+    const { metrics } = tools.find(({ name }) => name === 'log_measurement').inputSchema.properties;
+    expect(metrics.additionalProperties).toBe(false);
+    expect(Object.keys(metrics.properties)).toEqual(BODY_METRICS.map(({ key }) => key));
+    expect(metrics.properties.peso_kg.description).toBe('Peso: kg');
+    expect(metrics.properties.grasa_pct.description).toBe('Grasa corporal: %');
+  });
+
+  it('reports all valid body metric keys for an invalid key', async () => {
+    const result = await client.callTool({ name: 'log_measurement', arguments: { metrics: { weight: 80 } } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(`Claves de medida inválidas: weight. Válidas: ${BODY_METRICS.map(({ key }) => key).join(', ')}`);
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('still rejects empty measurements', async () => {
+    const result = await client.callTool({ name: 'log_measurement', arguments: { metrics: {} } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('metrics debe ser un objeto no vacío');
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('publishes all bound keys', async () => {
+    const { tools } = await client.listTools();
+    const { bounds } = tools.find(({ name }) => name === 'set_target_bounds').inputSchema.properties;
+    expect(bounds.additionalProperties).toBe(false);
+    expect(Object.keys(bounds.properties)).toEqual([...BOUND_KEYS]);
+    expect(Object.keys(bounds.properties)).toEqual(expect.arrayContaining(['kcal', 'protein_g', 'sodio_mg']));
+  });
+
+  it('reports all valid bound keys before reading or writing targets', async () => {
+    const result = await client.callTool({ name: 'set_target_bounds', arguments: { bounds: { sodium: { max: 2300 } } } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(`Claves de nutriente inválidas: sodium. Válidas: ${[...BOUND_KEYS].join(', ')}`);
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('removes a null bound and preserves the keys not sent', async () => {
+    const result = await client.callTool({ name: 'set_target_bounds', arguments: { day: target.day, bounds: { kcal: null } } });
+    const expected = { protein_g: { min: 120 } };
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ scope: 'override', bounds: expected });
+    expect(result.structuredContent.bounds).toEqual(expected);
+    expect(updateTarget).toHaveBeenCalledExactlyOnceWith({ bounds: expected });
   });
 
   it('shows rounded calories but estimates alcohol from the unrounded gap', async () => {

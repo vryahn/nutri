@@ -7,9 +7,10 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createClient } from '@supabase/supabase-js';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { MICROS, groupRecipeIngredients, resolveTarget } from '../src/lib/domain.js';
+import { BODY_METRICS, MICROS, groupRecipeIngredients, resolveTarget } from '../src/lib/domain.js';
 import {
   ATWATER_FORMULA,
+  BOUND_KEYS,
   acceptMcpClaims,
   assertValidMicros,
   assertNonNegative,
@@ -61,9 +62,31 @@ function toolResult(summary, structured) {
 }
 
 const portionSchema = z.object({ name: z.string().min(1), grams: z.number().positive() });
-const microsSchema = z.strictObject(Object.fromEntries(MICROS.map(({ key, label, unit }) =>
-  [key, z.number().optional().describe(`${label}: ${unit} por 100 g`)]
-))).describe('Micronutrientes y otros componentes por 100 g; usa las claves listadas.');
+function strictKeySchema(entries, invalidLabel) {
+  const shape = Object.fromEntries(entries);
+  const valid = Object.keys(shape).join(', ');
+  return z.strictObject(shape, {
+    error: (issue) => issue.code === 'unrecognized_keys'
+      ? `${invalidLabel}: ${issue.keys.join(', ')}. Válidas: ${valid}`
+      : undefined,
+  });
+}
+
+const microsSchema = strictKeySchema(
+  MICROS.map(({ key, label, unit }) => [key, z.number().optional().describe(`${label}: ${unit} por 100 g`)]),
+  'Claves de micro inválidas',
+).describe('Micronutrientes y otros componentes por 100 g; usa las claves listadas.');
+const metricsSchema = strictKeySchema(
+  BODY_METRICS.map(({ key, label, unit, type }) => [
+    key, z.number().optional().describe(`${label}: ${unit ?? (type === 'check' ? 'h (umbral)' : 'sin unidad declarada')}`),
+  ]),
+  'Claves de medida inválidas',
+).describe('Mediciones corporales con las unidades indicadas; envía al menos una clave.');
+const boundSchema = z.object({ min: z.number().nullable().optional(), max: z.number().nullable().optional() }).nullable().optional();
+const boundsSchema = strictKeySchema(
+  [...BOUND_KEYS].map((key) => [key, boundSchema]),
+  'Claves de nutriente inválidas',
+).describe('{ clave: {min?, max?} | null }; null quita el límite.');
 const kcalDescription = `Energía por 100 g. Atwater: ${ATWATER_FORMULA}. Cuando no hay un total positivo de polioles, se suman los polioles individuales.`;
 
 // ── Supabase calls (I/O). Validation/decision logic lives in src/lib/mcp.js. ──
@@ -463,12 +486,10 @@ export function buildServer(supabase, uid) {
       title: 'Fijar mín/máx por nutriente',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Claves: kcal, protein_g, carbs_g, fat_g o las de MICROS. Piso de sodio médico 1,500 mg (no baja).',
+        'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Usa las claves listadas en el esquema de bounds. Piso de sodio médico 1,500 mg (no baja).',
       inputSchema: {
         day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
-        bounds: z
-          .record(z.string(), z.object({ min: z.number().nullable().optional(), max: z.number().nullable().optional() }).nullable())
-          .describe('{ clave: {min?, max?} | null }'),
+        bounds: boundsSchema,
       },
     },
     async (input) => {
@@ -554,10 +575,10 @@ export function buildServer(supabase, uid) {
       title: 'Registrar medición corporal',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Guarda mediciones corporales (bioimpedancia, circunferencias) del día en la tab Medidas. Claves EXACTAS de BODY_METRICS en domain.js (peso_kg, grasa_pct, musculo_kg, agua_pct, grasa_visceral, metabolismo_basal_kcal, …); claves libres se rechazan. Merge con lo ya guardado ese día: solo pisa las claves enviadas.',
+        'Guarda mediciones corporales (bioimpedancia, circunferencias) del día en la tab Medidas. Usa las claves y unidades listadas en el esquema de metrics; las claves no listadas se rechazan. Merge con lo ya guardado ese día: solo pisa las claves enviadas.',
       inputSchema: {
         day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
-        metrics: z.record(z.string(), z.number()).describe('claves de BODY_METRICS, valores numéricos'),
+        metrics: metricsSchema,
       },
     },
     async (input) => {
