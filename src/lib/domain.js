@@ -152,7 +152,7 @@ export function microGroups(list) {
 // Theoretical kcal: Atwater (protein 4 + carbs 4 + fat 9 + alcohol 7) with fiber
 // at 2 kcal/g (NOM-051/EU): carbs_g is the TOTAL (includes fiber), so 2 kcal are
 // subtracted per gram of fiber. Placeholder and default of the kcal field in FoodForm.
-export function kcalFromMacros(f) {
+export function kcalFromMacros(f, { round = true } = {}) {
   const m = f.micros || {};
   // Polyols provide ~2.4 kcal/g, not 4: carbs_g (total) already counts them at 4,
   // so the difference (1.6 kcal/g) is corrected. Without this, a sugar-free product
@@ -165,14 +165,14 @@ export function kcalFromMacros(f) {
     (Number(m.eritritol_g || 0) + Number(m.xilitol_g || 0) + Number(m.sorbitol_g || 0) +
       Number(m.maltitol_g || 0) + Number(m.manitol_g || 0) + Number(m.isomalt_g || 0) +
       Number(m.lactitol_g || 0));
-  return Math.round(
+  const kcal =
     4 * Number(f.protein_g || 0) +
       4 * Number(f.carbs_g || 0) +
       9 * Number(f.fat_g || 0) +
       7 * Number(m.alcohol_g || 0) -
       2 * Number(m.fibra_g || 0) -
-      1.6 * polyols
-  );
+      1.6 * polyols;
+  return round ? Math.round(kcal) : kcal;
 }
 
 // Declared kcal incompatible with the macros → the food requires review

@@ -80,10 +80,21 @@ export function bodyMetricWarnings(metrics) {
     .map(([k, v]) => `${k}: ${v} supera la cota fisiológica (${BODY_METRIC_MAX[k]}) — revisa unidades.`);
 }
 
+export const ATWATER_FORMULA = '4·protein_g + 4·carbs_g + 9·fat_g + 7·alcohol_g − 2·fibra_g − 1.6·polioles (g)';
+
 // SOFT warnings — same criteria as FoodForm (Foods.jsx): they never block the save.
 export function buildWarnings(food) {
   const warnings = [];
-  if (kcalSuspicious(food)) warnings.push('Las kcal declaradas no cuadran con los macros (Atwater).');
+  if (kcalSuspicious(food)) {
+    const calculated = kcalFromMacros(food);
+    let warning = `Las kcal declaradas no cuadran con los macros (Atwater): ${food.kcal} kcal declaradas, ${calculated} kcal calculadas por 100 g. Fórmula: ${ATWATER_FORMULA}.`;
+    if (food.micros?.alcohol_g == null) {
+      // Use the unrounded energy gap so rounding the display doesn't skew the hint.
+      const difference = food.kcal - kcalFromMacros(food, { round: false });
+      if (difference > 0) warning += ` Si es bebida alcohólica, agrega micros.alcohol_g ≈ ${(difference / 7).toFixed(1)} g por 100 g.`;
+    }
+    warnings.push(warning);
+  }
   if (macrosImplausible(food)) warnings.push('Valores inusualmente altos para 100 g.');
   const inconsistent = componentsInconsistent(food);
   if (inconsistent) warnings.push(`Componente inconsistente: ${inconsistent}.`);

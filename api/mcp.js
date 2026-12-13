@@ -7,8 +7,9 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createClient } from '@supabase/supabase-js';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { groupRecipeIngredients, resolveTarget } from '../src/lib/domain.js';
+import { MICROS, groupRecipeIngredients, resolveTarget } from '../src/lib/domain.js';
 import {
+  ATWATER_FORMULA,
   acceptMcpClaims,
   assertValidMicros,
   assertNonNegative,
@@ -60,7 +61,10 @@ function toolResult(summary, structured) {
 }
 
 const portionSchema = z.object({ name: z.string().min(1), grams: z.number().positive() });
-const microsSchema = z.record(z.string(), z.number());
+const microsSchema = z.strictObject(Object.fromEntries(MICROS.map(({ key, label, unit }) =>
+  [key, z.number().optional().describe(`${label}: ${unit} por 100 g`)]
+))).describe('Micronutrientes y otros componentes por 100 g; usa las claves listadas.');
+const kcalDescription = `Energía por 100 g. Atwater: ${ATWATER_FORMULA}. Cuando no hay un total positivo de polioles, se suman los polioles individuales.`;
 
 // ── Supabase calls (I/O). Validation/decision logic lives in src/lib/mcp.js. ──
 
@@ -356,7 +360,7 @@ async function getMeasurements(supabase, { from, to }) {
 
 // ── MCP server: a fresh instance per request (stateless) ───────────────────
 
-function buildServer(supabase, uid) {
+export function buildServer(supabase, uid) {
   const server = new McpServer(
     {
       name: 'nutrimetry',
@@ -483,11 +487,11 @@ function buildServer(supabase, uid) {
       inputSchema: {
         name: z.string().min(1),
         brand: z.string().optional(),
-        kcal: z.number().optional().describe('si se omite, se calcula por Atwater desde los macros'),
+        kcal: z.number().optional().describe(`${kcalDescription} Si se omite, se calcula con esa fórmula.`),
         protein_g: z.number(),
         carbs_g: z.number(),
         fat_g: z.number(),
-        micros: microsSchema.optional().describe('claves EXACTAS de MICROS en domain.js, valores por 100 g'),
+        micros: microsSchema.optional(),
         portions: z.array(portionSchema).optional(),
         density_g_ml: z.number().positive().optional().describe('solo líquidos'),
       },
@@ -529,7 +533,7 @@ function buildServer(supabase, uid) {
         food_id: z.string().uuid(),
         name: z.string().optional(),
         brand: z.string().optional(),
-        kcal: z.number().optional(),
+        kcal: z.number().optional().describe(kcalDescription),
         protein_g: z.number().optional(),
         carbs_g: z.number().optional(),
         fat_g: z.number().optional(),
