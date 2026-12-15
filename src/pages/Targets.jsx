@@ -9,7 +9,7 @@ import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
-import { MICROS, microGroups, PHASE_GOALS, goalLabel, todayISO, addDaysISO, resolveTarget, phaseValidUntil, numOrNull, cleanMicros, cleanBounds, cleanRules, draftToRows, targetValueError, impliedBounds, SODIUM_FLOOR_MG } from '../lib/domain.js';
+import { MICROS, microGroups, PHASE_GOALS, goalLabel, todayISO, addDaysISO, resolveTarget, phaseList, phaseValidUntil, numOrNull, cleanMicros, cleanBounds, cleanRules, draftToRows, targetValueError, impliedBounds, SODIUM_FLOOR_MG } from '../lib/domain.js';
 import { t, useLang, getLang, locale } from '../lib/i18n.js';
 import SwipeToDelete from '../components/SwipeToDelete.jsx';
 import ConfirmSheet from '../components/ConfirmSheet.jsx';
@@ -258,11 +258,12 @@ export default function Targets() {
   const today = todayISO();
   const phaseRows = targets.filter((t) => t.dow != null);
   const overrides = targets.filter((t) => t.day != null).sort((a, b) => (a.day < b.day ? -1 : 1));
-  const phaseVfs = [...new Set(phaseRows.map((t) => t.valid_from))].sort();
+  const phases = phaseList(phaseRows);
+  const phaseVfs = phases.map((phase) => phase.vf);
   const vigenteVf = [...phaseVfs].reverse().find((vf) => vf <= today) || null;
   const programadaVfs = phaseVfs.filter((vf) => vf > today);
   const previaVfs = vigenteVf ? phaseVfs.filter((vf) => vf < vigenteVf) : [];
-  const nextVfOf = (vf) => phaseVfs.find((x) => x > vf) || null;
+  const endOf = (vf) => phases.find((phase) => phase.vf === vf)?.end;
 
   const weekOf = (vf) => {
     const w = Array(7).fill(null);
@@ -410,7 +411,7 @@ export default function Targets() {
               description={descOf(vigenteVf)}
               goal={goalOf(vigenteVf)}
               week={weekOf(vigenteVf)}
-              nextVf={nextVfOf(vigenteVf)}
+              phaseEnd={endOf(vigenteVf)}
               onSave={(draft) => {
                 setSheet({ type: 'decision', draft });
                 return null; // opens the decision sheet; does not persist yet
@@ -447,7 +448,7 @@ export default function Targets() {
             ) : (
               <div className="flex flex-col gap-2">
                 {programadaVfs.map((vf) => {
-                  const nvf = nextVfOf(vf);
+                  const end = endOf(vf);
                   const d = daysBetween(today, vf);
 
                   if (lgUp && expandedVf === vf) {
@@ -460,7 +461,7 @@ export default function Targets() {
                         description={descOf(vf)}
                         goal={goalOf(vf)}
                         week={weekOf(vf)}
-                        nextVf={nvf}
+                        phaseEnd={end}
                         initialEditing
                         forceCollapse
                         onSave={async (draft) => {
@@ -491,7 +492,7 @@ export default function Targets() {
                           {goalOf(vf) && <Chip text={t(goalLabel(goalOf(vf)))} />}
                         </p>
                         <p className="font-mono text-[11.5px] text-text-3 mt-1" style={{ margin: 0 }}>
-                          {fmtShort(vf)} → {nvf ? fmtShort(addDaysISO(nvf, -1)) : t('sin fin')} · {t('en %n %d').replace('%n', d).replace('%d', dayWord(d))}
+                          {fmtShort(vf)} → {end ? fmtShort(end) : t('sin fin')} · {t('en %n %d').replace('%n', d).replace('%d', dayWord(d))}
                         </p>
                       </SwipeToDelete>
                       <div className="hidden lg:group-hover:flex lg:group-focus-within:flex absolute right-3 top-1/2 -translate-y-1/2 gap-1 bg-surface rounded-lg">
@@ -642,7 +643,7 @@ export default function Targets() {
           description={descOf(sheet.vf)}
           goal={goalOf(sheet.vf)}
           week={weekOf(sheet.vf)}
-          nextVf={nextVfOf(sheet.vf)}
+          phaseEnd={endOf(sheet.vf)}
           onSave={(draft) => saveProgramada(sheet.vf, draft)}
           onCancel={() => setSheet(null)}
         />
@@ -713,7 +714,7 @@ export default function Targets() {
           goalOf={goalOf}
           onGoalChange={saveGoal}
           weekOf={weekOf}
-          nextVfOf={nextVfOf}
+          endOf={endOf}
           onClose={() => setSheet(null)}
         />
       )}
@@ -734,13 +735,12 @@ export default function Targets() {
 }
 
 // ===== Phase card (read + edit), mirrored between the current-phase hero and the sheets (§2.1, §3) =====
-function PhaseCard({ asSheet = false, variant, validFrom, label = '', description = '', goal = '', week, nextVf, copyWeek, initialEditing = false, forceCollapse = false, onSave, onCancel, onEditRules }) {
+function PhaseCard({ asSheet = false, variant, validFrom, label = '', description = '', goal = '', week, phaseEnd, copyWeek, initialEditing = false, forceCollapse = false, onSave, onCancel, onEditRules }) {
   const today = todayISO();
   const editable = variant === 'vigente' || variant === 'programada' || variant === 'new';
   const showValidFrom = variant === 'programada' || variant === 'new';
   const appliedRule = week ? week.find((r) => r?.applied_rule)?.applied_rule || null : null;
   const phaseRules = storedPhaseRules(week);
-  const phaseEnd = phaseValidUntil(phaseRules);
   const [editing, setEditing] = useState(initialEditing);
   const [draft, setDraft] = useState(makeDraft);
   const [initialDraft, setInitialDraft] = useState(draft);
@@ -853,7 +853,7 @@ function PhaseCard({ asSheet = false, variant, validFrom, label = '', descriptio
         </div>
       )}
 
-      {!editing && <PhaseMeta variant={variant} validFrom={validFrom} nextVf={nextVf} validUntil={phaseEnd} today={today} />}
+      {!editing && <PhaseMeta variant={variant} validFrom={validFrom} end={phaseEnd} today={today} />}
 
       {!editing && (appliedRule || hasConfiguredRules(phaseRules)) && (
         <div className="flex flex-col gap-1 border-t border-border pt-2">
@@ -1049,9 +1049,8 @@ function OverrideCard({ asSheet = false, variant, override, faseFor, initialEdit
   return <Sheet onClose={onCancel} hasDraft={editing && JSON.stringify(draft) !== JSON.stringify(initialDraft)}>{card}</Sheet>;
 }
 
-function PhaseMeta({ variant, validFrom, nextVf, validUntil, today }) {
+function PhaseMeta({ variant, validFrom, end, today }) {
   const start = fmtShort(validFrom);
-  const end = [nextVf && addDaysISO(nextVf, -1), validUntil].filter(Boolean).sort()[0];
   const endStr = end ? fmtShort(end) : t('sin fin');
 
   if (variant === 'programada' || variant === 'new') {
@@ -1464,7 +1463,7 @@ function RulesSheet({ initial, scopeOptions, onSave, onClose }) {
   );
 }
 
-function PreviasSheet({ previaVfs, labelOf, descOf, goalOf, onGoalChange, weekOf, nextVfOf, onClose }) {
+function PreviasSheet({ previaVfs, labelOf, descOf, goalOf, onGoalChange, weekOf, endOf, onClose }) {
   const [viewVf, setViewVf] = useState(null);
 
   if (viewVf) {
@@ -1474,7 +1473,7 @@ function PreviasSheet({ previaVfs, labelOf, descOf, goalOf, onGoalChange, weekOf
           <ChevronLeft size={16} /> {t('Fases previas')}
         </button>
         <div className="pt-2 flex flex-col gap-3">
-          <PhaseCard variant="previa" validFrom={viewVf} label={labelOf(viewVf)} description={descOf(viewVf)} goal={goalOf(viewVf)} week={weekOf(viewVf)} nextVf={nextVfOf(viewVf)} />
+          <PhaseCard variant="previa" validFrom={viewVf} label={labelOf(viewVf)} description={descOf(viewVf)} goal={goalOf(viewVf)} week={weekOf(viewVf)} phaseEnd={endOf(viewVf)} />
           <GoalField value={goalOf(viewVf)} onChange={(v) => onGoalChange(viewVf, v)} />
         </div>
       </Sheet>
@@ -1495,14 +1494,14 @@ function PreviasSheet({ previaVfs, labelOf, descOf, goalOf, onGoalChange, weekOf
       <h2 className="font-display text-[17px] mb-2">{t('Fases previas')}</h2>
       <div className="flex flex-col gap-3">
         {years.map((y) => (
-          <YearGroup key={y} year={y} vfs={byYear.get(y)} inert={y === curYear} labelOf={labelOf} nextVfOf={nextVfOf} onOpen={setViewVf} />
+          <YearGroup key={y} year={y} vfs={byYear.get(y)} inert={y === curYear} labelOf={labelOf} endOf={endOf} onOpen={setViewVf} />
         ))}
       </div>
     </Sheet>
   );
 }
 
-function YearGroup({ year, vfs, inert, labelOf, nextVfOf, onOpen }) {
+function YearGroup({ year, vfs, inert, labelOf, endOf, onOpen }) {
   const [open, setOpen] = useState(false);
   const showCards = inert || open;
   const counter = (
@@ -1525,13 +1524,13 @@ function YearGroup({ year, vfs, inert, labelOf, nextVfOf, onOpen }) {
       )}
       {showCards &&
         vfs.map((vf) => {
-          const nvf = nextVfOf(vf);
-          const d = daysBetween(vf, nvf);
+          const end = endOf(vf);
+          const d = daysBetween(vf, end) + 1;
           return (
             <button key={vf} onClick={() => onOpen(vf)} className="text-left rounded-xl bg-surface border border-border px-3.5 py-3 press">
               <span className="block font-medium text-sm">{labelOf(vf) || t('Sin nombre')}</span>
               <span className="block font-mono text-[11.5px] text-text-3 mt-1">
-                {fmtShort(vf)} → {fmtShort(addDaysISO(nvf, -1))} · {d} {dayWord(d)}
+                {fmtShort(vf)} → {fmtShort(end)} · {d} {dayWord(d)}
               </span>
             </button>
           );

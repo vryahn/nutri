@@ -83,8 +83,10 @@ async function fetchPages(table, columns, key, signal, addPage) {
     if (signal.aborted) return;
     if (error || !Array.isArray(data)) throw error || new Error('Invalid catalog page');
     if (!data.length) return;
+    const next = data.at(-1)?.[key];
+    if (!next || (cursor && next <= cursor)) throw new Error('Catalog cursor did not advance');
     addPage(data);
-    cursor = data.at(-1)[key];
+    cursor = next;
   }
 }
 

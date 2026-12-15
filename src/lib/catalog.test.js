@@ -88,6 +88,20 @@ describe('local catalog search', () => {
 });
 
 describe('catalog snapshots', () => {
+  it('stops a repeated page without replacing the last complete catalog', async () => {
+    const { catalog } = await fresh();
+    catalog.setCatalogOwner('a');
+    serve({ foods: FOODS });
+    await catalog.prefetchCatalog();
+    let pages = 0;
+    remote.fetch = ({ table }) => ({
+      data: table === 'foods' && ++pages <= 3 ? [FOODS[0]] : [],
+    });
+    await catalog.prefetchCatalog();
+    expect(pages).toBe(2);
+    expect(catalog.getCatalogSnapshot()).toMatchObject({ status: 'error', complete: true, foods: FOODS });
+  });
+
   it('reads every page even under a lower server cap and restores recipe nutrition and portions after relaunch', async () => {
     serve({ foods: FOODS, recipes: [RECIPE], recipe_per_100g: [NUTRIENTS] }, 1);
     const storage = fakeStorage();
