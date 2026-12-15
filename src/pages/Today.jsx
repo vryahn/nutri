@@ -619,7 +619,7 @@ export default function Today({ userId }) {
   const [cardConfigOpen, setCardConfigOpen] = useState(false);
   // Outbox: writes queued locally (see src/lib/outbox.js). They render as entries
   // right away — the day is the queue applied on top of the server rows.
-  const [pendingOps, setPendingOps] = useState(outboxOps);
+  const pendingOps = useSyncExternalStore(onOutbox, outboxOps);
   const [undoData, setUndoData] = useState(null); // { entry, timer } after a delete, for "Deshacer"
   const [undoTpl, setUndoTpl] = useState(null); // { list, timer }: prefs.meal_templates prior to deleting a template, for "Deshacer"
   // Phase rules (migration 021): recent weight + intake signals for evalRules.
@@ -693,7 +693,6 @@ export default function Today({ userId }) {
   // re-render with it, and refetch once something actually lands so the server's
   // numbers replace the locally computed ones.
   useEffect(() => onOutbox(({ synced, dropped, conflicted, failedBatches, storageError, deletedDays = [], changedDays }) => {
-    setPendingOps(outboxOps());
     if (changedDays?.has(date)) {
       setEntries(cacheGet(`entries:${date}`));
       setEntriesDate(date);
@@ -897,7 +896,7 @@ export default function Today({ userId }) {
       return;
     }
     const payload = { id: crypto.randomUUID(), day: date, grams: ml, meal_label_id: null, food_id: food.id, recipe_id: null, created_at };
-    if (!queueInsert(payload, entryNutrients(payload, { ...WATER_META, ...food }, { item: 'Agua' }))) showToast(t(QUEUE_ERROR));
+    if (!await queueInsert(payload, entryNutrients(payload, { ...WATER_META, ...food }, { item: 'Agua' }), userId)) showToast(t(QUEUE_ERROR));
   }
 
   function undoWater() {
@@ -979,7 +978,7 @@ export default function Today({ userId }) {
     setDragOverSection(labelId == null ? 'none' : labelId);
   }
 
-  function handleDragEnd({ active, over }) {
+  async function handleDragEnd({ active, over }) {
     setActiveEntry(null);
     setDragOverSection(null);
     setDraggingSection(null);
@@ -1019,7 +1018,8 @@ export default function Today({ userId }) {
       if (entry.sort_order === index && !changedLabel) return [];
       return [{ id: entry.id, sort_order: index, ...(changedLabel ? { meal_label_id: to.id } : {}) }];
     }));
-    if (positions.length && !queueReorder(date, positions, entriesDate === date ? entries : [])) {
+    const baseRows = entriesDate === date ? entries : cachedEntryDay(date, userId) ?? [];
+    if (positions.length && !await queueReorder(date, positions, baseRows, userId)) {
       showToast(t(QUEUE_ERROR));
     }
   }
@@ -1033,8 +1033,8 @@ export default function Today({ userId }) {
 
   // Unified delete (swipe/hover icon in Hoy and the editor's "Borrar" button): optimistic
   // UI + toast with "Deshacer" for 5 s that reinserts the entry exactly as it was.
-  function deleteEntry(entry) {
-    if (!queueDelete(entry.id, entry.day)) {
+  async function deleteEntry(entry) {
+    if (!await queueDelete(entry.id, entry.day, userId)) {
       showToast(t(QUEUE_ERROR));
       return false;
     }
@@ -1047,11 +1047,11 @@ export default function Today({ userId }) {
   }
 
   // Restore the same UUID, capture time and position, even with deletion still queued.
-  function handleUndo() {
+  async function handleUndo() {
     if (!undoData) return;
     const { id, day, grams, meal_label_id, food_id, recipe_id, sort_order, created_at, edit_revision } = undoData.entry;
     const payload = { id, day, grams, meal_label_id, food_id, recipe_id, sort_order: sort_order ?? 0, created_at, edit_revision };
-    if (!queueInsert(payload, undoData.entry)) {
+    if (!await queueInsert(payload, undoData.entry, userId)) {
       showToast(t(QUEUE_ERROR));
       return;
     }
@@ -1078,7 +1078,7 @@ export default function Today({ userId }) {
       const payload = { id: crypto.randomUUID(), meal_label_id, food_id, recipe_id, grams, day: date, sort_order, created_at: new Date().toISOString() };
       return { payload, row: { ...meta, ...payload, edit_revision: null } };
     });
-    if (!queueInsertMany(items)) { showToast(t(QUEUE_ERROR)); return; }
+    if (!await queueInsertMany(items, userId)) { showToast(t(QUEUE_ERROR)); return; }
     showToast(t('%n registros copiados.').replace('%n', items.length));
   }
 
@@ -1165,7 +1165,7 @@ export default function Today({ userId }) {
       return [{ payload, row: { ...entryNutrients(payload, meta, { item: meta.name, brand: meta.brand }), sort_order } }];
     });
     if (!items.length) { showToast(t('Las comidas de esta plantilla ya no existen.')); return; }
-    if (!queueInsertMany(items)) { showToast(t(QUEUE_ERROR)); return; }
+    if (!await queueInsertMany(items, userId)) { showToast(t(QUEUE_ERROR)); return; }
     const dropped = tpl.items.length - items.length;
     showToast(dropped ? t('%n añadidos · %m omitidos').replace('%n', items.length).replace('%m', dropped)
       : t('%n registros copiados.').replace('%n', items.length));
@@ -1182,9 +1182,9 @@ export default function Today({ userId }) {
     setConfirmingDeleteDay(true);
   }
 
-  function doDeleteDay() {
+  async function doDeleteDay() {
     setConfirmingDeleteDay(false);
-    if (!queueDeleteDay(date, foodEntries.map((entry) => entry.id))) {
+    if (!await queueDeleteDay(date, foodEntries.map((entry) => entry.id), userId)) {
       showToast(t(QUEUE_ERROR));
       return;
     }
@@ -1252,7 +1252,7 @@ export default function Today({ userId }) {
 
   // Owner-filtered: another account's unsynced ops stay queued but never render here.
   const dayEntries = useMemo(
-    () => applyOutbox(entriesDate === date ? entries : [], date, pendingOps, userId),
+    () => applyOutbox(entriesDate === date ? entries : cachedEntryDay(date, userId) ?? [], date, pendingOps, userId),
     [entries, entriesDate, date, pendingOps, userId],
   );
   const frequentDayEntries = dayEntries;
@@ -1443,12 +1443,13 @@ export default function Today({ userId }) {
               </button>
             </div>
             <EditEntryForm
+              userId={userId}
               entry={editing}
               labels={labels}
               favMicros={prefs.fav_micros || []}
               onPreview={setPreview}
-              onDelete={() => {
-                if (deleteEntry(editing)) setEditing(null);
+              onDelete={async () => {
+                if (await deleteEntry(editing)) setEditing(null);
               }}
               onSaved={() => setEditing(null)}
             />
@@ -1603,14 +1604,15 @@ export default function Today({ userId }) {
 
       {editing && !isLg && (
         <EditEntrySheet
+          userId={userId}
           entry={editing}
           labels={labels}
           favMicros={prefs.fav_micros || []}
           subheader={daySummaryStrip}
           onPreview={setPreview}
           onClose={() => setEditing(null)}
-          onDelete={() => {
-            if (deleteEntry(editing)) setEditing(null);
+          onDelete={async () => {
+            if (await deleteEntry(editing)) setEditing(null);
           }}
           onSaved={() => setEditing(null)}
         />
@@ -2232,6 +2234,7 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
   }
   const [extensionStatus, setExtensionStatus] = useState(null);
   const extension = useRef(null);
+  const saving = useRef(false);
   const [saveError, setSaveError] = useState(false);
   const { meta: foodMeta, loading: loadingMeta, hasNutrition } = useFoodMeta(
     selected?.type === 'food' ? selected.id : null, selected?.type === 'recipe' ? selected.id : null, selected,
@@ -2373,13 +2376,10 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
     }
   }
 
-  // Queued, not awaited: the sheet closes and the card appears on the same tap. That is
-  // the whole point — the old await left the UI frozen on a weak connection and the user
-  // logged the same food two or three times.
-  function handleSubmit(e) {
+  async function handleSubmit(e) {
     e.preventDefault();
     const finalGrams = grams === '' ? presetGrams : grams;
-    if (!selected || !finalGrams) return;
+    if (!selected || !finalGrams || saving.current) return;
     const payload = {
       id: crypto.randomUUID(),
       day: date,
@@ -2389,7 +2389,10 @@ function AddEntryForm({ date, userId, dayEntries, dayEntriesReady, labels, water
       food_id: selected.type === 'food' ? selected.id : null,
       recipe_id: selected.type === 'recipe' ? selected.id : null,
     };
-    if (!queueInsert(payload, entryNutrients(payload, foodMeta, { item: selected.name, brand: selected.brand }))) {
+    saving.current = true;
+    const queued = await queueInsert(payload, entryNutrients(payload, foodMeta, { item: selected.name, brand: selected.brand }), userId);
+    saving.current = false;
+    if (!queued) {
       setSaveError(true);
       return;
     }
@@ -2546,7 +2549,7 @@ function AddEntrySheet({ date, userId, dayEntries, dayEntriesReady, labels, wate
 
 // Core of "edit entry": amount, label and the "Aporta" panel. Reused
 // by EditEntrySheet (sheet, <lg) and the inline edit panel (rail, lg+).
-function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview, onDraftChange }) {
+function EditEntryForm({ userId, entry, labels, favMicros, onDelete, onSaved, onPreview, onDraftChange }) {
   const labelInput = useId();
   const [grams, setGrams] = useState('');
   const [labelId, setLabelId] = useState(entry.meal_label_id || '');
@@ -2554,6 +2557,7 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview,
   useEffect(() => { onDraftChange?.(hasDraft); }, [hasDraft, onDraftChange]);
   const { meta: foodMeta } = useFoodMeta(entry.food_id, entry.recipe_id);
   const [saveError, setSaveError] = useState(false);
+  const saving = useRef(false);
 
   // A changed amount with unknown metadata must not reuse the old nutrients.
   useEffect(() => {
@@ -2568,8 +2572,9 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview,
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => () => onPreview?.(null), []); // cleans up on unmount (close/save)
 
-  function handleSubmit(e) {
+  async function handleSubmit(e) {
     e.preventDefault();
+    if (saving.current) return;
     const finalGrams = grams === '' ? entry.grams : Number(grams);
     const patch = {};
     if (!(Number(finalGrams) > 0 && Number.isFinite(Number(finalGrams)))) return;
@@ -2581,7 +2586,10 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview,
     }
     const saved = { ...entry, ...patch };
     const row = Number(finalGrams) === Number(entry.grams) ? saved : entryNutrients(saved, foodMeta, entry);
-    if (!queueUpdate(entry.id, patch, row, entry)) {
+    saving.current = true;
+    const queued = await queueUpdate(entry.id, patch, row, entry, userId);
+    saving.current = false;
+    if (!queued) {
       setSaveError(true);
       return;
     }
@@ -2628,11 +2636,11 @@ function EditEntryForm({ entry, labels, favMicros, onDelete, onSaved, onPreview,
   );
 }
 
-function EditEntrySheet({ entry, labels, favMicros, subheader, onClose, onDelete, onSaved, onPreview }) {
+function EditEntrySheet({ userId, entry, labels, favMicros, subheader, onClose, onDelete, onSaved, onPreview }) {
   const [hasDraft, setHasDraft] = useState(false);
   return (
     <DraftSheet title={<>{entry.item}{entry.brand && <span className="text-text-3 text-sm font-normal ml-1.5">{entry.brand}</span>}</>} onClose={onClose} hasDraft={hasDraft} subheader={subheader}>
-      <EditEntryForm entry={entry} labels={labels} favMicros={favMicros} onPreview={onPreview} onDelete={onDelete} onSaved={onSaved} onDraftChange={setHasDraft} />
+      <EditEntryForm userId={userId} entry={entry} labels={labels} favMicros={favMicros} onPreview={onPreview} onDelete={onDelete} onSaved={onSaved} onDraftChange={setHasDraft} />
     </DraftSheet>
   );
 }

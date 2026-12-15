@@ -4,6 +4,21 @@ import { todayISO } from './domain.js';
 // The queue is module state: each test re-imports it fresh with its own fake client.
 const calls = [];
 let responder = () => ({ error: null });
+const disk = new Map();
+let rejectWrite = false;
+
+vi.mock('./outboxStorage.js', () => ({
+  entryQueue: async (owner, change) => {
+    const current = structuredClone(disk.get(owner) ?? []);
+    if (!change) return { ops: current, changed: false };
+    if (rejectWrite) throw new Error('IndexedDB transaction aborted');
+    const next = change(current);
+    if (next === current) return { ops: current, changed: false };
+    const ops = next.map((op, position) => ({ ...op, storageId: op.storageId ?? crypto.randomUUID(), position }));
+    disk.set(owner, structuredClone(ops));
+    return { ops, changed: true };
+  },
+}));
 
 vi.mock('./supabase.js', () => {
   const chain = (op) => {
@@ -31,7 +46,10 @@ vi.mock('./supabase.js', () => {
 });
 
 beforeEach(() => {
+  disk.clear();
+  rejectWrite = false;
   const storage = new Map();
+  vi.stubGlobal('BroadcastChannel', undefined);
   vi.stubGlobal('localStorage', {
     getItem: (key) => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value),
@@ -47,7 +65,7 @@ async function fresh() {
   vi.resetModules();
   const outbox = await import('./outbox.js');
   (await import('./cache.js')).setCacheOwner('fixture-user');
-  outbox.setOutboxOwner('fixture-user');
+  await outbox.setOutboxOwner('fixture-user');
   return outbox;
 }
 
@@ -62,11 +80,11 @@ describe('outbox queue', () => {
     const original = { ...row('a', day), grams: 100, meal_label_id: null };
     (await import('./cache.js')).cacheSet(`entries:${day}`, [original], { immediate: true });
     responder = () => ({ error: new TypeError('lost response') });
-    ob.queueUpdate('a', { grams: 175 }, { ...original, grams: 175 }, original);
+    await ob.queueUpdate('a', { grams: 175 }, { ...original, grams: 175 }, original);
     await ob.flushOutbox();
     const first = ob.outboxOps()[0];
     const projected = ob.applyOutbox([original], day)[0];
-    ob.queueUpdate('a', { grams: 190 }, { ...projected, grams: 190 }, projected);
+    await ob.queueUpdate('a', { grams: 190 }, { ...projected, grams: 190 }, projected);
     await ob.flushOutbox();
 
     const reloaded = await fresh();
@@ -91,7 +109,7 @@ describe('outbox queue', () => {
     const summaries = [];
     ob.onOutbox((summary) => summaries.push(summary));
     responder = () => ({ error: { code: 'PT409' } });
-    ob.queueUpdate('a', { grams: 160 }, { ...original, grams: 160 }, original);
+    await ob.queueUpdate('a', { grams: 160 }, { ...original, grams: 160 }, original);
     await ob.flushOutbox();
     expect(summaries.at(-1)).toMatchObject({ conflicted: 1, dropped: 0 });
     expect(calls).toHaveLength(1);
@@ -102,18 +120,18 @@ describe('outbox queue', () => {
   it('keeps delete after an attempted insert whose network response was lost', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
     await ob.flushOutbox();
-    ob.queueDelete('a');
+    await ob.queueDelete('a');
     expect(ob.outboxOps().map((o) => o.op)).toEqual(['insert', 'delete']);
   });
 
   it('keeps update after an attempted insert whose network response was lost', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
     await ob.flushOutbox();
-    ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+    await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
     const ops = ob.outboxOps();
     expect(ops).toHaveLength(2);
     expect(ops[0].op).toBe('insert');
@@ -123,9 +141,11 @@ describe('outbox queue', () => {
 
   it('keeps an in-flight update before a later delete', async () => {
     const ob = await fresh();
-    ob.queueUpdate('b', { grams: 10 }, row('b'));
-    ob.queueUpdate('b', { grams: 20 }, row('b'));
-    ob.queueDelete('b');
+    responder = () => ({ error: new TypeError('offline') });
+    await ob.queueUpdate('b', { grams: 10 }, row('b'));
+    await ob.flushOutbox();
+    await ob.queueUpdate('b', { grams: 20 }, row('b'));
+    await ob.queueDelete('b');
     expect(ob.outboxOps().map((o) => o.op)).toEqual(['update', 'delete']);
   });
 
@@ -161,13 +181,13 @@ describe('outbox queue', () => {
       if (op === 'insert') server.set('a', { ...incoming, sort_order: 0 });
       return { error: new TypeError('response lost') };
     };
-    ob.queueInsert({ id: 'a', day, meal_label_id: null, grams: 137.4 }, incoming);
+    await ob.queueInsert({ id: 'a', day, meal_label_id: null, grams: 137.4 }, incoming);
     await ob.flushOutbox();
-    ob.queueReorder(day, [
+    await ob.queueReorder(day, [
       { id: 'a', sort_order: 0, meal_label_id: 'dinner' },
       { id: 'b', sort_order: 1 },
     ], base);
-    ob.queueReorder(day, [{ id: 'b', sort_order: 0 }, { id: 'a', sort_order: 1 }], base);
+    await ob.queueReorder(day, [{ id: 'b', sort_order: 0 }, { id: 'a', sort_order: 1 }], base);
     await ob.flushOutbox();
 
     const reloaded = await fresh();
@@ -197,9 +217,9 @@ describe('outbox queue', () => {
     const day = '2026-09-05';
     const incoming = { ...row('a'), meal_label_id: 'breakfast' };
     responder = ({ op }) => op === 'insert' ? { error: null } : { error: new TypeError('offline') };
-    ob.queueInsert({ id: 'a', day, meal_label_id: 'breakfast', grams: 100 }, incoming);
-    ob.queueReorder(day, [{ id: 'a', sort_order: 0, meal_label_id: null }], []);
-    ob.queueUpdate('a', { grams: 175 }, { ...incoming, grams: 175, meal_label_id: null });
+    await ob.queueInsert({ id: 'a', day, meal_label_id: 'breakfast', grams: 100 }, incoming);
+    await ob.queueReorder(day, [{ id: 'a', sort_order: 0, meal_label_id: null }], []);
+    await ob.queueUpdate('a', { grams: 175 }, { ...incoming, grams: 175, meal_label_id: null });
     await ob.flushOutbox();
     const reloaded = await fresh();
     expect(reloaded.outboxOps().map((op) => op.op)).toEqual(['reorder', 'update']);
@@ -216,13 +236,13 @@ describe('outbox queue', () => {
     const day = todayISO();
     const original = { ...row('a', day), meal_label_id: 'breakfast' };
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueInsert(original, original);
+    await ob.queueInsert(original, original);
     await ob.flushOutbox();
-    ob.queueReorder(day, [{ id: 'a', sort_order: 0, meal_label_id: 'dinner' }], []);
+    await ob.queueReorder(day, [{ id: 'a', sort_order: 0, meal_label_id: 'dinner' }], []);
     if (action === 'update') {
       const patch = { grams: 175, meal_label_id: 'dinner' };
-      ob.queueUpdate('a', patch, { ...original, ...patch, kcal: 87.5, _pending: true });
-    } else ob.queueDelete('a', day);
+      await ob.queueUpdate('a', patch, { ...original, ...patch, kcal: 87.5, _pending: true });
+    } else await ob.queueDelete('a', day);
     await ob.flushOutbox();
 
     responder = () => ({ error: null });
@@ -240,16 +260,16 @@ describe('outbox queue', () => {
     const day = todayISO();
     const original = { ...row('a', day), meal_label_id: 'breakfast', sort_order: 0 };
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueReorder(day, [{ id: 'a', sort_order: 1, meal_label_id: 'dinner' }], [original]);
+    await ob.queueReorder(day, [{ id: 'a', sort_order: 1, meal_label_id: 'dinner' }], [original]);
     await ob.flushOutbox();
     const moved = { ...original, sort_order: 1, meal_label_id: 'dinner' };
-    ob.queueUpdate('a', { grams: 175 }, { ...moved, grams: 175 });
+    await ob.queueUpdate('a', { grams: 175 }, { ...moved, grams: 175 });
     await ob.flushOutbox();
 
-    responder = ({ op, payload }) => {
+    responder = async ({ op, payload }) => {
       if (op !== 'update') return { error: null };
       if (payload.grams === 225) return { error: new TypeError('offline again') };
-      ob.queueUpdate('a', { grams: 225 }, { ...moved, grams: 225, sort_order: null, _pending: true });
+      await ob.queueUpdate('a', { grams: 225 }, { ...moved, grams: 225, sort_order: null, _pending: true });
       return { error: null };
     };
     await ob.flushOutbox();
@@ -270,8 +290,8 @@ describe('outbox queue', () => {
     const previous = cacheSet(key, [original], { immediate: true });
     const moved = { ...original, sort_order: 1, meal_label_id: 'dinner' };
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueReorder(day, [{ id: 'a', sort_order: 1, meal_label_id: 'dinner' }], previous);
-    ob.queueUpdate('a', { grams: 175 }, { ...moved, grams: 175 });
+    await ob.queueReorder(day, [{ id: 'a', sort_order: 1, meal_label_id: 'dinner' }], previous);
+    await ob.queueUpdate('a', { grams: 175 }, { ...moved, grams: 175 });
     await ob.flushOutbox();
 
     let staleRead;
@@ -295,7 +315,7 @@ describe('outbox queue', () => {
     const base = [{ ...row('a'), meal_label_id: 'breakfast', sort_order: 0 }];
     const patches = [{ id: 'a', meal_label_id: null, sort_order: 0 }];
     responder = () => ({ error: new TypeError('response lost') });
-    ob.queueReorder(day, patches, base);
+    await ob.queueReorder(day, patches, base);
     await ob.flushOutbox();
     expect(ob.outboxOps()).toHaveLength(1);
     responder = () => ({ error: null });
@@ -311,16 +331,15 @@ describe('outbox queue', () => {
     const day = '2026-09-05';
     const base = [{ ...row('a'), meal_label_id: 'breakfast', sort_order: 0 }];
     const changes = [{ id: 'a', meal_label_id: 'missing-label', sort_order: 0 }];
-    const setItem = localStorage.setItem;
-    localStorage.setItem = () => { throw new Error('quota'); };
-    expect(ob.queueReorder(day, changes, base)).toBe(false);
+    rejectWrite = true;
+    expect(await ob.queueReorder(day, changes, base)).toBe(false);
     expect(ob.applyOutbox(base, day)).toBe(base);
     expect(calls).toEqual([]);
-    localStorage.setItem = setItem;
+    rejectWrite = false;
     const onDrain = vi.fn();
     ob.onOutbox(onDrain);
     responder = () => ({ error: { code: '22023' } });
-    expect(ob.queueReorder(day, changes, base)).toBe(true);
+    expect(await ob.queueReorder(day, changes, base)).toBe(true);
     await ob.flushOutbox();
     expect(ob.applyOutbox(base, day)).toBe(base);
     expect(onDrain).toHaveBeenLastCalledWith({ synced: 0, dropped: 1 });
@@ -343,11 +362,11 @@ describe('outbox flush', () => {
         else server.delete(payload.id);
         return { error: null };
       };
-      ob.setOutboxOwner('user-1');
-      ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-      await Promise.resolve(); // insert entered the fake network
-      if (action === 'update') ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
-      else ob.queueDelete('a');
+      await ob.setOutboxOwner('user-1');
+      await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+      await vi.waitFor(() => expect(calls[0]?.op).toBe('insert'));
+      if (action === 'update') await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+      else await ob.queueDelete('a');
       expect(ob.outboxOps().map((o) => o.op)).toEqual(['insert', action]);
       expect(ob.outboxOps().every((o) => o.owner === 'user-1')).toBe(true);
       expect(ob.applyOutbox([], '2026-09-05').map((r) => r.grams)).toEqual(action === 'update' ? [250] : []);
@@ -368,12 +387,13 @@ describe('outbox flush', () => {
     });
     try {
       const ob = await fresh();
-      responder = async () => new Promise(() => {}); // browser closes mid-insert
-      ob.setOutboxOwner('user-1');
-      ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-      await Promise.resolve();
-      ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
-      expect(JSON.parse(storage.get('nutri.outbox')).map((o) => o.op)).toEqual(['insert', 'update']);
+      responder = () => ({ error: new TypeError('lost insert response') });
+      await ob.setOutboxOwner('user-1');
+      await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+      await ob.flushOutbox();
+      await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+      expect(disk.get('user-1').map((o) => o.op)).toEqual(['insert', 'update']);
+      await ob.flushOutbox();
       calls.length = 0;
       vi.resetModules();
       const reloaded = await import('./outbox.js');
@@ -386,10 +406,11 @@ describe('outbox flush', () => {
       };
       await reloaded.flushOutbox(); // owner has not been restored: must not send
       expect(calls).toEqual([]);
+      expect(reloaded.outboxOps()).toEqual([]);
+      await reloaded.setOutboxOwner('user-1');
       expect(reloaded.outboxOps()[0].payload.grams).toBe(100);
-      reloaded.setOutboxOwner('user-1');
-      if (action === 'update') reloaded.queueUpdate('a', { grams: 300 }, { ...row('a'), grams: 300 });
-      else reloaded.queueDelete('a');
+      if (action === 'update') await reloaded.queueUpdate('a', { grams: 300 }, { ...row('a'), grams: 300 });
+      else await reloaded.queueDelete('a');
       expect(reloaded.outboxOps().map((o) => o.op)).toEqual(['insert', action]);
       await reloaded.flushOutbox();
       expect(calls.map((c) => c.op)).toEqual(['insert', action]);
@@ -401,7 +422,7 @@ describe('outbox flush', () => {
     });
   }
 
-  it('merges every queued update patch after a reload', async () => {
+  it('preserves an attempted update and merges untouched patches after a reload', async () => {
     const storage = new Map();
     vi.stubGlobal('localStorage', {
       getItem: (key) => storage.get(key) ?? null,
@@ -410,21 +431,23 @@ describe('outbox flush', () => {
     });
     try {
       const ob = await fresh();
-      responder = () => new Promise(() => {}); // first update attempted, response lost
-      ob.setOutboxOwner('user-1');
-      ob.queueUpdate('a', { food_id: 'food-1' }, row('a'));
-      await Promise.resolve();
-      ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+      responder = () => ({ error: new TypeError('lost update response') });
+      await ob.setOutboxOwner('user-1');
+      await ob.queueUpdate('a', { food_id: 'food-1' }, row('a'));
+      await ob.flushOutbox();
+      await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+      await ob.flushOutbox();
       vi.resetModules();
       const reloaded = await import('./outbox.js');
       const before = calls.length;
       await reloaded.flushOutbox(); // signed-in owner is not restored yet
       expect(calls).toHaveLength(before);
-      reloaded.setOutboxOwner('user-1');
+      await reloaded.setOutboxOwner('user-1');
       responder = () => ({ error: null });
-      reloaded.queueUpdate('a', { meal_label_id: 'label-1' }, { ...row('a'), grams: 250 });
-      expect(reloaded.outboxOps()).toHaveLength(1);
-      expect(reloaded.outboxOps()[0].payload).toEqual({ food_id: 'food-1', grams: 250, meal_label_id: 'label-1' });
+      await reloaded.queueUpdate('a', { meal_label_id: 'label-1' }, { ...row('a'), grams: 250 });
+      expect(reloaded.outboxOps()).toHaveLength(2);
+      expect(reloaded.outboxOps()[0].payload).toEqual({ food_id: 'food-1' });
+      expect(reloaded.outboxOps()[1].payload).toEqual({ grams: 250, meal_label_id: 'label-1' });
       await reloaded.flushOutbox();
       expect(reloaded.outboxOps()).toEqual([]);
     } finally {
@@ -437,21 +460,25 @@ describe('outbox flush', () => {
     let release;
     const held = new Promise((resolve) => { release = resolve; });
     responder = ({ op }) => op === 'insert' ? held : { error: null };
-    ob.setOutboxOwner('user-1');
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-    await Promise.resolve();
-    ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
-    ob.setOutboxOwner('user-2');
+    await ob.setOutboxOwner('user-1');
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await vi.waitFor(() => expect(calls.length).toBeGreaterThan(0));
+    await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+    const oldDrain = ob.flushOutbox();
+    await ob.setOutboxOwner('user-2');
     release({ error: null });
+    await oldDrain;
     await ob.flushOutbox();
     expect(calls.map((c) => c.op)).toEqual(['insert']);
+    expect(ob.outboxOps()).toEqual([]);
+    await ob.setOutboxOwner('user-1');
     expect(ob.outboxOps().map((o) => [o.op, o.owner])).toEqual([['update', 'user-1']]);
   });
 
   it('sends the ops in order and empties the queue', async () => {
     const ob = await fresh();
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-    ob.queueDelete('z');
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueDelete('z');
     await ob.flushOutbox();
     expect(calls.map((c) => c.op)).toEqual(['insert', 'delete']);
     expect(ob.outboxOps()).toEqual([]);
@@ -460,7 +487,7 @@ describe('outbox flush', () => {
   it('a duplicate primary key means the write already landed: the op is done, not retried', async () => {
     const ob = await fresh();
     responder = () => ({ error: { code: '23505', message: 'duplicate key' } });
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
     await ob.flushOutbox();
     expect(ob.outboxOps()).toEqual([]);
   });
@@ -470,7 +497,7 @@ describe('outbox flush', () => {
     responder = () => ({ error: { code: '23505', message: 'conflict' } });
     const seen = [];
     ob.onOutbox((summary) => seen.push(summary));
-    ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+    await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
     await ob.flushOutbox();
     expect(seen.at(-1)).toEqual({ synced: 0, dropped: 1 });
   });
@@ -478,7 +505,7 @@ describe('outbox flush', () => {
   it('replaying the queue is idempotent: the retried insert carries the same id', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('Failed to fetch') }); // offline
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
     await ob.flushOutbox();
     expect(ob.outboxOps()).toHaveLength(1); // still queued
     responder = () => ({ error: null });
@@ -490,8 +517,8 @@ describe('outbox flush', () => {
   it('stops at the first transient failure and keeps everything behind it', async () => {
     const ob = await fresh();
     responder = () => ({ error: { message: 'timeout' } }); // no SQLSTATE = transient
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-    ob.queueInsert({ id: 'b', day: '2026-09-05', grams: 100 }, row('b'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'b', day: '2026-09-05', grams: 100 }, row('b'));
     await ob.flushOutbox();
     expect(calls).toHaveLength(1);
     expect(ob.outboxOps().map((o) => o.id)).toEqual(['a', 'b']);
@@ -502,7 +529,7 @@ describe('outbox flush', () => {
     responder = () => ({ error: { code: '23503', message: 'foreign key violation' } });
     const seen = [];
     ob.onOutbox((s) => seen.push(s));
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
     await ob.flushOutbox();
     expect(ob.outboxOps()).toEqual([]);
     expect(seen.at(-1)).toEqual({ synced: 0, dropped: 1 });
@@ -515,9 +542,9 @@ describe('outbox flush', () => {
     responder = ({ op }) => op === 'insert' ? held : { error: null };
     const seen = [];
     ob.onOutbox((s) => seen.push(s));
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-    await Promise.resolve();
-    ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await vi.waitFor(() => expect(calls.length).toBeGreaterThan(0));
+    await ob.queueUpdate('a', { grams: 250 }, { ...row('a'), grams: 250 });
     release({ error: { code: '23503' } });
     await ob.flushOutbox();
     expect(calls.map((c) => c.op)).toEqual(['insert']);
@@ -529,8 +556,8 @@ describe('outbox flush', () => {
     const ob = await fresh();
     // 8 characters, so the SQLSTATE shape alone would have read it as transient.
     responder = () => ({ error: { code: 'PGRST204', message: "column 'x' not found" } });
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
-    ob.queueInsert({ id: 'b', day: '2026-09-05', grams: 100 }, row('b'));
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.queueInsert({ id: 'b', day: '2026-09-05', grams: 100 }, row('b'));
     await ob.flushOutbox();
     expect(ob.outboxOps()).toEqual([]);
   });
@@ -538,15 +565,17 @@ describe('outbox flush', () => {
   it('never writes a queue left behind by another account', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('Failed to fetch') }); // offline: it stays queued
-    ob.setOutboxOwner('user-1');
-    ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
+    await ob.setOutboxOwner('user-1');
+    await ob.queueInsert({ id: 'a', day: '2026-09-05', grams: 100 }, row('a'));
     await ob.flushOutbox();
     // Another account signs in on the same device before the queue drained.
     responder = () => ({ error: null });
-    ob.setOutboxOwner('user-2');
+    await ob.setOutboxOwner('user-2');
     calls.length = 0;
     await ob.flushOutbox();
     expect(calls).toEqual([]);
+    expect(ob.outboxOps()).toEqual([]);
+    await ob.setOutboxOwner('user-1');
     expect(ob.outboxOps().map((o) => o.id)).toEqual(['a']);
   });
 });
@@ -555,8 +584,8 @@ describe('applyOutbox owner isolation (N11)', () => {
   it('hides another account\'s pending entry, keeps it queued and shows it to its owner', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('offline') });
-    ob.setOutboxOwner('user-a');
-    ob.queueInsert({ id: 'a1', day: '2026-09-05', grams: 100 }, row('a1'));
+    await ob.setOutboxOwner('user-a');
+    await ob.queueInsert({ id: 'a1', day: '2026-09-05', grams: 100 }, row('a1'));
     await ob.flushOutbox();
     const ids = (uid) => ob.applyOutbox([], '2026-09-05', ob.outboxOps(), uid).map((r) => r.id);
     expect(ids('user-b')).toEqual([]);
@@ -574,8 +603,8 @@ describe('whole-day deletion', () => {
       const ob = await fresh();
       let finish;
       responder = () => new Promise((resolve) => { finish = resolve; });
-      ob.queueDeleteDay(row('').day, ['synced']);
-      await Promise.resolve();
+      await ob.queueDeleteDay(row('').day, ['synced']);
+      await vi.waitFor(() => expect(calls.length).toBeGreaterThan(0));
       lifecycle.dispatchEvent(new Event('online'));
       responder = () => ({ error: null });
       finish({ error: new TypeError('late network failure') });
@@ -591,15 +620,15 @@ describe('whole-day deletion', () => {
     const server = new Set(['synced', 'water']);
     const notices = [];
     ob.onOutbox((event) => notices.push(event));
-    ob.setOutboxOwner('fixture-user');
+    await ob.setOutboxOwner('fixture-user');
     responder = ({ payload }) => {
       if (payload.id === 'attempted') server.add('attempted'); // committed before the response was lost
       return { error: new TypeError('offline') };
     };
-    ob.queueInsert(row('attempted'), row('attempted'));
+    await ob.queueInsert(row('attempted'), row('attempted'));
     await ob.flushOutbox();
-    ob.queueInsert(row('local'), row('local'));
-    ob.queueDeleteDay(row('').day, ['synced', 'attempted', 'local']);
+    await ob.queueInsert(row('local'), row('local'));
+    await ob.queueDeleteDay(row('').day, ['synced', 'attempted', 'local']);
     await ob.flushOutbox();
 
     expect(ob.outboxOps().map((op) => [op.op, op.attempted ?? false])).toEqual([
@@ -632,9 +661,9 @@ describe('whole-day deletion', () => {
   it('includes newly requested IDs once while an earlier deletion is still queued', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueDeleteDay(row('').day, ['a']);
-    ob.queueDeleteDay(row('').day, ['a', 'b']);
-    ob.queueDeleteDay(row('').day, ['a', 'b']);
+    await ob.queueDeleteDay(row('').day, ['a']);
+    await ob.queueDeleteDay(row('').day, ['a', 'b']);
+    await ob.queueDeleteDay(row('').day, ['a', 'b']);
     await ob.flushOutbox();
     expect(ob.outboxOps().map((op) => op.ids)).toEqual([['a'], ['b']]);
     expect(ob.applyOutbox([row('a'), row('b'), row('c')], row('').day).map((r) => r.id)).toEqual(['c']);
@@ -645,8 +674,8 @@ describe('whole-day deletion', () => {
     const ob = await fresh();
     const server = new Set(['synced', 'water']);
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueDeleteDay(row('').day, ['synced', 'local']);
-    ob.queueInsert(row('local'), row('local'));
+    await ob.queueDeleteDay(row('').day, ['synced', 'local']);
+    await ob.queueInsert(row('local'), row('local'));
     await ob.flushOutbox();
     expect(ob.applyOutbox([row('synced'), row('water')], row('').day).map((r) => r.id)).toEqual(['water']);
     responder = ({ op }) => op === 'delete'
@@ -665,8 +694,8 @@ describe('whole-day deletion', () => {
 describe('durable outbox writes', () => {
   it('rejects a new operation on quota failure without projecting a row or sending it', async () => {
     const ob = await fresh();
-    localStorage.setItem = () => { throw new Error('QuotaExceededError'); };
-    expect(ob.queueInsert(row('a'), row('a'))).toBe(false);
+    rejectWrite = true;
+    expect(await ob.queueInsert(row('a'), row('a'))).toBe(false);
     expect(ob.outboxOps()).toEqual([]);
     expect(ob.applyOutbox([], row('a').day)).toEqual([]);
     await ob.flushOutbox();
@@ -675,19 +704,18 @@ describe('durable outbox writes', () => {
 
   it('keeps the same attempted id if storage fails as the server confirms the insert', async () => {
     const ob = await fresh();
-    const persist = localStorage.setItem;
     responder = () => {
-      localStorage.setItem = () => { throw new Error('Storage unavailable'); };
+      rejectWrite = true;
       return { error: null };
     };
     const seen = [];
     ob.onOutbox((notice) => seen.push(notice));
-    expect(ob.queueInsert(row('a'), row('a'))).toBe(true);
+    expect(await ob.queueInsert(row('a'), row('a'))).toBe(true);
     await ob.flushOutbox();
     expect(ob.outboxOps()).toMatchObject([{ id: 'a', attempted: true }]);
     expect(seen.at(-1)).toMatchObject({ storageError: true, synced: 0 });
-    expect(ob.queueUpdate('a', { grams: 200 }, row('a'))).toBe(false);
-    localStorage.setItem = persist;
+    expect(await ob.queueUpdate('a', { grams: 200 }, row('a'))).toBe(false);
+    rejectWrite = false;
     responder = () => ({ error: { code: '23505' } });
     await ob.flushOutbox();
     expect(calls.map(({ payload }) => payload.id)).toEqual(['a', 'a']);
@@ -697,14 +725,16 @@ describe('durable outbox writes', () => {
   it('lets the current account sync while another account has offline entries queued', async () => {
     const ob = await fresh();
     responder = () => ({ error: new TypeError('offline') });
-    ob.queueInsert(row('a'), row('a'));
+    await ob.queueInsert(row('a'), row('a'));
     await ob.flushOutbox();
     calls.length = 0;
     responder = () => ({ error: null });
-    ob.setOutboxOwner('account-b');
-    ob.queueInsert(row('b'), row('b'));
+    await ob.setOutboxOwner('account-b');
+    await ob.queueInsert(row('b'), row('b'));
     await ob.flushOutbox();
     expect(calls.map(({ payload }) => [payload.id, payload.owner])).toEqual([['b', 'account-b']]);
+    expect(ob.outboxOps()).toEqual([]);
+    await ob.setOutboxOwner('fixture-user');
     expect(ob.outboxOps()).toMatchObject([{ id: 'a', owner: 'fixture-user' }]);
   });
 });

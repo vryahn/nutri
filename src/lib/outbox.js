@@ -1,8 +1,8 @@
-// Offline write queue for `entries`, persisted in localStorage.
+// Offline write queue for `entries`, persisted in IndexedDB.
 //
 // Why it exists: on a weak connection `await supabase.insert(...)` hangs for tens of
 // seconds with no UI feedback, so the user taps "log" again — and again — and the three
-// requests all land. Writes now go here first (synchronous, instant), the UI renders the
+// requests all land. Writes now commit locally before the UI renders the
 // row immediately and the network happens in the background.
 //
 // Idempotent by construction: the row's uuid is generated on the client and travels in
@@ -14,128 +14,138 @@
 import { supabase } from './supabase.js';
 import { directQuery, hasOfflineDependency, offlineActive, retainLegacyEntry } from './offline.js';
 import { cacheGet, cacheSet } from './cache.js';
+import { entryQueue } from './outboxStorage.js';
 
-const KEY = 'nutri.outbox';
+const EMPTY = [];
 const listeners = new Set();
-let owner = null; // uid stamped on each op; flush skips ops of another user (see below)
-let inflight = null;
-let sending = null;
-let retryTimer;
-let retryWait = 1000;
-
-function read() {
-  try { return JSON.parse(localStorage.getItem(KEY) || '[]'); }
-  catch { return []; }
-}
-
-let ops = read();
-
-function write(next) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(next));
-    ops = next;
-    return true;
-  } catch {
-    return false;
-  }
-}
+const channel = typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('nutri.entries-outbox') : null;
+let active;
 
 function emit(summary = {}) {
   for (const fn of listeners) fn(summary);
 }
 
-/** Current queue. Stable reference until it changes (safe as React state). */
-export const outboxOps = () => ops;
+/** Current account's committed queue. Stable reference until published. */
+export const outboxOps = () => active?.ops ?? EMPTY;
 
-/** Subscribe to queue changes. The callback receives { synced, dropped }. */
 export function onOutbox(fn) {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
 
-/** The signed-in user's uid. Ops are stamped with it so a queue left behind by one
- *  account is never written under another's (entries.owner defaults to auth.uid()). */
+async function refresh(scope, summary) {
+  try {
+    const { ops } = await entryQueue(scope.owner);
+    if (scope !== active) return;
+    scope.ops = ops;
+    emit(summary);
+  } catch { if (scope === active) emit({ storageError: true }); }
+}
+
+if (channel) channel.onmessage = ({ data }) => {
+  const scope = active;
+  if (scope?.owner !== data.owner) return;
+  void refresh(scope, data.summary).then(() => {
+    // Another tab can close immediately after committing a local change.
+    if (!data.summary && scope === active) void flushOutbox();
+  });
+};
+
+/** Restore only the signed-in account's operations. Other accounts stay on disk. */
 export function setOutboxOwner(uid) {
-  if (owner === uid) return;
-  owner = uid;
-  clearTimeout(retryTimer);
-  retryWait = 1000;
-}
-
-function enqueue(next) {
-  if (!owner || !write(next)) return false;
+  if (active?.owner === uid) return active?.ready;
+  clearTimeout(active?.timer);
+  active = uid ? { owner: uid, ops: EMPTY, wait: 1000 } : undefined;
   emit();
-  flushOutbox();
-  return true;
+  if (active) {
+    active.ready = refresh(active);
+    return active.ready;
+  }
 }
 
-export function queueInsert(payload, row) {
-  return queueInsertMany([{ payload, row }]);
+async function enqueue(change, uid) {
+  const scope = active;
+  if (!scope || (uid !== undefined && scope.owner !== uid)) return false;
+  try {
+    const { ops, changed } = await entryQueue(scope.owner, queue => scope === active ? change(queue, scope.owner) : queue);
+    if (changed) channel?.postMessage({ owner: scope.owner });
+    if (scope !== active) return false;
+    scope.ops = ops;
+    if (changed) emit();
+    void flushOutbox();
+    return true;
+  } catch { return false; }
 }
 
-export function queueInsertMany(items) {
-  return enqueue([...ops, ...items.map(({ payload, row }) => ({ id: payload.id, op: 'insert', owner, payload, row }))]);
+export function queueInsert(payload, row, uid) {
+  return queueInsertMany([{ payload, row }], uid);
+}
+
+export function queueInsertMany(items, uid) {
+  return enqueue((ops, owner) => [...ops, ...items.map(({ payload, row }) => ({ id: payload.id, op: 'insert', owner, payload, row }))], uid);
 }
 
 /** Patches a row. Only an insert never attempted on the network can be rewritten. */
-export function queueUpdate(id, patch, row, base) {
-  // An edit after a move must stay behind it, including when the insert has
-  // never reached the server. Only compact writes on the same side of the move.
-  const move = ops.findLastIndex((o) => o.owner === owner && o.op === 'reorder'
-    && o.payload.some((position) => position.id === id));
-  const same = (o, i) => i > move && o.owner === owner && o.id === id;
-  const at = ops.findLastIndex(same);
-  if (at >= 0 && ops[at].op === 'insert' && !ops[at].attempted && ops[at] !== sending) {
-    const next = [...ops];
-    next[at] = { ...next[at], payload: { ...next[at].payload, ...patch }, row };
-    return enqueue(next);
-  }
-  if (!base) {
-    const legacy = (o, i) => same(o, i) && o !== sending && o.op === 'update' && !o.editId;
-    const patches = ops.filter(legacy).map((o) => o.payload);
-    return enqueue([...ops.filter((o, i) => !legacy(o, i)),
-      { id, op: 'update', owner, payload: Object.assign({}, ...patches, patch), row }]);
-  }
-  const prior = ops[at];
-  if (prior?.op === 'update' && !prior.attempted && prior !== sending
-    && prior.editId && prior.editId === base.edit_revision) {
-    const next = [...ops];
-    next[at] = { ...prior, payload: { ...prior.payload, ...patch }, row: { ...row, edit_revision: prior.editId } };
-    return enqueue(next);
-  }
-  const editId = crypto.randomUUID();
-  const expected = { grams: base.grams, meal_label_id: base.meal_label_id ?? null, edit_revision: base.edit_revision ?? null };
-  return enqueue([...ops, { id, op: 'update', owner, payload: patch, expected, editId, row: { ...row, edit_revision: editId } }]);
+export function queueUpdate(id, patch, row, base, uid) {
+  return enqueue((ops, owner) => {
+    // Only compact writes on the same side of the last move.
+    const move = ops.findLastIndex(o => o.op === 'reorder' && o.payload.some(position => position.id === id));
+    const same = (o, i) => i > move && o.id === id;
+    const at = ops.findLastIndex(same);
+    if (at >= 0 && ops[at].op === 'insert' && !ops[at].attempted) {
+      const next = [...ops];
+      next[at] = { ...next[at], payload: { ...next[at].payload, ...patch }, row };
+      return next;
+    }
+    if (!base) {
+      const legacy = (o, i) => same(o, i) && !o.attempted && o.op === 'update' && !o.editId;
+      const patches = ops.filter(legacy).map(o => o.payload);
+      return [...ops.filter((o, i) => !legacy(o, i)),
+        { id, op: 'update', owner, payload: Object.assign({}, ...patches, patch), row }];
+    }
+    const prior = ops[at];
+    if (prior?.op === 'update' && !prior.attempted && prior.editId && prior.editId === base.edit_revision) {
+      const next = [...ops];
+      next[at] = { ...prior, payload: { ...prior.payload, ...patch }, row: { ...row, edit_revision: prior.editId } };
+      return next;
+    }
+    const editId = crypto.randomUUID();
+    const expected = { grams: base.grams, meal_label_id: base.meal_label_id ?? null, edit_revision: base.edit_revision ?? null };
+    return [...ops, { id, op: 'update', owner, payload: patch, expected, editId, row: { ...row, edit_revision: editId } }];
+  }, uid);
 }
 
 /** Deletes a row. Only an insert never attempted on the network can be dropped. */
-export function queueDelete(id, day) {
-  const same = (o) => o.owner === owner && o.id === id;
-  const first = ops.find(same);
-  const rest = ops.filter((o) => !same(o) || o === sending || (o.op === 'insert' && o.attempted));
-  return enqueue(first?.op === 'insert' && !first.attempted && first !== sending ? rest
-    : [...rest, { id, op: 'delete', owner, day, payload: null, row: null }]);
+export function queueDelete(id, day, uid) {
+  return enqueue((ops, owner) => {
+    const first = ops.find(o => o.id === id);
+    const rest = ops.filter(o => o.id !== id || o.attempted);
+    return first?.op === 'insert' && !first.attempted ? rest
+      : [...rest, { id, op: 'delete', owner, day, payload: null, row: null }];
+  }, uid);
 }
 
 // Keep attempted writes ahead of the batch so an insert cannot arrive after
 // its delete. Keep untouched writes recoverable until the batch is confirmed.
-export function queueDeleteDay(day, ids) {
-  const pendingIds = new Set(ops.filter((o) => o.op === 'delete-many' && o.owner === owner && o.day === day).flatMap((o) => o.ids));
-  const idsToDelete = [...new Set(ids)].filter((id) => !pendingIds.has(id));
-  if (!idsToDelete.length) return true;
-  const at = ops.findIndex((o) => o.owner === owner && o !== sending && !o.attempted && o.op !== 'delete-many');
-  const index = at === -1 ? ops.length : at;
-  const batch = { op: 'delete-many', owner, day, ids: idsToDelete };
-  return enqueue([...ops.slice(0, index), batch, ...ops.slice(index)]);
+export function queueDeleteDay(day, ids, uid) {
+  return enqueue((ops, owner) => {
+    const pendingIds = new Set(ops.filter(o => o.op === 'delete-many' && o.day === day).flatMap(o => o.ids));
+    const idsToDelete = [...new Set(ids)].filter(id => !pendingIds.has(id));
+    if (!idsToDelete.length) return ops;
+    const at = ops.findIndex(o => !o.attempted && o.op !== 'delete-many');
+    const index = at === -1 ? ops.length : at;
+    const batch = { op: 'delete-many', owner, day, ids: idsToDelete };
+    return [...ops.slice(0, index), batch, ...ops.slice(index)];
+  }, uid);
 }
 
 export function cachedEntryDay(day, uid) {
-  return cacheGet(`entries:${day}`) ?? ops.find((o) => o.op === 'reorder' && o.owner === uid && o.day === day)?.baseRows;
+  return cacheGet(`entries:${day}`) ?? outboxOps().find((o) => o.op === 'reorder' && o.owner === uid && o.day === day)?.baseRows;
 }
 
 /** One durable write per gesture. The base makes an uncached day available during a reload. */
-export function queueReorder(day, positions, baseRows) {
-  return enqueue([...ops, { op: 'reorder', owner, day, payload: positions, baseRows }]);
+export function queueReorder(day, positions, baseRows, uid) {
+  return enqueue((ops, owner) => [...ops, { op: 'reorder', owner, day, payload: positions, baseRows }], uid);
 }
 
 function sortEntries(rows) {
@@ -158,7 +168,7 @@ function applyPositions(rows, positions, pending) {
  * card can say so. A later update/delete wins over an insert in flight.
  * With `uid`, ops stamped by another account are ignored (left intact in the queue).
  */
-export function applyOutbox(serverRows, day, queue = ops, uid) {
+export function applyOutbox(serverRows, day, queue = outboxOps(), uid) {
   if (uid !== undefined) queue = queue.filter((o) => o.owner === uid);
   if (!queue.length) return serverRows;
   const deleting = new Set(queue.filter((o) => o.op === 'delete-many' && o.day === day).flatMap((o) => o.ids));
@@ -208,17 +218,17 @@ async function send(op) {
     const { error, data } = await directQuery(supabase.rpc('offline_mutation', mutationFor(op)), op.owner);
     return { error, data: data?.value };
   }
-  if (op.op === 'insert') return directQuery(supabase.from('entries').insert({ ...op.payload, owner: op.owner }));
-  if (op.op === 'update' && op.editId) return supabase.rpc('edit_entry', {
+  if (op.op === 'insert') return directQuery(supabase.from('entries').insert({ ...op.payload, owner: op.owner }), op.owner);
+  if (op.op === 'update' && op.editId) return directQuery(supabase.rpc('edit_entry', {
     p_id: op.id, p_edit_id: op.editId, p_expected: op.expected, p_changes: op.payload,
-  });
-  if (op.op === 'update') return directQuery(supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner));
-  if (op.op === 'reorder') return supabase.rpc('reorder_entries', { p_day: op.day, p_changes: op.payload });
+  }), op.owner);
+  if (op.op === 'update') return directQuery(supabase.from('entries').update(op.payload).eq('id', op.id).eq('owner', op.owner), op.owner);
+  if (op.op === 'reorder') return directQuery(supabase.rpc('reorder_entries', { p_day: op.day, p_changes: op.payload }), op.owner);
   if (op.op === 'delete-many') {
     const request = supabase.from('entries').delete().in('id', op.ids).eq('day', op.day);
-    return directQuery(request.eq('owner', op.owner));
+    return directQuery(request.eq('owner', op.owner), op.owner);
   }
-  return directQuery(supabase.from('entries').delete().eq('id', op.id).eq('owner', op.owner));
+  return directQuery(supabase.from('entries').delete().eq('id', op.id).eq('owner', op.owner), op.owner);
 }
 
 // Advance the base before removing a confirmed move, a write it depends on, or
@@ -252,93 +262,107 @@ function acknowledgePositions(op, remaining, changedDays, savedRow) {
   return remaining.map((o) => o.op === 'reorder' && o.owner === op.owner && o.day === day ? { ...o, baseRows } : o);
 }
 
-// Drains the queue in order, stopping at the first transient failure (whatever is
-// behind it is almost certainly offline too). Never throws.
-async function drain() {
-  let synced = 0;
-  let dropped = 0;
-  let conflicted = 0;
-  let stopped = false;
-  let storageError = false;
-  let failedBatches = 0;
-  const deletedDays = [];
-  const changedDays = new Set();
-  const started = owner;
-  while (started && owner === started) {
-    const at = ops.findIndex((op) => op.owner === started);
-    if (at === -1) break;
-    let op = ops[at];
-    if (typeof window !== 'undefined' && globalThis.navigator?.onLine === false) { stopped = true; break; }
-    if (offlineActive() && await hasOfflineDependency([op.payload?.food_id, op.payload?.recipe_id, op.payload?.meal_label_id, op.id].filter(Boolean))) { stopped = true; break; }
-    if (owner !== started) break;
-    if (ops[at] !== op) continue;
-    // Persist the attempted flag before sending. A timeout may follow a commit.
-    if (!op.attempted || offlineActive() && !op.operationId) {
-      op = { ...op, attempted: true, ...(offlineActive() ? { operationId: op.operationId ?? crypto.randomUUID() } : {}) };
-      if (!write(ops.map((queued, i) => i === at ? op : queued))) {
-        storageError = true;
-        break;
-      }
+// Drains in order, stopping at the first transient failure.
+async function drain(scope) {
+  const { owner } = scope;
+  while (scope === active) {
+    if (globalThis.navigator?.onLine === false) return true;
+    // Always select and mark the latest head before yielding to the network.
+    // Another tab may have edited, deleted or moved a pending row since the last read.
+    const claim = await entryQueue(owner, queue => {
+      const op = queue[0];
+      if (scope !== active || !op || (op.attempted && (!offlineActive() || op.operationId))) return queue;
+      return [{ ...op, attempted: true, ...(offlineActive() ? { operationId: op.storageId } : {}) }, ...queue.slice(1)];
+    });
+    if (scope !== active) break;
+    const hadOps = scope.ops.length;
+    scope.ops = claim.ops;
+    const op = claim.ops[0];
+    if (!op) {
+      if (hadOps) emit();
+      break;
     }
+    if (offlineActive() && await hasOfflineDependency([op.payload?.food_id, op.payload?.recipe_id, op.payload?.meal_label_id, op.id].filter(Boolean))) return true;
+    if (scope !== active) break;
+
     let error, data;
-    sending = op;
-    try {
-      ({ error, data } = await send(op));
-    } catch (e) {
-      error = e; // network failure: no SQLSTATE, therefore transient
-    }
-    sending = null;
+    try { ({ error, data } = await send(op)); }
+    catch (failure) { error = failure; }
     const failed = error && !(op.op === 'insert' && error.code === DONE);
-    if (failed && (!isPermanent(error) || ((op.editId || op.operationId) && error.code === 'PGRST202'))) { stopped = true; break; }
-    if (failed && op.operationId && !await retainLegacyEntry(op, mutationFor(op), error)) { storageError = true; break; }
-    let remaining = ops.filter((queued) => queued !== op);
+    if (failed && (!isPermanent(error) || ((op.editId || op.operationId) && error.code === 'PGRST202'))) return true;
+    if (failed && op.operationId && !await retainLegacyEntry(op, mutationFor(op), error)) throw new Error('Rejected entry could not be saved for review');
+
     const batch = op.op === 'delete-many';
-    if (batch && !failed) {
-      const ids = new Set(op.ids);
-      remaining = remaining.filter((queued) => queued.owner !== started || !ids.has(queued.id)
-        || (queued.row?.day && queued.row.day !== op.day));
+    const changedDays = new Set();
+    let removed = 0;
+    const ack = await entryQueue(owner, queue => {
+      if (queue[0]?.storageId !== op.storageId) return queue;
+      let remaining = queue.slice(1);
+      if (batch && !failed) {
+        const ids = new Set(op.ids);
+        remaining = remaining.filter(queued => !ids.has(queued.id) || (queued.row?.day && queued.row.day !== op.day));
+      }
+      if (failed && op.op === 'insert' && !op.operationId) remaining = remaining.filter(queued => queued.id !== op.id);
+      removed = queue.length - remaining.length;
+      if (!failed && scope === active) remaining = acknowledgePositions(op, remaining, changedDays, op.editId ? data : null);
+      return remaining;
+    });
+
+    const conflicted = failed && op.editId && error.code === CONFLICT;
+    const summary = {
+      synced: !failed && !batch ? 1 : 0,
+      dropped: failed && !batch && !conflicted ? removed : 0,
+      ...(conflicted ? { conflicted: 1 } : {}),
+      ...(changedDays.size ? { changedDays } : {}),
+      ...(batch && failed ? { failedBatches: 1 } : {}),
+      ...(batch && !failed ? { deletedDays: [{ day: op.day, ids: op.ids }] } : {}),
+    };
+    if (ack.changed) channel?.postMessage({ owner, summary: { ...summary, changedDays: undefined } });
+    if (scope === active) {
+      scope.ops = ack.ops;
+      emit(ack.changed ? summary : undefined);
     }
-    if (failed && op.op === 'insert' && !op.operationId) {
-      remaining = remaining.filter((queued) => queued.owner !== started || queued.id !== op.id);
-    }
-    const removed = ops.length - remaining.length;
-    if (!failed && started === owner) remaining = acknowledgePositions(op, remaining, changedDays, op.editId ? data : null);
-    if (!write(remaining)) { storageError = true; break; }
-    if (batch && failed) failedBatches++;
-    else if (batch) deletedDays.push({ day: op.day, ids: op.ids });
-    else if (failed && op.editId && error.code === CONFLICT) conflicted++;
-    else if (failed) dropped += removed;
-    else synced++;
   }
-  if (started === owner && (synced || dropped || conflicted || failedBatches || deletedDays.length || storageError)) {
-    emit({ synced, dropped, ...(conflicted ? { conflicted } : {}), ...(changedDays.size ? { changedDays } : {}), ...(failedBatches ? { failedBatches } : {}), ...(deletedDays.length ? { deletedDays } : {}), ...(storageError ? { storageError } : {}) });
-  }
-  return started === owner && (stopped || storageError);
+  return false;
 }
 
-/** Sends the queue. Concurrent calls share the in-flight drain. Never throws. */
+/** Concurrent calls within a page share one drain. Web Locks serialize tabs. */
 export function flushOutbox() {
-  if (!inflight) {
-    clearTimeout(retryTimer);
-    inflight = drain().then((stopped) => {
-      inflight = null;
-      if (typeof window !== 'undefined' && owner && stopped && navigator.onLine !== false) {
-        retryTimer = setTimeout(flushOutbox, retryWait);
-        retryWait = Math.min(retryWait * 2, 30000);
-      } else if (!stopped) retryWait = 1000;
-      // Queued while draining, right after the loop saw an empty queue.
-      if (!stopped && owner && ops.some((op) => op.owner === owner)) flushOutbox();
+  const scope = active;
+  if (!scope) return Promise.resolve();
+  if (!scope.inflight) {
+    clearTimeout(scope.timer);
+    const run = () => drain(scope);
+    scope.inflight = scope.ready.then(() => globalThis.navigator?.locks && navigator.onLine !== false
+      ? navigator.locks.request(`nutri.entries-outbox:${scope.owner}`, run)
+      : run()).catch(() => {
+      if (scope === active) emit({ storageError: true, synced: 0 });
+      return true;
+    }).then(stopped => {
+      scope.inflight = null;
+      if (scope !== active) return;
+      if (stopped && typeof window !== 'undefined' && navigator.onLine !== false) {
+        scope.timer = setTimeout(flushOutbox, scope.wait);
+        scope.wait = Math.min(scope.wait * 2, 30000);
+      } else if (!stopped) {
+        scope.wait = 1000;
+        // A new operation may have committed as the drain read an empty queue.
+        if (scope.ops.length) void flushOutbox();
+      }
     });
   }
-  return inflight;
+  return scope.inflight;
 }
 
-// Retry points: regained connectivity and returning to the app. main.jsx already uses
-// these same two events to check for a new service worker.
+// Retry after losing or recovering a connection and returning to the app.
 if (typeof window !== 'undefined') {
-  // A connection can recover before the previous request reports its failure.
-  // Retry after that drain rather than sharing only its failed promise.
-  const retry = () => { if (inflight) void inflight.then(flushOutbox); else void flushOutbox(); };
+  const retry = () => {
+    const scope = active;
+    if (!scope) return;
+    void refresh(scope);
+    if (scope.inflight) void scope.inflight.then(() => { if (scope === active) void flushOutbox(); });
+    else void flushOutbox();
+  };
   window.addEventListener('online', retry);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') retry();

@@ -57,7 +57,11 @@ function useSession() {
   }, []);
 
   const owner = session?.user?.id;
-  useEffect(() => { if (owner) void recoverUnseenBodyDrafts(owner); }, [owner]);
+  useEffect(() => {
+    if (!owner) return;
+    void recoverUnseenBodyDrafts(owner);
+    void flushOutbox();
+  }, [owner]);
 
   // Registers the user to persist language and units in prefs (cross-device)
   // and applies prefs.data.{lang,units} if they differ from what localStorage detected.
