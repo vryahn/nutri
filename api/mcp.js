@@ -20,7 +20,6 @@ import {
   buildWarnings,
   resolveKcal,
   decideUpdatePath,
-  recipeResponse,
   mergeBounds,
 } from '../src/lib/mcp.js';
 
@@ -81,6 +80,9 @@ const boundSchema = z.object({ min: z.number().nullable().optional(), max: z.num
 const boundsSchema = partialKeySchema(
   [...BOUND_KEYS], boundSchema, 'Claves de nutriente inválidas',
 ).describe('Parche por nutriente: {min?, max?}; null quita el límite.');
+const operationIdSchema = z.string().uuid().optional().describe(
+  'UUID por escritura. Si la reintentas, reutiliza el mismo UUID y los mismos argumentos. Usa otro UUID para una escritura nueva.',
+);
 const kcalDescription = `Energía por 100 g. Atwater: ${ATWATER_FORMULA}. Cuando no hay un total positivo de polioles, se suman los polioles individuales.`;
 
 // ── Supabase calls (I/O). Validation/decision logic lives in src/lib/mcp.js. ──
@@ -144,21 +146,21 @@ async function searchCatalog(supabase, uid, query, limit) {
   return items.slice(0, limit);
 }
 
-async function logEntry(supabase, { food_id, recipe_id, item, grams, label, day }) {
-  if (!food_id && !recipe_id && !item) {
-    throw new Error('se requiere food_id, recipe_id o item');
-  }
-  // Signature from migration 016 (log_entry_by_id): explicit ids with priority
-  // p_food_id > p_recipe_id > p_item; name matching prefers the user's own items.
-  const params = { p_grams: grams };
-  if (item != null) params.p_item = item;
-  if (label != null) params.p_label = label;
-  params.p_day = day ?? todayLocal();
-  if (food_id != null) params.p_food_id = food_id;
-  if (recipe_id != null) params.p_recipe_id = recipe_id;
-  const { data, error } = await supabase.rpc('log_entry', params);
+async function write(supabase, tool, payload, operationId) {
+  const { data, error } = await supabase.rpc('mcp_write', {
+    p_tool: tool,
+    p_payload: payload,
+    ...(operationId ? { p_id: operationId } : {}),
+  });
   if (error) throw new Error(error.message);
   return data;
+}
+
+async function logEntry(supabase, { operation_id, ...entry }) {
+  if (!entry.food_id && !entry.recipe_id && !entry.item) {
+    throw new Error('se requiere food_id, recipe_id o item');
+  }
+  return write(supabase, 'log_entry', entry, operation_id);
 }
 
 async function deleteEntry(supabase, entryId) {
@@ -194,34 +196,12 @@ async function getTargets(supabase, day) {
   return { day: d, resolved };
 }
 
-// Sets explicit mín/máx per nutrient (targets.bounds) for the target that applies to
-// `day`: its own override row if one exists, otherwise ALL 7 dow rows of the phase in
-// force that day (bounds are phase-wide, like label/goal). Past phases are refused —
-// rewriting them would recompute historical adherence, same rule as the app.
-async function setTargetBounds(supabase, { day, bounds }) {
-  const d = day || todayLocal();
-  const { data: targets, error } = await supabase.from('targets').select('*');
-  if (error) throw new Error(error.message);
-  const rows = targets || [];
-  const override = rows.find((r) => r.day === d);
-  if (override) {
-    const merged = mergeBounds(override.bounds, bounds);
-    const { error: e } = await supabase.from('targets').update({ bounds: merged }).eq('id', override.id);
-    if (e) throw new Error(e.message);
-    return { day: d, scope: 'override', bounds: merged };
-  }
-  const phase = resolveTarget(rows, d);
-  if (!phase) return { day: d, scope: null, message: `Sin objetivo que aplique al ${d}.` };
-  const today = todayLocal();
-  const currentVf = rows.filter((r) => r.dow != null && r.valid_from <= today).map((r) => r.valid_from).sort().pop();
-  if (currentVf && phase.valid_from < currentVf) {
-    throw new Error(`La fase que aplica al ${d} ya terminó (aplica desde ${phase.valid_from}); solo se editan la fase vigente, las programadas y los días específicos.`);
-  }
-  const phaseRows = rows.filter((r) => r.dow != null && r.valid_from === phase.valid_from);
-  const merged = mergeBounds(phase.bounds, bounds);
-  const { error: e } = await supabase.from('targets').update({ bounds: merged }).eq('valid_from', phase.valid_from).not('dow', 'is', null);
-  if (e) throw new Error(e.message);
-  return { day: d, scope: 'phase', valid_from: phase.valid_from, label: phase.label ?? null, rows: phaseRows.length, bounds: merged };
+async function setTargetBounds(supabase, { day, bounds, operation_id }) {
+  // Validate and normalize the supplied nutrients without reading or rewriting
+  // existing bounds. Retain explicit removals for the database patch.
+  const normalized = mergeBounds({}, bounds);
+  const patch = Object.fromEntries(Object.keys(bounds).map((key) => [key, normalized[key] ?? null]));
+  return write(supabase, 'set_target_bounds', { day, bounds: patch }, operation_id);
 }
 
 async function createFood(supabase, uid, input) {
@@ -260,41 +240,16 @@ async function createFood(supabase, uid, input) {
   return { ...data, warnings };
 }
 
-async function createRecipe(supabase, uid, input) {
-  assertValidPortions(input.portions);
-  const ids = [...new Set(input.items.map((i) => i.food_id))];
-  const { data: foods, error: foodsErr } = await supabase
-    .from('foods')
-    .select('id,kcal,protein_g,carbs_g,fat_g,micros')
-    .in('id', ids);
-  if (foodsErr) throw new Error(foodsErr.message);
-  if (foods.length !== ids.length) throw new Error('algún food_id no existe o no es visible');
-  const byId = Object.fromEntries(foods.map((f) => [f.id, f]));
-  const ingredients = groupRecipeIngredients(input.items.map((i) => ({ food: byId[i.food_id], grams: i.grams })));
-  const per100g = recipeResponse(ingredients, input.cooked_weight_g);
-
-  const { data: recipe, error: recErr } = await supabase
-    .from('recipes')
-    .insert({
-      owner: uid,
-      name: input.name,
-      cooked_weight_g: input.cooked_weight_g,
-      source: 'ia_personal',
-      portions: input.portions || [],
-    })
-    .select()
-    .single();
-  if (recErr) throw new Error(recErr.message);
-
-  const { error: itemsErr } = await supabase
-    .from('recipe_items')
-    .insert(ingredients.map(({ food, grams }) => ({ recipe_id: recipe.id, food_id: food.id, grams })));
-  if (itemsErr) {
-    // ponytail: no real transaction over REST — best-effort rollback of the orphaned recipe.
-    await supabase.from('recipes').delete().eq('id', recipe.id);
-    throw new Error(itemsErr.message);
-  }
-  return { id: recipe.id, name: recipe.name, ...per100g };
+async function createRecipe(supabase, { operation_id, name, cooked_weight_g, items, portions }) {
+  assertValidPortions(portions);
+  const grouped = groupRecipeIngredients(items.map(({ food_id, grams }) => ({ food: { id: food_id }, grams })));
+  const recipe = await write(supabase, 'create_recipe', {
+    name,
+    cooked_weight_g,
+    items: grouped.map(({ food, grams }) => ({ food_id: food.id, grams })),
+    portions: portions || [],
+  }, operation_id);
+  return { ...recipe, warnings: buildWarnings(recipe) };
 }
 
 async function updateFood(supabase, uid, foodId, patch) {
@@ -344,26 +299,12 @@ async function updateFood(supabase, uid, foodId, patch) {
   return { forked: false, ...data, warnings };
 }
 
-// log_measurement: merge onto body_metrics (unique owner,day — same table as the
-// Medidas tab). Merge instead of a blind upsert: a partial measurement does not
-// overwrite the keys already saved that day (project priority: never lose data).
-async function logMeasurement(supabase, uid, { day, metrics }) {
+async function logMeasurement(supabase, { operation_id, ...measurement }) {
+  const { metrics, expected_metrics } = measurement;
   assertValidBodyMetrics(metrics);
-  const d = day || todayLocal();
-  const { data: existing, error: getErr } = await supabase
-    .from('body_metrics')
-    .select('metrics')
-    .eq('day', d)
-    .maybeSingle();
-  if (getErr) throw new Error(getErr.message);
-  const merged = { ...(existing?.metrics || {}), ...metrics };
-  const { data, error } = await supabase
-    .from('body_metrics')
-    .upsert({ owner: uid, day: d, metrics: merged }, { onConflict: 'owner,day' })
-    .select('id,day,metrics')
-    .single();
-  if (error) throw new Error(error.message);
-  return { ...data, warnings: bodyMetricWarnings(metrics) };
+  if (expected_metrics && Object.keys(expected_metrics).length) assertValidBodyMetrics(expected_metrics);
+  const result = await write(supabase, 'log_measurement', measurement, operation_id);
+  return { ...result, warnings: bodyMetricWarnings(metrics) };
 }
 
 async function getMeasurements(supabase, { from, to }) {
@@ -424,6 +365,7 @@ export function buildServer(supabase, uid) {
         grams: z.number().positive(),
         label: z.string().optional().describe('nombre de la sección/etiqueta de comida'),
         day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
+        operation_id: operationIdSchema,
       },
     },
     async (input) => {
@@ -484,6 +426,7 @@ export function buildServer(supabase, uid) {
       inputSchema: {
         day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
         bounds: boundsSchema,
+        operation_id: operationIdSchema,
       },
     },
     async (input) => {
@@ -523,16 +466,17 @@ export function buildServer(supabase, uid) {
       title: 'Crear receta',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Crea una receta a partir de ingredientes existentes en el catálogo (food_id + gramos). cooked_weight_g es el peso final tras cocinar; si se omite o es 0 se usa la suma de gramos de los ingredientes. Devuelve los valores por 100 g calculados.',
+        'Crea una receta a partir de ingredientes existentes en el catálogo (food_id + gramos). cooked_weight_g es el peso final tras cocinar. Devuelve los valores por 100 g calculados.',
       inputSchema: {
         name: z.string().min(1),
         cooked_weight_g: z.number().positive(),
         items: z.array(z.object({ food_id: z.string().uuid(), grams: z.number().positive() })).min(1),
         portions: z.array(portionSchema).optional(),
+        operation_id: operationIdSchema,
       },
     },
     async (input) => {
-      const recipe = await createRecipe(supabase, uid, input);
+      const recipe = await createRecipe(supabase, input);
       return toolResult(`Receta "${recipe.name}" creada.`, recipe);
     }
   );
@@ -569,14 +513,16 @@ export function buildServer(supabase, uid) {
       title: 'Registrar medición corporal',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Guarda mediciones corporales (bioimpedancia, circunferencias) del día en la tab Medidas. Usa las claves y unidades listadas en el esquema de metrics; las claves no listadas se rechazan. Merge con lo ya guardado ese día: solo pisa las claves enviadas.',
+        'Guarda las claves enviadas y conserva las demás. Para corregir una clave existente, lee la medición y confirma su valor previo con expected_metrics.',
       inputSchema: {
         day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
         metrics: metricsSchema,
+        expected_metrics: metricsSchema.optional().describe('Valores previos confirmados de las claves que se corrigen.'),
+        operation_id: operationIdSchema,
       },
     },
     async (input) => {
-      const result = await logMeasurement(supabase, uid, input);
+      const result = await logMeasurement(supabase, input);
       return toolResult(`Medición guardada para ${result.day}.`, result);
     }
   );

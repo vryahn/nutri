@@ -15,17 +15,9 @@ describe('nutrition tools over MCP', () => {
   }));
 
   const target = { id: 'target', day: '2026-12-01', bounds: { kcal: { max: 2200 }, protein_g: { min: 120 } } };
-  const updateTarget = vi.fn(() => ({ eq: async () => ({ error: null }) }));
-  const upsertMeasurement = vi.fn((data) => ({
-    select: () => ({ single: async () => ({ data, error: null }) }),
-  }));
+  const rpc = vi.fn();
   const from = vi.fn((table) => {
     if (table === 'foods') return { insert };
-    if (table === 'targets') return { select: async () => ({ data: [target], error: null }), update: updateTarget };
-    if (table === 'body_metrics') return {
-      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
-      upsert: upsertMeasurement,
-    };
     throw new Error(`Unexpected table: ${table}`);
   });
 
@@ -37,10 +29,9 @@ describe('nutrition tools over MCP', () => {
   beforeEach(async () => {
     insert.mockClear();
     from.mockClear();
-    updateTarget.mockClear();
-    upsertMeasurement.mockClear();
+    rpc.mockReset();
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    server = buildServer({ from }, 'test-user');
+    server = buildServer({ from, rpc }, 'test-user');
     client = new Client({ name: 'nutri-test', version: '1.0.0' });
     await server.connect(serverTransport);
     await client.connect(clientTransport);
@@ -118,12 +109,26 @@ describe('nutrition tools over MCP', () => {
 
   it('accepts a valid weight measurement', async () => {
     const metrics = { peso_kg: 80 };
+    rpc.mockResolvedValueOnce({ data: { day: target.day, metrics } });
     const result = await client.callTool({ name: 'log_measurement', arguments: { day: target.day, metrics } });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent.metrics).toEqual(metrics);
-    expect(upsertMeasurement).toHaveBeenCalledExactlyOnceWith(
-      { owner: 'test-user', day: target.day, metrics }, { onConflict: 'owner,day' },
-    );
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('mcp_write', {
+      p_tool: 'log_measurement', p_payload: { day: target.day, metrics },
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('passes the confirmed measurement keys to the RPC and surfaces a conflict', async () => {
+    const operation_id = '00000000-0000-4000-8000-000000000004';
+    const payload = { day: target.day, metrics: { peso_kg: 81 }, expected_metrics: { peso_kg: 80 } };
+    rpc.mockResolvedValueOnce({ error: { message: 'La medición cambió.' } });
+    const result = await client.callTool({ name: 'log_measurement', arguments: { ...payload, operation_id } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('La medición cambió.');
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('mcp_write', {
+      p_tool: 'log_measurement', p_payload: payload, p_id: operation_id,
+    });
   });
 
   it('publishes all bound keys', async () => {
@@ -141,20 +146,59 @@ describe('nutrition tools over MCP', () => {
     expect(from).not.toHaveBeenCalled();
   });
 
-  it('removes a null bound and preserves the keys not sent', async () => {
-    const result = await client.callTool({ name: 'set_target_bounds', arguments: { day: target.day, bounds: { kcal: null } } });
+  it('sends an explicit removal and leaves unmentioned bounds in the database', async () => {
+    const bounds = { kcal: null };
     const expected = { protein_g: { min: 120 } };
+    rpc.mockResolvedValueOnce({ data: { day: target.day, scope: 'override', bounds: expected } });
+    const result = await client.callTool({ name: 'set_target_bounds', arguments: { day: target.day, bounds } });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ scope: 'override', bounds: expected });
-    expect(result.structuredContent.bounds).toEqual(expected);
-    expect(updateTarget).toHaveBeenCalledExactlyOnceWith({ bounds: expected });
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('mcp_write', {
+      p_tool: 'set_target_bounds', p_payload: { day: target.day, bounds },
+    });
+    expect(from).not.toHaveBeenCalled();
   });
 
   it('accepts a calorie bound with both sides', async () => {
     const kcal = { min: 1800, max: 2200 };
+    const bounds = { ...target.bounds, kcal };
+    rpc.mockResolvedValueOnce({ data: { day: target.day, scope: 'override', bounds } });
     const result = await client.callTool({ name: 'set_target_bounds', arguments: { day: target.day, bounds: { kcal } } });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent.bounds).toEqual({ kcal, protein_g: { min: 120 } });
+  });
+
+  it('retries a recipe through the same atomic RPC without a separate ingredient write', async () => {
+    const operation_id = '00000000-0000-4000-8000-000000000001';
+    const food_id = '00000000-0000-4000-8000-000000000002';
+    const id = '00000000-0000-4000-8000-000000000003';
+    const args = { name: 'QA', cooked_weight_g: 100, items: [{ food_id, grams: 50 }, { food_id, grams: 20 }], operation_id };
+    const saved = { id, name: 'QA', kcal: 70, protein_g: 0, carbs_g: 17.5, fat_g: 0, micros: {}, micros_complete: {} };
+    rpc.mockResolvedValueOnce({ error: { message: 'Sin respuesta' } }).mockResolvedValue({ data: saved });
+    expect((await client.callTool({ name: 'create_recipe', arguments: args })).isError).toBe(true);
+    const result = await client.callTool({ name: 'create_recipe', arguments: args });
+    expect(result.structuredContent).toEqual({ ...saved, warnings: [] });
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc.mock.calls[0]).toEqual(rpc.mock.calls[1]);
+    expect(rpc).toHaveBeenCalledWith('mcp_write', {
+      p_tool: 'create_recipe', p_id: operation_id,
+      p_payload: { name: 'QA', cooked_weight_g: 100, items: [{ food_id, grams: 70 }], portions: [] },
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it('preserves the caller operation ID and leaves an omitted diary day absent on retries', async () => {
+    const operation_id = '00000000-0000-4000-8000-000000000001';
+    const food_id = '00000000-0000-4000-8000-000000000002';
+    const entry = { food_id, grams: 150 };
+    rpc.mockResolvedValue({ data: [{ ...entry, id: 'entry' }] });
+    for (let retry = 0; retry < 2; retry++) {
+      const result = await client.callTool({ name: 'log_entry', arguments: { ...entry, operation_id } });
+      expect(result.structuredContent.entries).toEqual([{ ...entry, id: 'entry' }]);
+    }
+    expect(rpc.mock.calls).toEqual(Array.from({ length: 2 }, () => ['mcp_write', {
+      p_tool: 'log_entry', p_id: operation_id, p_payload: entry,
+    }]));
   });
 
   it('shows rounded calories but estimates alcohol from the unrounded gap', async () => {
