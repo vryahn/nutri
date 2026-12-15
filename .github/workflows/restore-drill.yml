@@ -26,23 +26,37 @@ jobs:
             docker exec nutri-restore pg_isready -h 127.0.0.1 -U postgres && break
             sleep 2
           done
-          docker exec nutri-restore psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE SCHEMA extensions; CREATE EXTENSION vector SCHEMA extensions; CREATE SCHEMA nutri; CREATE SCHEMA auth; CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';"
-      - name: Restore and count foods, entries and targets
+      - name: Restore and verify Nutri data and references
         env:
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
         run: |
           set -euo pipefail
           umask 077
           drill="$RUNNER_TEMP/drill"
-          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$drill/backup.sql.gpg" 3<<<"$BACKUP_PASSPHRASE" |
+          if ! gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$drill/backup.sql.gpg" 3<<<"$BACKUP_PASSPHRASE" |
             python3 scripts/restore-drill.py "$drill/expected.json" |
-            docker exec -i nutri-restore psql -Xq -U postgres -v ON_ERROR_STOP=1 --single-transaction -f - > /dev/null 2>"$drill/restore-error"
-          for table in foods entries targets; do
-            expected=$(jq -er --arg table "$table" '.[$table]' "$drill/expected.json")
-            actual=$(docker exec nutri-restore psql -XAt -U postgres -c "SELECT count(*) || '/' || count(DISTINCT id) FROM nutri.$table")
-            [[ "$actual" == "$expected/$expected" ]]
-            echo "$table: row count and distinct identifiers match the encrypted backup"
-          done
+            docker exec -i nutri-restore psql -Xq -U postgres -v ON_ERROR_STOP=1 --single-transaction -f - > /dev/null 2>"$drill/restore-error"; then
+            echo "::error::Could not decrypt, extract or restore the encrypted backup"
+            exit 1
+          fi
+          # In this fresh database each table was loaded once, in COPY order.
+          jq -er 'to_entries[] | [.key, (.value.columns | join(", ")), .value.sha256] | @tsv' "$drill/expected.json" |
+            while IFS=$'\t' read -r table columns expected; do
+              actual=$(docker exec -e PGTZ=UTC -e PGDATESTYLE=ISO nutri-restore \
+                psql -Xq -U postgres -v ON_ERROR_STOP=1 \
+                -c "COPY (SELECT $columns FROM $table ORDER BY ctid) TO STDOUT" 2>"$drill/restore-error" | sha256sum)
+              if [[ "${actual%% *}" != "$expected" ]]; then
+                echo "::error::Restored COPY content differs for $table"
+                exit 1
+              fi
+              echo "$table: restored COPY content matches"
+            done
+          if ! docker exec -i nutri-restore psql -Xq -U postgres -v ON_ERROR_STOP=1 --single-transaction -f - \
+            < scripts/verify-restore-drill.sql > /dev/null 2>"$drill/restore-error"; then
+            echo "::error::Restored keys, ownership, read isolation or Storage references failed verification"
+            exit 1
+          fi
+          echo "Restored keys, ownership, read isolation and Storage references verified"
       - name: Discard temporary database and files
         if: always()
         run: |
