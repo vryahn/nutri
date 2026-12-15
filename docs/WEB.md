@@ -67,4 +67,6 @@ npm run build
 
 Cuando un cambio toca el dominio, contrasta SQL, JavaScript y Swift con los [oráculos y pruebas nativos](NATIVO.md). Para cambios de extracción, consulta la [guía de evals](../evals/README.md) antes de usar proveedores reales. Para capturas o seeds revisa el [manual de scripts](../scripts/README.md) y elige una cuenta de prueba. En el navegador reproduce el gesto completo además de comprobar el valor final.
 
+El build local y CI miden el JS referenciado por `index.html` y fallan si supera 250 000 bytes gzip o si no identifican la entrada. No se incluyen los módulos de carga diferida.
+
 El push a `main` despliega en Vercel. Comprueba el estado de CI y del despliegue asociado al commit. El build publica `native-contract.json` junto al frontend. Una modificación compartida puede requerir distribuir otro binario para que el usuario reciba el cambio en macOS o iPhone. [Huella del contrato](../scripts/native-contract.mjs), [desarrollo nativo](NATIVO.md) y [manual de la beta](../ios/README.md).

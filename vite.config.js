@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
@@ -7,6 +8,17 @@ export default defineConfig({
   server: { port: Number(process.env.PORT) || 5173 },
   plugins: [
     react(),
+    {
+      name: 'initial-js-budget',
+      apply: 'build',
+      writeBundle(_, bundle) {
+        const entry = Object.values(bundle).find(chunk =>
+          chunk.type === 'chunk' && chunk.isEntry && chunk.facadeModuleId?.endsWith('/index.html'));
+        if (!entry) this.error('No se pudo identificar el JS de entrada de index.html.');
+        const bytes = gzipSync(entry.code).byteLength;
+        if (bytes > 250_000) this.error(`JS inicial de Nutri: ${bytes} bytes gzip. Máximo 250000 (BIBLIA §5.1).`);
+      },
+    },
     // Lets the installed macOS app detect it was built against older contracts.
     {
       name: 'native-contract',
