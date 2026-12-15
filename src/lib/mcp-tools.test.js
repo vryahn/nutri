@@ -44,6 +44,33 @@ describe('nutrition tools over MCP', () => {
 
   afterAll(() => vi.unstubAllEnvs());
 
+  it('chooses the local date at midnight and respects an explicit day', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-15T05:30:00Z'));
+    try {
+      await from.withImplementation(() => ({ select: async () => ({ data: [] }) }), async () => {
+        for (const [input, date] of [
+          [{}, '2026-12-14'],
+          [{ time_zone: 'America/Cancun' }, '2026-12-15'],
+          [{ time_zone: 'America/Cancun', day: '2026-12-11' }, '2026-12-11'],
+        ]) {
+          const result = await client.callTool({ name: 'get_targets', arguments: input });
+          expect(result.structuredContent.day).toBe(date);
+        }
+      });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('passes a named local time zone to atomic writes and rejects unknown zones', async () => {
+    rpc.mockResolvedValue({ data: { day: target.day, metrics: { peso_kg: 70 } } });
+    const input = { metrics: { peso_kg: 70 }, time_zone: 'America/Cancun' };
+    await client.callTool({ name: 'log_measurement', arguments: input });
+    expect(rpc.mock.calls[0][1].p_payload).toEqual(input);
+    const invalid = await client.callTool({ name: 'log_measurement', arguments: { ...input, time_zone: 'Invalid/Nowhere' } });
+    expect(invalid.isError).toBe(true);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
   it('separates plain water from the observed total in get_day across entry pages', async () => {
     const day = target.day;
     const recipe = { day, recipe_id: 'soup', grams: 175, kcal: 0, micros: { agua_ml: 175 } };

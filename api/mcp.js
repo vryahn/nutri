@@ -23,12 +23,17 @@ import {
   mergeBounds,
 } from '../src/lib/mcp.js';
 
-// ponytail: the serverless runtime and Postgres both run in UTC, but both users are
-// in Mexico — without an explicit zone the MCP writes to the next day from 18:00.
-// Hardcoded rather than a TZ env var so the fix lives in the repo; make it a per-user
-// preference only if someone actually logs from another zone.
-const APP_TZ = 'America/Mexico_City';
-const todayLocal = () => new Date().toLocaleDateString('en-CA', { timeZone: APP_TZ });
+// Older clients omit the zone. Keep their original default and let travelers
+// supply a local IANA zone. Atomic writes resolve the date after receipt lookup.
+const todayLocal = (timeZone = 'America/Mexico_City') =>
+  new Date().toLocaleDateString('en-CA', { timeZone });
+const localDate = {
+  day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
+  time_zone: z.string().refine(zone => {
+    try { return !/^[+-]/.test(zone) && Boolean(todayLocal(zone)); }
+    catch { return false; }
+  }, 'Zona IANA inválida').optional().describe('IANA, ej. America/Cancun'),
+};
 
 const SUPABASE_URL = process.env.VITE_SUPABASE_URL;
 const ANON_KEY = process.env.VITE_SUPABASE_ANON_KEY;
@@ -182,8 +187,8 @@ async function readDayEntries(supabase, day) {
   }
 }
 
-async function getDay(supabase, day) {
-  const d = day || todayLocal();
+async function getDay(supabase, { day, time_zone }) {
+  const d = day || todayLocal(time_zone);
   const [{ data: totals, error: totalsError }, { data: prefs, error: prefsError }, entries] = await Promise.all([
     supabase.from('daily_totals').select('*').eq('day', d).maybeSingle(),
     supabase.from('prefs').select('water_food_id:data->>water_food_id').maybeSingle(),
@@ -199,8 +204,8 @@ async function getDay(supabase, day) {
   return { day: d, logged: true, totals: totals || null, entries, water };
 }
 
-async function getTargets(supabase, day) {
-  const d = day || todayLocal();
+async function getTargets(supabase, { day, time_zone }) {
+  const d = day || todayLocal(time_zone);
   const { data: targets, error } = await supabase.from('targets').select('*');
   if (error) throw new Error(error.message);
   const resolved = resolveTarget(targets || [], d);
@@ -208,12 +213,12 @@ async function getTargets(supabase, day) {
   return { day: d, resolved };
 }
 
-async function setTargetBounds(supabase, { day, bounds, operation_id }) {
+async function setTargetBounds(supabase, { day, time_zone, bounds, operation_id }) {
   // Validate and normalize the supplied nutrients without reading or rewriting
   // existing bounds. Retain explicit removals for the database patch.
   const normalized = mergeBounds({}, bounds);
   const patch = Object.fromEntries(Object.keys(bounds).map((key) => [key, normalized[key] ?? null]));
-  return write(supabase, 'set_target_bounds', { day, bounds: patch }, operation_id);
+  return write(supabase, 'set_target_bounds', { day, time_zone, bounds: patch }, operation_id);
 }
 
 async function createFood(supabase, uid, input) {
@@ -376,7 +381,7 @@ export function buildServer(supabase, uid) {
         item: z.string().optional().describe('nombre del alimento/receta, fallback si no hay id'),
         grams: z.number().positive(),
         label: z.string().optional().describe('nombre de la sección/etiqueta de comida'),
-        day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
+        ...localDate,
         operation_id: operationIdSchema,
       },
     },
@@ -406,10 +411,10 @@ export function buildServer(supabase, uid) {
       title: 'Ver registros del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
       description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). null indica ausencia de valor. Default hoy.',
-      inputSchema: { day: z.string().optional().describe('AAAA-MM-DD, default hoy') },
+      inputSchema: localDate,
     },
-    async ({ day }) => {
-      const result = await getDay(supabase, day);
+    async (input) => {
+      const result = await getDay(supabase, input);
       return toolResult(result.logged ? `Día ${result.day}: ${result.entries.length} registro(s).` : result.message, result);
     }
   );
@@ -420,10 +425,10 @@ export function buildServer(supabase, uid) {
       title: 'Ver objetivo del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
       description: 'Objetivo resuelto para una fecha (día específico si existe, si no la fase dow vigente), con label/goal de la fase y `bounds` ({clave:{min,max}} explícitos por nutriente; vacío = arquetipo por defecto). Default hoy.',
-      inputSchema: { day: z.string().optional().describe('AAAA-MM-DD, default hoy') },
+      inputSchema: localDate,
     },
-    async ({ day }) => {
-      const result = await getTargets(supabase, day);
+    async (input) => {
+      const result = await getTargets(supabase, input);
       return toolResult(result.resolved ? `Objetivo resuelto para ${result.day}.` : result.message, result);
     }
   );
@@ -436,7 +441,7 @@ export function buildServer(supabase, uid) {
       description:
         'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Usa las claves listadas en el esquema de bounds. El piso operativo de sodio en Nutri es de 1,500 mg.',
       inputSchema: {
-        day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
+        ...localDate,
         bounds: boundsSchema,
         operation_id: operationIdSchema,
       },
@@ -527,7 +532,7 @@ export function buildServer(supabase, uid) {
       description:
         'Guarda las claves enviadas y conserva las demás. Para corregir una clave existente, lee la medición y confirma su valor previo con expected_metrics.',
       inputSchema: {
-        day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
+        ...localDate,
         metrics: metricsSchema,
         expected_metrics: metricsSchema.optional().describe('Valores previos confirmados de las claves que se corrigen.'),
         operation_id: operationIdSchema,
