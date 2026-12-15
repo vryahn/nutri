@@ -21,6 +21,7 @@ final class Store: ObservableObject {
     @Published private(set) var entryVersion = 0
     @Published private(set) var journalCatalog = JournalCatalog()
     @Published private(set) var journalCatalogLoading = false
+    @Published private(set) var catalogNutritionVersion = 0
     @Published private(set) var copiedDay: String?
     @Published private(set) var signingOut = false
     @Published var errorMessage: String?
@@ -155,8 +156,8 @@ final class Store: ObservableObject {
         activate(auth)
     }
 
-    func acknowledgeBodyFixture(_ capture: RecordMutation, row: Record) throws {
-        try acknowledgeRecord(capture, value: .array([.object(row)]), snapshots: [:])
+    func acknowledgeRecordFixture(_ operation: RecordMutation, value: JSONValue, snapshots: Record = [:]) throws {
+        try acknowledgeRecord(operation, value: value, snapshots: snapshots)
     }
 
     #if os(iOS)
@@ -476,7 +477,7 @@ final class Store: ObservableObject {
         if table == "entry_nutrients" {
             var entries = rows
             if let day = query["day"], day.hasPrefix("eq.") {
-                entries = outbox?.overlay(entries, day: String(day.dropFirst(3))) ?? entries
+                entries = queuedDay(entries, String(day.dropFirst(3)))
             }
             let related = catalogEntryChanges(entries, after: pendingChanges)
             return RecordChange.apply(related, entries, table: table, query: query)
@@ -633,8 +634,12 @@ final class Store: ObservableObject {
             try Task.checkCancellation()
             guard identity == current else { throw CancellationError() }
             offline = false
-            if (dayCacheVersion[key, default: 0] != cachedVersion || recordVersion != recordCacheVersion),
-               let updated = cached(table, query) { return updated }
+            if dayCacheVersion[key, default: 0] != cachedVersion || recordVersion != recordCacheVersion {
+                if let updated = cached(table, query) { return updated }
+                if ["entry_nutrients", "daily_totals", "recipe_per_100g"].contains(table) {
+                    return try await read(table, query, allowCached: allowCached)
+                }
+            }
             rememberRows(table, rows)
             do { try cache?.write(key, rows) } catch { report(error) }
             return project(rows, table, query)
@@ -937,8 +942,37 @@ final class Store: ObservableObject {
         copiedDay = key
     }
 
+    func referencesRejectedCatalogCreation(_ operation: EntryOperation) -> Bool {
+        let references = [operation.payload.text("food_id"), operation.payload.text("recipe_id"), operation.payload.text("meal_label_id")]
+            + operation.orderRequest.array("p_changes").compactMap(\.object).map { $0.text("meal_label_id") }
+        guard references.contains(where: { !$0.isEmpty }) else { return false }
+        return syncProblems.contains { problem in
+            problem.changes.contains { change in
+                guard let id = change.after?["id"]?.string, !id.isEmpty, references.contains(id) else { return false }
+                switch change.table {
+                case "foods":
+                    return change.before == nil && confirmedCatalog.item("f:" + id) == nil
+                case "recipes":
+                    let creation = problem.kind == .rpc
+                        ? problem.resource == "restore_recipe" ||
+                          (problem.resource == "save_recipe_checked" && problem.body?.object?["p_recipe_id"]?.string == nil)
+                        : change.before == nil
+                    return creation && confirmedCatalog.item("r:" + id) == nil
+                case "meal_labels":
+                    return change.before == nil && knownRows["meal_labels"]?[id] == nil
+                        && cache?.find("meal_labels", matching: ["id": "eq." + id]).isEmpty != false
+                default:
+                    return false
+                }
+            }
+        }
+    }
+
     func queuedDay(_ rows: [Record], _ day: String) -> [Record] {
-        outbox?.overlay(rows, day: day) ?? rows
+        (outbox?.overlay(rows, day: day) ?? rows).map { row in
+            guard row["_pending"] == .bool(true) else { return row }
+            return refreshedEntryNutrition(row, catalog: journalCatalog) ?? row
+        }
     }
 
     func addEntry(_ payload: Record, row: Record) throws {
@@ -1023,7 +1057,10 @@ final class Store: ObservableObject {
         let key = AccountCache.key("entry_nutrients", Self.entriesQuery(day))
         var rows = cache?.read(key) ?? []
         rows.removeAll { $0.text("id") == operation.entryID }
-        if operation.kind != .delete { rows.append(row.filter { $0.key != "_pending" }) }
+        if operation.kind != .delete {
+            let confirmed = savedRow ?? refreshedEntryNutrition(row, catalog: confirmedCatalog) ?? row
+            rows.append(confirmed.filter { $0.key != "_pending" })
+        }
         try cache?.write(key, rows)
         dayCacheVersion[key, default: 0] += 1
         try rememberDayTotals(day)
@@ -1210,6 +1247,61 @@ func loadJournalPages(_ query: [String: String], key: String,
     }
 }
 private extension Store {
+    func reconcileCatalogNutrition(_ changes: [RecordChange], invalidateRecipes: Bool) throws {
+        let foodRows = changes.filter { $0.table == "foods" }
+        let recipeRows = changes.filter { $0.table == "recipes" }
+        let foodIDs = Set(foodRows.compactMap { ($0.after ?? $0.before)?["id"]?.string })
+        let recipeIDs = Set(recipeRows.compactMap { ($0.after ?? $0.before)?["id"]?.string })
+        guard !foodIDs.isEmpty || !recipeIDs.isEmpty else { return }
+        let foods = Dictionary(foodRows.compactMap(\.after).map { ($0.text("id"), $0) }, uniquingKeysWith: { _, last in last })
+        let recipes = Dictionary(recipeRows.compactMap(\.after).map { ($0.text("id"), $0) }, uniquingKeysWith: { _, last in last })
+        let nutrientRows = changes.filter { $0.table == "recipe_per_100g" }.compactMap(\.after)
+        let recipeNutrition = Dictionary(nutrientRows.map { ($0.text("recipe_id"), $0) }, uniquingKeysWith: { _, last in last })
+        try cache?.reconcile("entry_nutrients") { query, rows in
+            let columns = query["select"].map { Set($0.split(separator: ",").map(String.init)) }
+            var updated: [Record] = []
+            for row in rows {
+                if let columns,
+                   (!foodIDs.isEmpty && !columns.contains("food_id")
+                    || (!recipeIDs.isEmpty || invalidateRecipes) && !columns.contains("recipe_id")) { return nil }
+                let foodID = row.text("food_id"), recipeID = row.text("recipe_id")
+                let item: Record
+                let meta: Record
+                if foodIDs.contains(foodID) {
+                    guard let food = foods[foodID] else { return nil }
+                    item = food
+                    meta = food
+                } else if !recipeID.isEmpty, recipeIDs.contains(recipeID) || invalidateRecipes {
+                    guard let recipe = recipes[recipeID], let nutrition = recipeNutrition[recipeID] else { return nil }
+                    item = recipe
+                    meta = nutrition
+                } else {
+                    updated.append(row)
+                    continue
+                }
+                guard let grams = row.number("grams") else { return nil }
+                var next = row.merging(Domain.scaled(meta, grams: grams)) { _, new in new }
+                if let name = item["name"] { next["item"] = name }
+                if !foodID.isEmpty { next["brand"] = meta["brand"] ?? .null }
+                updated.append(columns.map { selected in next.filter { selected.contains($0.key) } } ?? next)
+            }
+            return updated
+        }
+        try cache?.reconcile("daily_totals") { query, rows in
+            let columns = query["select"].map { Set($0.split(separator: ",").map(String.init)) }
+            let totals = rows.compactMap { row -> Record? in
+                let day = row.text("day")
+                guard !day.isEmpty, let entries = cache?.read(AccountCache.key("entry_nutrients", Self.entriesQuery(day))),
+                      !entries.isEmpty, entries.count < 1000 else { return nil }
+                var next = Domain.totals(entries)
+                next["owner"] = row["owner"]
+                next["day"] = row["day"]
+                return columns.map { selected in next.filter { selected.contains($0.key) } } ?? next
+            }
+            return totals.count == rows.count ? totals : nil
+        }
+    }
+
     static let offlineRPCs: Set<String> = ["merge_prefs", "save_recipe_checked", "delete_recipe_with_snapshot", "restore_recipe",
         "save_target_phase_checked", "save_target_override_checked", "delete_target_override", "restore_target_override", "save_targets_wizard"]
 
@@ -1330,6 +1422,16 @@ private extension Store {
             .merging(["item": .string(title), "brand": meta["brand"] ?? .null, "meal": meal.map(JSONValue.string) ?? .null]) { _, new in new }
     }
 
+    func refreshedEntryNutrition(_ row: Record, catalog: JournalCatalog) -> Record? {
+        let food = catalog.item("f:" + row.text("food_id"))?.row
+        let recipe = catalog.item("r:" + row.text("recipe_id"))?.row
+        guard let meta = food ?? catalog.recipeMeta(row.text("recipe_id")), let grams = row.number("grams") else { return nil }
+        var next = row.merging(Domain.scaled(meta, grams: grams)) { _, new in new }
+        next["item"] = (food ?? recipe)?["name"] ?? row["item"]
+        next["brand"] = food?["brand"] ?? .null
+        return next
+    }
+
     func snapshotQuery(_ body: Record) -> [String: String] {
         body["p_recipe_id"]?.string.map { ["id": "eq." + $0] } ?? [:]
     }
@@ -1435,16 +1537,7 @@ private extension Store {
             changes.append(RecordChange("recipes", before: before?.object("recipe") ?? identity, after: snapshot?.object("recipe")))
             changes.append(RecordChange("rpc.recipe_edit_snapshot", before: identity,
                 after: snapshot?.merging(identity) { _, new in new }))
-            let nutrients = snapshot.flatMap { snapshot -> Record? in
-                let items = snapshot.array("items").compactMap(\.object)
-                let ingredients = items.compactMap { item -> (food: Record, grams: Double)? in
-                    guard let food = item["foods"]?.object, let grams = item.number("grams") else { return nil }
-                    return (food, grams)
-                }
-                guard ingredients.count == items.count else { return nil }
-                return Domain.recipePer100g(ingredients, cookedWeight: snapshot.object("recipe").number("cooked_weight_g"))?
-                    .merging(["recipe_id": .string(key)]) { _, new in new }
-            }
+            let nutrients = snapshot.flatMap { Self.recipeNutrients($0, id: key) }
             if nutrients != nil || name == "delete_recipe_with_snapshot" {
                 changes.append(RecordChange("recipe_per_100g", keys: ["recipe_id"], before: ["recipe_id": .string(key)], after: nutrients))
             }
@@ -1477,6 +1570,17 @@ private extension Store {
         default: break
         }
         return (RecordMutation(id: id, owner: owner, kind: .rpc, resource: name, body: .object(body), expected: expected, changes: changes), result)
+    }
+
+    static func recipeNutrients(_ snapshot: Record, id: String) -> Record? {
+        guard let items = snapshot["items"]?.array, !items.isEmpty else { return nil }
+        let ingredients = items.compactMap { item -> (food: Record, grams: Double)? in
+            guard let row = item.object, let food = row["foods"]?.object, let grams = row.number("grams") else { return nil }
+            return (food, grams)
+        }
+        guard ingredients.count == items.count else { return nil }
+        return Domain.recipePer100g(ingredients, cookedWeight: snapshot.object("recipe").number("cooked_weight_g"))?
+            .merging(["recipe_id": .string(id)]) { _, new in new }
     }
 
     func updateProjectedCatalog() {
@@ -1599,8 +1703,10 @@ private extension Store {
         var replacements: [String: String] = [:]
         if let snapshot = snapshots["recipe"]?.object, let recipe = snapshot["recipe"]?.object {
             let recipeID = recipe.text("id")
-            changes.removeAll { ["recipes", "rpc.recipe_edit_snapshot"].contains($0.table) }
+            changes.removeAll { ["recipes", "rpc.recipe_edit_snapshot", "recipe_per_100g"].contains($0.table) }
             changes.append(RecordChange("recipes", after: recipe))
+            changes.append(RecordChange("recipe_per_100g", keys: ["recipe_id"], before: ["recipe_id": .string(recipeID)],
+                                        after: Self.recipeNutrients(snapshot, id: recipeID)))
             changes.append(RecordChange("rpc.recipe_edit_snapshot", after: snapshot.merging(["id": .string(recipeID)]) { _, new in new }))
             replacements[localRevision(operation.id, row: recipe).string ?? ""] = snapshot.text("revision")
             rememberRPC("recipe_edit_snapshot", ["p_recipe_id": .string(recipeID)], value: .object(snapshot))
@@ -1646,11 +1752,25 @@ private extension Store {
             if let row = change.after { rememberRows(change.table, [row]) }
             else if let removed = change.before { knownRows[change.table]?.removeValue(forKey: removed.text("id")) }
         }
-        if changes.contains(where: { $0.table == "foods" || $0.table == "recipes" || $0.table == "recipe_per_100g" }) {
+        let catalogChanged = changes.contains { ["foods", "recipes", "recipe_per_100g"].contains($0.table) }
+        if catalogChanged {
             let base = confirmedCatalog
-            rememberJournalCatalog(.init(foods: RecordChange.apply(changes, base.foods ?? [], table: "foods", query: [:]),
+            // ponytail: ingredient membership is not downloaded with the catalog. Refresh recipe
+            // nutrition after ingredient edits instead of guessing which recipes still match SQL.
+            let invalidateRecipes = changes.contains { change in
+                guard change.table == "foods", operation.kind == .update || operation.kind == .upsert else { return false }
+                return (Domain.macroKeys + ["micros"]).contains { change.before?[$0] != change.after?[$0] }
+            }
+            if invalidateRecipes {
+                try cache?.reconcile("recipe_per_100g") { _, _ in nil }
+            }
+            try reconcileCatalogNutrition(changes, invalidateRecipes: invalidateRecipes)
+            let confirmed = JournalCatalog(foods: RecordChange.apply(changes, base.foods ?? [], table: "foods", query: [:]),
                 recipes: RecordChange.apply(changes, base.recipes ?? [], table: "recipes", query: [:]),
-                nutrients: RecordChange.apply(changes, base.nutrients ?? [], table: "recipe_per_100g", query: [:]), complete: base.isComplete))
+                nutrients: invalidateRecipes ? nil : RecordChange.apply(changes, base.nutrients ?? [], table: "recipe_per_100g", query: [:]),
+                complete: base.isComplete && !invalidateRecipes)
+            try cache?.write(Self.journalCatalogKey, [confirmed.snapshot])
+            confirmedCatalog = confirmed
             refreshJournalCatalog(restart: true)
         }
         for change in changes where change.table == "body_metrics" {
@@ -1703,6 +1823,7 @@ private extension Store {
         confirmedReferences.merge(replacements.filter { $0.key.hasPrefix("local:") || UUID(uuidString: $0.key) != nil }) { _, new in new }
         recordCacheVersion += 1
         changedRecords()
+        if catalogChanged { catalogNutritionVersion += 1 }
         if operation.resource == "body_metrics" { bodyRecordVersion += 1 }
         flushBodyPhotos(resetBackoff: false)
     }
@@ -1794,10 +1915,7 @@ private extension Store {
         }
         #endif
         guard let api else { throw NutriError("Inicia sesión para continuar.") }
-        let rejectedIDs = Set(syncProblems.flatMap(\.changes).filter { ["foods", "recipes", "meal_labels"].contains($0.table) }.compactMap { $0.after?.text("id") })
-        let references = [operation.payload.text("food_id"), operation.payload.text("recipe_id"), operation.payload.text("meal_label_id")]
-            + operation.orderRequest.array("p_changes").compactMap(\.object).map { $0.text("meal_label_id") }
-        if !rejectedIDs.isDisjoint(with: references) {
+        if referencesRejectedCatalogCreation(operation) {
             throw NutriError("Primero revisa el alimento, la receta o la etiqueta de este registro.", code: "PT409")
         }
         do {

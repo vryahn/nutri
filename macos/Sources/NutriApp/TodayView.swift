@@ -220,6 +220,17 @@ struct TodayView: View {
             }
             if store.pending == 0 || store.demoActive { Task { await loadDay() } }
         }
+        .onChange(of: store.catalogNutritionVersion) { _, _ in
+            if store.cached("entry_nutrients", Store.entriesQuery(day)) == nil {
+                serverRows = []
+                loadedDay = ""
+            }
+            Task {
+                async let entries: Void = loadDay()
+                async let reference: Void = loadReference()
+                _ = await (entries, reference)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .nutriLabelsChanged)) { _ in Task { await loadLabels() } }
         // Como la web (focus/online): recarga el día al activar la app y al volver la conexión; el cambio de día mueve "hoy".
         .onReceive(NotificationCenter.default.publisher(for: nutriDidBecomeActiveNotification)) { _ in

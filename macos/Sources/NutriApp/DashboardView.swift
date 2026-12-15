@@ -706,6 +706,11 @@ struct DashboardView: View {
             #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: .nutriTargetsChanged)) { _ in refreshKey = UUID() }
+        .onChange(of: store.catalogNutritionVersion) { _, _ in
+            cachedPeriods.removeAll()
+            snapshot = nil
+            refreshKey = UUID()
+        }
         .onChange(of: store.prefs["dashboard_ranges"]) { _, value in
             if !rangeWriting, UserDefaults.standard.bool(forKey: rangeStorageKey + ".synced"), let value {
                 keepRanges(decodedRanges(value))

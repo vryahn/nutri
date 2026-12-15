@@ -248,6 +248,21 @@ public struct AccountCache {
         }
     }
 
+    /// Return nil to invalidate a cached response that cannot be reconciled.
+    public func reconcile(_ table: String, _ update: ([String: String], [Record]) -> [Record]?) throws {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: directory.path) else { return }
+        for url in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            guard let data = try? Data(contentsOf: url), let item = try? JSONDecoder().decode(Item.self, from: data),
+                  let (resource, query) = Self.parts(item.key), resource == table else { continue }
+            if let rows = update(query, item.rows) {
+                if rows != item.rows { try write(item.key, rows) }
+            } else {
+                try manager.removeItem(at: url)
+            }
+        }
+    }
+
     private static func parts(_ key: String) -> (String, [String: String])? {
         guard let separator = key.firstIndex(of: "|") else { return (key, [:]) }
         var source = key[separator...]

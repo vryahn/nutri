@@ -117,6 +117,8 @@ func runModuleChecks() async throws {
     try checkJournalFidelity()
     try await checkJournalCatalog()
     try await checkOfflineStore()
+    try await checkConfirmedCatalogNutrition()
+    try await checkRejectedCatalogDependencies()
     try await checkUncachedBodyCapture()
     print("Nutri module checks passed")
 }
@@ -163,6 +165,110 @@ private func checkOfflineStore() async throws {
 
 
 @MainActor
+private func checkConfirmedCatalogNutrition() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent("nutri-catalog-confirmation-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = UUID().uuidString.lowercased()
+    let auth = try JSONDecoder().decode(AuthSession.self, from: Data("""
+    {"access_token":"fixture","refresh_token":"fixture","expires_in":3600,"user":{"id":"\(owner)"}}
+    """.utf8))
+    let foodID = UUID().uuidString.lowercased(), recipeID = UUID().uuidString.lowercased()
+    let food: Record = ["id": .string(foodID), "name": .string("Food"), "kcal": .number(100),
+                        "micros": .object(["sodio_mg": .number(12)])]
+    let recipe: Record = ["id": .string(recipeID), "name": .string("Recipe"), "cooked_weight_g": .number(100)]
+    let day = "2026-12-07", otherDay = "2026-12-08", unknownDay = "2026-12-09"
+    let lookup = ["day": "eq." + day], recipeLookup = ["day": "eq." + otherDay]
+    let cache = try AccountCache(root: root, owner: owner)
+    let catalog = JournalCatalog(foods: [food], recipes: [recipe], nutrients: [["recipe_id": .string(recipeID), "kcal": .number(100)]])
+    try cache.write("today.catalog.v1", [catalog.snapshot])
+    func entry(_ day: String, _ reference: Record) -> Record {
+        ["id": .string(UUID().uuidString.lowercased()), "day": .string(day), "grams": .number(150), "kcal": .number(150)]
+            .merging(reference) { _, new in new }
+    }
+    try cache.write(AccountCache.key("entry_nutrients", Store.entriesQuery(day)), [entry(day, ["food_id": .string(foodID)])])
+    try cache.write(AccountCache.key("entry_nutrients", Store.entriesQuery(otherDay)), [entry(otherDay, ["recipe_id": .string(recipeID)])])
+    try cache.write(AccountCache.key("daily_totals", lookup), [["day": .string(day), "kcal": .number(150)]])
+    try cache.write(AccountCache.key("daily_totals", recipeLookup), [["day": .string(otherDay), "kcal": .number(150)]])
+    let unknownLookup = ["day": "eq." + unknownDay]
+    try cache.write(AccountCache.key("daily_totals", unknownLookup), [["day": .string(unknownDay), "kcal": .number(150)]])
+    let store = Store(offlineFixture: auth, root: root)
+    let saved = try await store.update("foods", ["id": "eq." + foodID], ["kcal": .number(200)])
+    let edit = try RecordOutbox(directory: root, owner: owner).operations.first
+    guard let edit, store.cached("entry_nutrients", Store.entriesQuery(day))?.first?.number("kcal") == 300 else {
+        throw FeatureError("Pending food edit must recalculate the 150 g entry.")
+    }
+    try store.acknowledgeRecordFixture(edit, value: .array(saved.map(JSONValue.object)))
+    let reopened = Store(offlineFixture: auth, root: root)
+    for client in [store, reopened] {
+        let row = try await client.read("entry_nutrients", Store.entriesQuery(day)).first
+        let total = try await client.read("daily_totals", lookup).first
+        guard client.pending == 0, row?.number("kcal") == 300, total?.number("kcal") == 300,
+              row?.object("micros").number("sodio_mg") == 18, total?.object("micros").number("sodio_mg") == 18,
+              client.cached("entry_nutrients", Store.entriesQuery(otherDay)) == nil,
+              client.cached("daily_totals", recipeLookup) == nil, client.cached("daily_totals", unknownLookup) == nil else {
+            throw FeatureError("Confirmed food edits must survive restart and invalidate uncertain recipe entries and totals.")
+        }
+    }
+
+    // Restore a downloaded recipe day and confirm a recipe edit with a server snapshot.
+    try cache.write(AccountCache.key("entry_nutrients", Store.entriesQuery(otherDay)), [entry(otherDay, ["recipe_id": .string(recipeID)])])
+    try cache.write(AccountCache.key("daily_totals", recipeLookup), [["day": .string(otherDay), "kcal": .number(150)]])
+    let updatedRecipe = recipe.merging(["cooked_weight_g": .number(250)]) { _, new in new }
+    let ingredient: Record = ["foods": .object(food), "grams": .number(100)]
+    let snapshot: Record = ["recipe": .object(updatedRecipe), "items": .array([.object(ingredient)]), "revision": .string("server")]
+    let recipeEdit = RecordMutation(owner: owner, kind: .rpc, resource: "save_recipe_checked")
+    try reopened.acknowledgeRecordFixture(recipeEdit, value: .string(recipeID), snapshots: ["recipe": .object(snapshot)])
+    let reopenedAgain = Store(offlineFixture: auth, root: root)
+    let recipeEntry = try await reopenedAgain.read("entry_nutrients", Store.entriesQuery(otherDay)).first
+    let recipeTotal = try await reopenedAgain.read("daily_totals", recipeLookup).first
+    guard recipeEntry?.number("kcal") == 60, recipeTotal?.number("kcal") == 60,
+          recipeEntry?.object("micros").number("sodio_mg") == 7.2 else {
+        throw FeatureError("Recipe edit confirmation must use server ingredients and cooked weight.")
+    }
+    let stagedEntry = entry(day, ["food_id": .string(foodID)])
+    try reopenedAgain.addEntry(stagedEntry, row: stagedEntry)
+    let withPending = Store(offlineFixture: auth, root: root)
+    let pendingRows = try await withPending.read("entry_nutrients", Store.entriesQuery(day))
+    guard pendingRows.count == 2, pendingRows.allSatisfy({ $0.number("kcal") == 300 }) else {
+        throw FeatureError("An older queued entry preview must use confirmed catalog values.")
+    }
+}
+
+@MainActor
+private func checkRejectedCatalogDependencies() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent("nutri-catalog-dependencies-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = UUID().uuidString.lowercased()
+    let auth = try JSONDecoder().decode(AuthSession.self, from: Data("""
+    {"access_token":"fixture","refresh_token":"fixture","expires_in":3600,"user":{"id":"\(owner)"}}
+    """.utf8))
+    var outbox = try RecordOutbox(directory: root, owner: owner)
+    func reject(_ table: String, kind: RecordMutation.Kind, before: Record? = nil, recipe: Bool = false) throws -> Record {
+        let row: Record = ["id": .string(UUID().uuidString.lowercased()), "name": .string("Rejected")]
+        let input: Record = ["p_recipe_id": before == nil ? .null : row["id"] ?? .null]
+        let change = RecordChange(table, before: before.map { _ in row }, after: row)
+        var problem = RecordMutation(owner: owner, kind: kind, resource: recipe ? "save_recipe_checked" : table,
+                                     body: .object(input), changes: [change])
+        problem.failure = "Synthetic PT409"
+        try outbox.save(problem)
+        return row
+    }
+    func entry(_ reference: String, _ row: Record) -> EntryOperation {
+        EntryOperation(owner: owner, entryID: UUID().uuidString, kind: .insert, payload: [reference: row["id"] ?? .null], row: nil)
+    }
+    for (table, reference) in [("foods", "food_id"), ("recipes", "recipe_id"), ("meal_labels", "meal_label_id")] {
+        let isRecipe = table == "recipes"
+        let edited = try reject(table, kind: isRecipe ? .rpc : .update, before: [:], recipe: isRecipe)
+        let created = try reject(table, kind: isRecipe ? .rpc : .insert, recipe: isRecipe)
+        let reopened = Store(offlineFixture: auth, root: root)
+        guard !reopened.referencesRejectedCatalogCreation(entry(reference, edited)),
+              reopened.referencesRejectedCatalogCreation(entry(reference, created)) else {
+            throw FeatureError("Failed \(table) edits must not block entries; failed creations still must.")
+        }
+    }
+}
+
+@MainActor
 private func checkUncachedBodyCapture() async throws {
     let root = URL.temporaryDirectory.appendingPathComponent("nutri-body-capture-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -201,7 +307,7 @@ private func checkUncachedBodyCapture() async throws {
     let remoteMetrics: Record = ["peso_kg": .number(72), "grasa_pct": .number(24), "cintura_cm": .number(80)]
     let remote: Record = ["id": .string(remoteID), "owner": .string(owner), "day": .string(day), "metrics": .object(remoteMetrics),
                           "note": .string("Conservar"), "photo_paths": .array([.string(owner + "/fixture.jpg")])]
-    try reopened.acknowledgeBodyFixture(capture, row: remote)
+    try reopened.acknowledgeRecordFixture(capture, value: .array([.object(remote)]))
     let rebased = try RecordOutbox(directory: root, owner: owner).operations
     let visible = try await reopened.read("body_metrics", query).first
     let expectedMetrics = remoteMetrics.merging(["peso_kg": .number(73)]) { _, new in new }
