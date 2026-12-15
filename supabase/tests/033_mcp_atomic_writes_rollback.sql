@@ -110,6 +110,8 @@ begin
     raise exception 'Recipe retry duplicated a recipe or used incorrect totals';
   end if;
 
+  -- From 036 onward diary writes require an existing section for each owner.
+  insert into nutri.meal_labels (name) values ('QA');
   v_payload := jsonb_build_object('food_id', v_food, 'grams', 150, 'label', 'QA', 'day', v_day);
   v_id := gen_random_uuid();
   v_original := nutri.mcp_write('log_entry', v_payload, v_id);
@@ -128,6 +130,7 @@ begin
   end if;
 
   perform set_config('request.jwt.claim.sub', v_other::text, true);
+  insert into nutri.meal_labels (name) values ('QA');
   v_result := nutri.mcp_write('log_entry', jsonb_set(v_payload, '{food_id}', to_jsonb(v_other_food)), v_id);
   if v_result->0->>'owner' is distinct from v_other::text or (select count(*) from nutri.entries) <> 1 then
     raise exception 'Diary receipt leaked across owners';

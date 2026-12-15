@@ -12,12 +12,14 @@ import {
   ATWATER_FORMULA,
   BOUND_KEYS,
   acceptMcpClaims,
+  assertMealLabelCreationRequest,
   assertValidMicros,
   assertNonNegative,
   assertValidPortions,
   assertValidBodyMetrics,
   bodyMetricWarnings,
   buildWarnings,
+  equivalentMealLabels,
   resolveKcal,
   resolveMealLabel,
   decideUpdatePath,
@@ -164,8 +166,8 @@ async function write(supabase, tool, payload, operationId) {
 
 async function readMealLabels(supabase) {
   const { data, error } = await supabase.from('meal_labels')
-    .select('id,name').is('archived_at', null).order('sort_order');
-  if (error) throw new Error(error.message);
+    .select('name').is('archived_at', null).order('sort_order');
+  if (error) throw new Error('No se pudieron consultar las secciones. Vuelve a intentarlo.');
   return data;
 }
 
@@ -173,10 +175,30 @@ async function logEntry(supabase, { operation_id, ...entry }) {
   if (!entry.food_id && !entry.recipe_id && !entry.item) {
     throw new Error('se requiere food_id, recipe_id o item');
   }
-  if (entry.label !== undefined) {
-    entry.label = resolveMealLabel(entry.label?.trim() ? await readMealLabels(supabase) : [], entry.label);
-  }
+  if (entry.label?.trim()) {
+    // Replay against the original spelling even after a rename or archive.
+    // mcp_write still verifies the entire payload before returning the receipt.
+    const { data: saved, error } = operation_id
+      ? await supabase.from('mcp_entry_labels').select('name').eq('id', operation_id).maybeSingle()
+      : {};
+    if (error) throw new Error('No se pudo comprobar el registro anterior. Reintenta con el mismo operation_id.');
+    entry.label = resolveMealLabel(saved ? [saved] : await readMealLabels(supabase), entry.label);
+  } else if (entry.label !== undefined) entry.label = null;
   return write(supabase, 'log_entry', entry, operation_id);
+}
+
+async function createMealLabel(supabase, { name, user_request }) {
+  assertMealLabelCreationRequest(name, user_request);
+  const labels = await readMealLabels(supabase);
+  const equivalent = equivalentMealLabels(labels, name);
+  if (equivalent.length) {
+    throw new Error(`Ya existe una sección activa con ese nombre o uno equivalente: ${equivalent.map((label) => label.name).join(', ')}.`);
+  }
+  try {
+    return await write(supabase, 'create_meal_label', { name });
+  } catch {
+    throw new Error('No se pudo crear la sección. Consulta las secciones en Nutri antes de volver a intentarlo.');
+  }
 }
 
 async function deleteEntry(supabase, entryId) {
@@ -385,7 +407,7 @@ export function buildServer(supabase, uid) {
     }
   );
 
-  const mealLabelDescription = 'Debe ser una sección existente (ver labels en get_day); acepta diferencias de mayúsculas, acentos, espacios o guiones. Un nombre desconocido se rechaza con la lista válida.';
+  const mealLabelDescription = 'Usa una sección activa de get_day.labels. Se prioriza el nombre exacto y luego una coincidencia única sin distinguir mayúsculas, acentos, espacios o signos. Si hay varias, pide el nombre exacto. Si no existe, pregunta al usuario. Registrar un consumo nunca autoriza crear una sección.';
   server.registerTool(
     'log_entry',
     {
@@ -406,6 +428,23 @@ export function buildServer(supabase, uid) {
     async (input) => {
       const entries = await logEntry(supabase, input);
       return toolResult('Registrado.', { entries });
+    }
+  );
+
+  server.registerTool(
+    'create_meal_label',
+    {
+      title: 'Crear sección de comida',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: 'Solo cuando el usuario pida expresamente crear una sección nueva. Copia su petición textual en user_request. Mencionar una sección al registrar un consumo no autoriza crearla. Nunca la uses para resolver un error de log_entry.',
+      inputSchema: {
+        name: z.string().trim().min(1),
+        user_request: z.string().trim().min(1).describe('Orden literal e independiente del usuario con el nombre completo, por ejemplo «Crea la sección Merienda». No la redactes ni la completes tú.'),
+      },
+    },
+    async (input) => {
+      const result = await createMealLabel(supabase, input);
+      return toolResult(result.created ? 'Sección creada.' : 'La sección ya existe.', result);
     }
   );
 

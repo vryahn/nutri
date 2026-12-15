@@ -29,15 +29,35 @@ export function acceptMcpClaims(payload) {
   return typeof payload.sub === 'string' && payload.sub ? payload.sub : null;
 }
 
+function normalizeMealLabel(name) {
+  return name.normalize('NFD').replace(/\p{M}/gu, '')
+    .toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+export function equivalentMealLabels(labels, name) {
+  const key = normalizeMealLabel(name);
+  return labels.filter((label) => label.name === name || (key && normalizeMealLabel(label.name) === key));
+}
+
+export function assertMealLabelCreationRequest(name, request) {
+  // Accept a direct, standalone command with the full name. Quoting the
+  // whole command or adding a condition requires a separate explicit request.
+  const spanish = /^(?:por favor,?\s+)?(?:crea|crear|agrega|añade)\s+(?:(?:la|una)\s+)?(?:nueva\s+)?(?:secci[oó]n|etiqueta)(?:\s+nueva)?(?:\s+(?:llamada|con nombre))?\s+(.+)$/iu;
+  const english = /^(?:please\s+)?(?:create|add)\s+(?:(?:a|the)\s+)?(?:new\s+)?(?:meal\s+)?(?:section|label)(?:\s+(?:called|named))?\s+(.+)$/iu;
+  const command = request.trim().normalize('NFC');
+  const target = (command.match(spanish) ?? command.match(english))?.[1].toLowerCase();
+  const fullName = name.normalize('NFC').toLowerCase();
+  const validTargets = [fullName, `"${fullName}"`, `“${fullName}”`, `«${fullName}»`, `'${fullName}'`];
+  if (fullName && (validTargets.includes(target) || validTargets.includes(target?.replace(/[.!]$/u, '')))) return;
+  throw new Error('Pide al usuario una orden explícita con el nombre completo. Por ejemplo: «Crea la sección “Merienda”».');
+}
+
 export function resolveMealLabel(labels, input) {
   if (!input?.trim()) return null;
   const exact = labels.find(({ name }) => name === input);
   if (exact) return exact.name;
 
-  const normalize = (name) => name.normalize('NFD').replace(/\p{M}/gu, '')
-    .toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-  const key = normalize(input);
-  const matches = labels.filter(({ name }) => normalize(name) === key);
+  const matches = equivalentMealLabels(labels, input);
   if (matches.length === 1) return matches[0].name;
   const valid = labels.map(({ name }) => name).join(', ') || 'ninguna';
   if (matches.length > 1) {

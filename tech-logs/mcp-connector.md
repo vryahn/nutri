@@ -54,7 +54,7 @@ criterios que la UI. `api/mcp.js` queda delgado: transporte, auth e I/O.
 No hay tokens estáticos ni passwords en variables de entorno: el alta de un
 usuario nuevo es solo crear su cuenta en el dashboard de Supabase.
 
-## Tools (8)
+## Herramientas de catálogo y bitácora
 
 Todos los valores nutricionales son **por 100 g**; las cantidades registradas
 SIEMPRE en gramos. Los micros usan las claves EXACTAS de `MICROS` en `domain.js`.
@@ -65,10 +65,13 @@ SIEMPRE en gramos. Los micros usan las claves EXACTAS de `MICROS` en `domain.js`
 | `get_day(day?)` | lectura | Totales del día (`daily_totals`) + registros (`entry_nutrients`) con etiqueta y nombre. Default hoy; `logged:false` si vacío. `labels` lista las secciones activas por nombre, en orden, incluso en días vacíos. |
 | `get_targets(day?)` | lectura | Objetivo resuelto para la fecha (día específico o fase dow vigente vía `resolveTarget`), con `label`/`goal`. |
 | `log_entry({food_id?/recipe_id?/item?, grams, label?, day?})` | escritura | Registra un consumo vía `mcp_write`, que llama a la RPC `log_entry`. `label` debe ser una sección activa (ver `get_day.labels`): coincidencia exacta primero, luego única sin mayúsculas, diacríticos ni signos; nombres desconocidos o ambiguos se rechazan con la lista válida. Sin etiqueta, nula o vacía registra sin sección. La RPC REST conserva su contrato de alta o reactivación. Prioridad `food_id` > `recipe_id` > `item` (nombre, fallback, puede enganchar homónimo). Agua = food "Agua", `grams` = ml. |
+| `create_meal_label({name, user_request})` | escritura | Solo por orden expresa del usuario. Cita su petición literal, por ejemplo «Crea la sección Merienda». El MCP comprueba que el nombre coincida y confía en la transcripción del cliente. Envía a SQL únicamente el nombre. No deduzcas esta autorización de una comida ni de un error. |
 | `delete_entry(entry_id)` | escritura | Borra un registro (RLS limita a propios). `deleted:false` si no existe. |
 | `create_food({name, protein_g, carbs_g, fat_g, kcal?, brand?, micros?, portions?, density_g_ml?})` | escritura | Crea alimento propio. `source:'ia_personal'`. |
 | `create_recipe({name, cooked_weight_g, items:[{food_id,grams}], portions?})` | escritura | Crea receta desde ingredientes del catálogo. `source:'ia_personal'`. Devuelve valores/100 g calculados. |
 | `update_food(food_id, campos parciales)` | escritura | Edita en sitio (propio) o forkea (ajeno/base). Ver reglas abajo. |
+
+La migración 036 protege `log_entry` con un bloqueo de la sección activa en `mcp_write` y conserva el nombre original en los nuevos recibos de registro. Los nombres de solo símbolos exigen coincidencia exacta. El alta separada rechaza equivalentes activos y no reactiva secciones archivadas. Consulta el [contrato completo](../docs/DATOS-E-INTEGRACIONES.md#mcp-remoto).
 
 ### Prohibido vía MCP (por diseño)
 

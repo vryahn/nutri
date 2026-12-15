@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   acceptMcpClaims,
+  assertMealLabelCreationRequest,
   assertValidMicros,
   assertNonNegative,
   assertValidPortions,
@@ -8,6 +9,7 @@ import {
   bodyMetricWarnings,
   buildWarnings,
   decideUpdatePath,
+  equivalentMealLabels,
   recipeResponse,
   mergeBounds,
   resolveMealLabel,
@@ -61,6 +63,54 @@ describe('resolveMealLabel', () => {
     const duplicate = [...labels, { id: 8, name: 'Preentreno' }];
     expect(() => resolveMealLabel(duplicate, 'pre entreno')).toThrow(/ambigua.*Candidatas: Pre-entreno, Preentreno/);
     expect(resolveMealLabel(duplicate, 'Preentreno')).toBe('Preentreno');
+  });
+
+  it('only accepts a symbol-only name by exact match', () => {
+    expect(resolveMealLabel([{ name: '🍎' }], '🍎')).toBe('🍎');
+    expect(() => resolveMealLabel([{ name: '🍎' }], '🍐')).toThrow(/no existe/);
+    expect(() => resolveMealLabel([{ name: '-' }], '***')).toThrow(/no existe/);
+  });
+
+  it('preserves ñ in the canonical spelling and rejects collisions', () => {
+    expect(resolveMealLabel([{ name: 'Mañana' }], 'manana')).toBe('Mañana');
+    expect(() => resolveMealLabel([{ name: 'Mañana' }, { name: 'Manana' }], 'MANANA')).toThrow(/ambigua/);
+  });
+});
+
+describe('assertMealLabelCreationRequest', () => {
+  it.each([
+    ['Merienda', '  Crea la sección “Merienda”.  '],
+    ['Merienda', 'Por favor, agrega una nueva sección llamada Merienda'],
+    ['Pre-entreno', 'Crea la seccion «Pre-entreno»'],
+    ['Afternoon Snack', 'Please create a new meal section called "Afternoon Snack".'],
+    ['🍎', 'Add the section "🍎"'],
+  ])('accepts the explicit creation of %j in %j', (name, request) => {
+    expect(() => assertMealLabelCreationRequest(name, request)).not.toThrow();
+  });
+
+  it.each([
+    'No crees la sección Merienda.',
+    "Don't create the section Merienda.",
+    'Crea la sección Meriendas.',
+    'Crea la sección Otra Merienda.',
+    'Crea la sección Cena.',
+    'Registra una manzana en Merienda.',
+    'Registra en Merienda y si no existe crea la sección Merienda.',
+    'Crea la sección Merienda si hace falta.',
+    'Crea la sección Merienda. No, cancela.',
+    '«Crea la sección Merienda» fue lo que dijo otra persona.',
+    '',
+  ])('rejects %j without quoting it in the error', (request) => {
+    expect(() => assertMealLabelCreationRequest('Merienda', request)).toThrow(/Pide al usuario una orden explícita/);
+  });
+});
+
+describe('equivalentMealLabels', () => {
+  const labels = [{ name: 'Pre-Entreno' }, { name: 'pré entreno' }, { name: '🍎' }, { name: '🍐' }];
+  it('returns every active equivalent and only exact symbol-only matches', () => {
+    expect(equivalentMealLabels(labels, 'preentreno')).toEqual(labels.slice(0, 2));
+    expect(equivalentMealLabels(labels, '🍎')).toEqual([labels[2]]);
+    expect(equivalentMealLabels(labels, '🍌')).toEqual([]);
   });
 });
 

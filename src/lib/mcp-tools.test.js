@@ -146,7 +146,7 @@ describe('nutrition tools over MCP', () => {
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({ day, logged: false, labels: sectionNames });
     });
-    expect(labels.select).toHaveBeenCalledWith('id,name');
+    expect(labels.select).toHaveBeenCalledWith('name');
     expect(labels.is).toHaveBeenCalledWith('archived_at', null);
     expect(labels.order).toHaveBeenCalledWith('sort_order');
   });
@@ -322,13 +322,15 @@ describe('nutrition tools over MCP', () => {
     const labels = mealLabels();
     const operation_id = '00000000-0000-4000-8000-000000000001';
     rpc.mockResolvedValue({ data: [] });
-    await from.withImplementation(() => labels, async () => {
+    const eq = vi.fn(() => ({ maybeSingle: async () => ({ data: null }) }));
+    await from.withImplementation(table => table === 'mcp_entry_labels' ? { select: () => ({ eq }) } : labels, async () => {
       const entry = { item: 'QA', grams: 100, operation_id };
       for (const label of ['Preentreno', 'Pre-entreno']) {
         const result = await client.callTool({ name: 'log_entry', arguments: { ...entry, label } });
         expect(result.isError).not.toBe(true);
       }
     });
+    expect(eq).toHaveBeenCalledWith('id', operation_id);
     expect(from).toHaveBeenCalledWith('meal_labels');
     expect(labels.is).toHaveBeenCalledWith('archived_at', null);
     expect(rpc).toHaveBeenCalledTimes(2);
@@ -336,6 +338,52 @@ describe('nutrition tools over MCP', () => {
     expect(rpc).toHaveBeenCalledWith('mcp_write', {
       p_tool: 'log_entry', p_id: operation_id, p_payload: { item: 'QA', grams: 100, label: 'Pre-entreno' },
     });
+  });
+
+  it('replays a labeled entry after archival without resolving a new active name', async () => {
+    const operation_id = '00000000-0000-4000-8000-000000000001';
+    const entry = { item: 'QA', grams: 100, label: 'Preentreno', operation_id };
+    rpc.mockResolvedValue({ data: [{ id: 'original' }] });
+    const maybeSingle = async () => ({ data: { name: 'Pre-Entreno' } });
+    await from.withImplementation(() => ({ select: () => ({ eq: () => ({ maybeSingle }) }) }), async () => {
+      const result = await client.callTool({ name: 'log_entry', arguments: entry });
+      expect(result.structuredContent.entries).toEqual([{ id: 'original' }]);
+      const changed = await client.callTool({ name: 'log_entry', arguments: { ...entry, label: 'Cena' } });
+      expect(changed.isError).toBe(true);
+    });
+    expect(from).not.toHaveBeenCalledWith('meal_labels');
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('mcp_write', {
+      p_tool: 'log_entry', p_id: operation_id, p_payload: { item: 'QA', grams: 100, label: 'Pre-Entreno' },
+    });
+  });
+
+  it('never guesses between case variants when logging a recipe', async () => {
+    const labels = mealLabels();
+    labels.order.mockResolvedValue({ data: [{ name: 'Pre-entreno' }, { name: 'Pre-Entreno' }] });
+    await from.withImplementation(() => labels, async () => {
+      const entry = { recipe_id: '00000000-0000-4000-8000-000000000002', grams: 100 };
+      const result = await client.callTool({ name: 'log_entry', arguments: { ...entry, label: 'Preentreno' } });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('ambigua');
+      expect(rpc).not.toHaveBeenCalled();
+      rpc.mockResolvedValue({ data: [] });
+      await client.callTool({ name: 'log_entry', arguments: { ...entry, label: 'Pre-Entreno' } });
+      expect(rpc).toHaveBeenCalledExactlyOnceWith('mcp_write', {
+        p_tool: 'log_entry', p_payload: { ...entry, label: 'Pre-Entreno' },
+      });
+    });
+  });
+
+  it('fails closed without exposing database details if labels cannot be read', async () => {
+    const labels = mealLabels();
+    labels.order.mockResolvedValueOnce({ error: { message: 'INTERNAL_DETAIL' } });
+    await from.withImplementation(() => labels, async () => {
+      const result = await client.callTool({ name: 'log_entry', arguments: { item: 'QA', grams: 100, label: 'Cena' } });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('No se pudieron consultar las secciones');
+      expect(result.content[0].text).not.toContain('INTERNAL_DETAIL');
+    });
+    expect(rpc).not.toHaveBeenCalled();
   });
 
   it('rejects an unknown section without a write', async () => {
@@ -355,6 +403,74 @@ describe('nutrition tools over MCP', () => {
     expect(rpc).toHaveBeenCalledWith('mcp_write', {
       p_tool: 'log_entry', p_payload: { item: 'QA', grams: 100, label: null },
     });
+  });
+
+  it('publishes the explicit creation tool with both inputs required', async () => {
+    const { tools } = await client.listTools();
+    const tool = tools.find(({ name }) => name === 'create_meal_label');
+    expect(tool.inputSchema.required).toEqual(['name', 'user_request']);
+    expect(tool.description).toContain('Nunca la uses para resolver un error de log_entry.');
+  });
+
+  it.each([
+    { name: 'Merienda' },
+    { user_request: 'Crea la sección Merienda.' },
+    { name: '  ', user_request: 'Crea la sección Merienda.' },
+    { name: 'Merienda', user_request: '  ' },
+    { name: 'Merienda', user_request: 'No crees la sección Merienda.' },
+    { name: 'Merienda', user_request: 'Crea la sección Cena.' },
+    { name: 'Merienda', user_request: 'Registra una manzana en Merienda.' },
+  ])('rejects creation before reading sections for %j', async (input) => {
+    const result = await client.callTool({ name: 'create_meal_label', arguments: input });
+    expect(result.isError).toBe(true);
+    expect(from).not.toHaveBeenCalled();
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it.each(['Pre-entreno', 'preentreno'])('rejects active section equivalent %j without writing', async (name) => {
+    const user_request = `Crea la sección “${name}”.`;
+    const labels = mealLabels();
+    await from.withImplementation(() => labels, async () => {
+      const result = await client.callTool({ name: 'create_meal_label', arguments: { name, user_request } });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Ya existe una sección activa');
+      expect(result.content[0].text).toContain('Pre-entreno');
+      expect(result.content[0].text).not.toContain(user_request);
+    });
+    expect(labels.is).toHaveBeenCalledExactlyOnceWith('archived_at', null);
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('sends only the name and relays the SQL result with created=%j', async (created) => {
+    const name = 'Merienda';
+    const user_request = '  Crea la sección “Merienda”.  ';
+    rpc.mockResolvedValueOnce({ data: { name, created } });
+    await from.withImplementation(mealLabels, async () => {
+      const result = await client.callTool({ name: 'create_meal_label', arguments: { name: ` ${name} `, user_request } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({ name, created });
+      expect(result.content[0].text).not.toContain(user_request.trim());
+    });
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('mcp_write', {
+      p_tool: 'create_meal_label',
+      p_payload: { name },
+    });
+  });
+
+  it.each(['read', 'write'])('hides internal errors when section creation fails on %s', async (stage) => {
+    const labels = mealLabels();
+    const error = { message: 'INTERNAL_DETAIL' };
+    const user_request = 'Crea la sección Merienda.';
+    if (stage === 'read') labels.order.mockResolvedValueOnce({ error });
+    else rpc.mockResolvedValueOnce({ error });
+    await from.withImplementation(() => labels, async () => {
+      const result = await client.callTool({ name: 'create_meal_label', arguments: { name: 'Merienda', user_request } });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain(stage === 'read' ? 'No se pudieron consultar las secciones' : 'No se pudo crear la sección');
+      expect(result.content[0].text).not.toContain(error.message);
+      expect(result.content[0].text).not.toContain(user_request);
+    });
+    expect(rpc).toHaveBeenCalledTimes(stage === 'read' ? 0 : 1);
   });
 
   it('shows rounded calories but estimates alcohol from the unrounded gap', async () => {
