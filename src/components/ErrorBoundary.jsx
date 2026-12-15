@@ -1,5 +1,19 @@
 import { Component } from 'react';
-import * as Sentry from '@sentry/react';
+import { errorReport } from '../lib/errorReport.js';
+
+// Start monitoring in parallel. Only capture React errors after the privacy filter is installed.
+const monitoring = import.meta.env.PROD && import.meta.env.VITE_SENTRY_DSN
+  ? import('@sentry/react').then(({ init, captureException }) => {
+    init({
+      dsn: import.meta.env.VITE_SENTRY_DSN,
+      ignoreErrors: [/Object Not Found Matching Id:/],
+      sendDefaultPii: false,
+      maxBreadcrumbs: 0,
+      beforeSend: errorReport,
+    });
+    return captureException;
+  }).catch(() => null)
+  : null;
 
 // Fixed bilingual text: if something broke at this level, there is no guarantee
 // that i18n (or any other context) is still safe to use.
@@ -12,7 +26,7 @@ export default class ErrorBoundary extends Component {
 
   componentDidCatch(error, info) {
     if (import.meta.env.DEV) console.error('ErrorBoundary', error, info);
-    Sentry.captureException(error);
+    monitoring?.then(capture => capture?.(error));
   }
 
   render() {
