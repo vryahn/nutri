@@ -600,6 +600,14 @@ describe('normalizeTo100', () => {
     expect(normalizeTo100(f, 100, 'g')).toBe(f);
   });
 
+  it('invalidates a review only when the input is rescaled', () => {
+    const f = { kcal: 200, protein_g: 10, density_g_ml: 2, reviewed_at: '2026-01-01T00:00:00Z' };
+    expect(normalizeTo100(f, 100, 'ml')).toMatchObject({ kcal: 100, protein_g: 5, reviewed_at: null });
+    expect(normalizeTo100(f, 50, 'g').reviewed_at).toBeNull();
+    expect(normalizeTo100(f, 50, 'ml').reviewed_at).toBe(f.reviewed_at);
+    expect(normalizeTo100(f, 100, 'g').reviewed_at).toBe(f.reviewed_at);
+  });
+
   it('basis 50 g -> doubles', () => {
     const f = { kcal: 100, protein_g: 5, carbs_g: 0, fat_g: 0, micros: { sodio_mg: 10 } };
     const r = normalizeTo100(f, 50, 'g');

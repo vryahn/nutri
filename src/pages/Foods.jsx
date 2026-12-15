@@ -728,6 +728,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
     setAiMissing(missing);
     setForm((f) => ({
       ...f,
+      reviewed_at: null,
       name: cleaned.name || f.name,
       brand: cleaned.brand || f.brand,
       kcal: cleaned.kcal,
@@ -855,7 +856,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
   const isBaseFood = food.owner === null;
   const save = async (alsoLog = false, reviewedAt = null) => {
     if (pendingSave.current) return;
-    const raw = { ...form, kcal: form.kcal === '' ? kcalCalc : form.kcal, reviewed_at: reviewedAt ?? form.reviewed_at };
+    const raw = { ...form, kcal: form.kcal === '' ? kcalCalc : form.kcal };
     const missing = NUMERIC_KEYS.filter((key) => nutritionNumber(raw[key]) == null).map(labelFor);
     const invalidMicros = Object.entries(raw.micros).filter(([, value]) => nutritionNumber(value) == null).map(([key]) => labelFor(key));
     missing.push(...invalidMicros);
@@ -874,7 +875,8 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
     setSaveError('');
     pendingSave.current = true;
     setSaving(true);
-    try { await onSave(isBaseFood ? { ...values, id: undefined } : values, alsoLog); }
+    const saved = reviewedAt ? { ...values, reviewed_at: reviewedAt } : values;
+    try { await onSave(isBaseFood ? { ...saved, id: undefined } : saved, alsoLog); }
     finally { pendingSave.current = false; setSaving(false); }
   };
   const hiddenMicros = MICROS.slice(MICROS_DEFAULT);
@@ -1136,23 +1138,23 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
         {/* ⚠ warnings: if the user has already reviewed these values and accepted them, they
             degrade to a muted line (they never disappear entirely). Touching any field
             clears reviewed_at and restores them to their full form. */}
-        {!form.reviewed_at && suspicious && (
+        {!normForCheck.reviewed_at && suspicious && (
           <p className="text-sm text-warn" role="status">
             ⚠ {t('%n kcal no cuadran con los macros (≈ %m kcal por Atwater). El alimento quedará marcado para revisión.')
               .replace('%n', form.kcal).replace('%m', kcalCalc)}
           </p>
         )}
-        {!form.reviewed_at && implausible && (
+        {!normForCheck.reviewed_at && implausible && (
           <p className="text-sm text-warn" role="status">
             ⚠ {t('Valores inusualmente altos para 100 g. Revisa antes de guardar.')}
           </p>
         )}
-        {!form.reviewed_at && inconsistent && (
+        {!normForCheck.reviewed_at && inconsistent && (
           <p className="text-sm text-warn" role="status">
             ⚠ {t('Componente inconsistente')}: {t(inconsistent)}. {t('Revisa antes de guardar.')}
           </p>
         )}
-        {form.id && !isBaseFood && warned && !form.reviewed_at && (
+        {form.id && !isBaseFood && warned && !normForCheck.reviewed_at && (
           <button
             type="button"
             disabled={saving || basisBlocked}
@@ -1162,7 +1164,7 @@ function FoodForm({ food, favs, onToggleFav, onCancel, onSave, onDelete }) {
             {t('Marcar revisado')}
           </button>
         )}
-        {warned && form.reviewed_at && (
+        {warned && normForCheck.reviewed_at && (
           <p className="text-xs text-text-3" role="status">
             {t('Valores atípicos, ya revisados por ti. El aviso vuelve si cambias los valores.')}
           </p>
