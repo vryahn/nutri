@@ -29,6 +29,23 @@ export function acceptMcpClaims(payload) {
   return typeof payload.sub === 'string' && payload.sub ? payload.sub : null;
 }
 
+export function resolveMealLabel(labels, input) {
+  if (!input?.trim()) return null;
+  const exact = labels.find(({ name }) => name === input);
+  if (exact) return exact.name;
+
+  const normalize = (name) => name.normalize('NFD').replace(/\p{M}/gu, '')
+    .toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const key = normalize(input);
+  const matches = labels.filter(({ name }) => normalize(name) === key);
+  if (matches.length === 1) return matches[0].name;
+  const valid = labels.map(({ name }) => name).join(', ') || 'ninguna';
+  if (matches.length > 1) {
+    throw new Error(`Sección "${input}" es ambigua. Candidatas: ${matches.map(({ name }) => name).join(', ')}. Usa una de: ${valid}.`);
+  }
+  throw new Error(`Sección "${input}" no existe. Usa una de: ${valid}.`);
+}
+
 // HARD validation: micro keys outside MICROS, and negative values, block the save.
 export function assertValidMicros(micros) {
   if (!micros) return;

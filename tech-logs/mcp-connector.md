@@ -62,9 +62,9 @@ SIEMPRE en gramos. Los micros usan las claves EXACTAS de `MICROS` en `domain.js`
 | Tool | Tipo | Contrato |
 |------|------|----------|
 | `search_catalog(query, limit=10)` | lectura | Busca `foods` y `recipes` por nombre/marca (ilike). Devuelve `type`, `id`, `name`, `brand`, macros/100 g, `portions`, `density_g_ml`, `source`, `is_mine`. RLS decide visibilidad. |
-| `get_day(day?)` | lectura | Totales del día (`daily_totals`) + registros (`entry_nutrients`) con etiqueta y nombre. Default hoy; `logged:false` si vacío. |
+| `get_day(day?)` | lectura | Totales del día (`daily_totals`) + registros (`entry_nutrients`) con etiqueta y nombre. Default hoy; `logged:false` si vacío. `labels` lista las secciones activas por nombre, en orden, incluso en días vacíos. |
 | `get_targets(day?)` | lectura | Objetivo resuelto para la fecha (día específico o fase dow vigente vía `resolveTarget`), con `label`/`goal`. |
-| `log_entry({food_id?/recipe_id?/item?, grams, label?, day?})` | escritura | Registra un consumo vía RPC `log_entry`. Prioridad `food_id` > `recipe_id` > `item` (nombre, fallback, puede enganchar homónimo). Agua = food "Agua", `grams` = ml. |
+| `log_entry({food_id?/recipe_id?/item?, grams, label?, day?})` | escritura | Registra un consumo vía `mcp_write`, que llama a la RPC `log_entry`. `label` debe ser una sección activa (ver `get_day.labels`): coincidencia exacta primero, luego única sin mayúsculas, diacríticos ni signos; nombres desconocidos o ambiguos se rechazan con la lista válida. Sin etiqueta, nula o vacía registra sin sección. La RPC REST conserva su contrato de alta o reactivación. Prioridad `food_id` > `recipe_id` > `item` (nombre, fallback, puede enganchar homónimo). Agua = food "Agua", `grams` = ml. |
 | `delete_entry(entry_id)` | escritura | Borra un registro (RLS limita a propios). `deleted:false` si no existe. |
 | `create_food({name, protein_g, carbs_g, fat_g, kcal?, brand?, micros?, portions?, density_g_ml?})` | escritura | Crea alimento propio. `source:'ia_personal'`. |
 | `create_recipe({name, cooked_weight_g, items:[{food_id,grams}], portions?})` | escritura | Crea receta desde ingredientes del catálogo. `source:'ia_personal'`. Devuelve valores/100 g calculados. |

@@ -10,6 +10,7 @@ import {
   decideUpdatePath,
   recipeResponse,
   mergeBounds,
+  resolveMealLabel,
 } from './mcp.js';
 
 describe('acceptMcpClaims', () => {
@@ -26,6 +27,40 @@ describe('acceptMcpClaims', () => {
     ['missing payload', null],
   ])('rejects %s', (_label, payload) => {
     expect(acceptMcpClaims(payload)).toBeNull();
+  });
+});
+
+describe('resolveMealLabel', () => {
+  const names = ['Desayuno', 'Pre-entreno', 'Intra-entreno', 'Post-entreno', 'Comida', 'Colación', 'Cena'];
+  const labels = names.map((name, id) => ({ id, name }));
+
+  it.each([
+    ['Pre-entreno', 'Pre-entreno'],
+    ['Preentreno', 'Pre-entreno'],
+    ['pre entreno', 'Pre-entreno'],
+    ['PRE-ENTRENO', 'Pre-entreno'],
+    ['  preentreno ', 'Pre-entreno'],
+    ['pre.entreno', 'Pre-entreno'],
+    ['colacion', 'Colación'],
+    ['post entreno', 'Post-entreno'],
+    [null, null],
+    [undefined, null],
+    ['', null],
+    ['  ', null],
+  ])('resolves %j to %j', (input, expected) => {
+    expect(resolveMealLabel(labels, input)).toBe(expected);
+  });
+
+  it('lists every valid section when a name is unknown', () => {
+    expect(() => resolveMealLabel(labels, 'Merienda')).toThrow(
+      `Sección "Merienda" no existe. Usa una de: ${names.join(', ')}.`
+    );
+  });
+
+  it('rejects an ambiguous normalized match but honors an exact match', () => {
+    const duplicate = [...labels, { id: 8, name: 'Preentreno' }];
+    expect(() => resolveMealLabel(duplicate, 'pre entreno')).toThrow(/ambigua.*Candidatas: Pre-entreno, Preentreno/);
+    expect(resolveMealLabel(duplicate, 'Preentreno')).toBe('Preentreno');
   });
 });
 

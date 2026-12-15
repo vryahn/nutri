@@ -19,6 +19,7 @@ import {
   bodyMetricWarnings,
   buildWarnings,
   resolveKcal,
+  resolveMealLabel,
   decideUpdatePath,
   mergeBounds,
 } from '../src/lib/mcp.js';
@@ -161,9 +162,19 @@ async function write(supabase, tool, payload, operationId) {
   return data;
 }
 
+async function readMealLabels(supabase) {
+  const { data, error } = await supabase.from('meal_labels')
+    .select('id,name').is('archived_at', null).order('sort_order');
+  if (error) throw new Error(error.message);
+  return data;
+}
+
 async function logEntry(supabase, { operation_id, ...entry }) {
   if (!entry.food_id && !entry.recipe_id && !entry.item) {
     throw new Error('se requiere food_id, recipe_id o item');
+  }
+  if (entry.label !== undefined) {
+    entry.label = resolveMealLabel(entry.label?.trim() ? await readMealLabels(supabase) : [], entry.label);
   }
   return write(supabase, 'log_entry', entry, operation_id);
 }
@@ -189,20 +200,22 @@ async function readDayEntries(supabase, day) {
 
 async function getDay(supabase, { day, time_zone }) {
   const d = day || todayLocal(time_zone);
-  const [{ data: totals, error: totalsError }, { data: prefs, error: prefsError }, entries] = await Promise.all([
+  const [{ data: totals, error: totalsError }, { data: prefs, error: prefsError }, entries, mealLabels] = await Promise.all([
     supabase.from('daily_totals').select('*').eq('day', d).maybeSingle(),
     supabase.from('prefs').select('water_food_id:data->>water_food_id').maybeSingle(),
     readDayEntries(supabase, d),
+    readMealLabels(supabase),
   ]);
   if (totalsError) throw new Error(totalsError.message);
   if (prefsError) throw new Error(prefsError.message);
   const { plainMl, totalMl, totalCoverage } = waterSummary(entries, totals ? [totals] : [], prefs?.water_food_id);
+  const labels = mealLabels.map(({ name }) => name);
   const water = { plain_ml: plainMl, total_ml: totalMl, total_coverage: totalCoverage };
   if (!totals && !entries.length) {
-    return { day: d, logged: false, water, message: `Sin registros para ${d}.` };
+    return { day: d, logged: false, labels, water, message: `Sin registros para ${d}.` };
   }
   const possible = potentialDuplicateEntryIds(entries, prefs?.water_food_id);
-  return { day: d, logged: true, totals: totals || null, entries, water,
+  return { day: d, logged: true, totals: totals || null, entries, labels, water,
     micro_coverage: Object.fromEntries(MICROS.map(({ key }) => [key, microCoverage(totals, key)])),
     possible_duplicate_ids: [...possible] };
 }
@@ -372,19 +385,20 @@ export function buildServer(supabase, uid) {
     }
   );
 
+  const mealLabelDescription = 'Debe ser una sección existente (ver labels en get_day); acepta diferencias de mayúsculas, acentos, espacios o guiones. Un nombre desconocido se rechaza con la lista válida.';
   server.registerTool(
     'log_entry',
     {
       title: 'Registrar consumo',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Registra un consumo (cantidad SIEMPRE en gramos; el agua se registra con el food "Agua", grams = ml). Preferir food_id/recipe_id (de search_catalog); item (nombre) es fallback y puede enganchar un homónimo.',
+        `Registra un consumo (cantidad SIEMPRE en gramos; el agua se registra con el food "Agua", grams = ml). Preferir food_id/recipe_id (de search_catalog); item (nombre) es fallback y puede enganchar un homónimo. label: ${mealLabelDescription}`,
       inputSchema: {
         food_id: z.string().uuid().optional(),
         recipe_id: z.string().uuid().optional(),
         item: z.string().optional().describe('nombre del alimento/receta, fallback si no hay id'),
         grams: z.number().positive(),
-        label: z.string().optional().describe('nombre de la sección/etiqueta de comida'),
+        label: z.string().nullish().describe(mealLabelDescription),
         ...localDate,
         operation_id: operationIdSchema,
       },
@@ -414,7 +428,7 @@ export function buildServer(supabase, uid) {
     {
       title: 'Ver registros del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
-      description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). micro_coverage indica cobertura por nutriente. Solo califica valores complete. possible_duplicate_ids son posibles repeticiones, pueden ser porciones distintas.',
+      description: 'Totales y registros del día. labels enumera los nombres de las secciones activas en orden, aunque no haya registros. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). micro_coverage indica cobertura por nutriente. Solo califica valores complete. possible_duplicate_ids son posibles repeticiones, pueden ser porciones distintas.',
       inputSchema: localDate,
     },
     async (input) => {

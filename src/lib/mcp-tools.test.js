@@ -21,6 +21,14 @@ describe('nutrition tools over MCP', () => {
     throw new Error(`Unexpected table: ${table}`);
   });
 
+  const sectionNames = ['Desayuno', 'Pre-entreno', 'Colación'];
+  function mealLabels() {
+    const order = vi.fn(async () => ({ data: sectionNames.map((name, id) => ({ id, name })) }));
+    const is = vi.fn(() => ({ order }));
+    const select = vi.fn(() => ({ is }));
+    return { select, is, order };
+  }
+
   beforeAll(async () => {
     vi.stubEnv('VITE_SUPABASE_URL', 'https://test.supabase.co');
     ({ buildServer } = await import('../../api/mcp.js'));
@@ -106,6 +114,7 @@ describe('nutrition tools over MCP', () => {
     const range = vi.fn(async (start, end) => ({ data: rows.slice(start, end + 1) }));
     const query = { order: () => query, range };
     await from.withImplementation((table) => {
+      if (table === 'meal_labels') return mealLabels();
       if (table === 'entry_nutrients') return { select: () => ({ eq: () => query }) };
       if (table === 'prefs') return { select: () => ({ maybeSingle: async () => ({ data: { water_food_id: 'preferred' } }) }) };
       if (table === 'daily_totals') return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: totals }) }) }) };
@@ -116,9 +125,30 @@ describe('nutrition tools over MCP', () => {
       expect(result.structuredContent.micro_coverage).toMatchObject({
         sodio_mg: 'partial', potasio_mg: 'complete', magnesio_mg: 'unknown',
       });
-      expect(result.structuredContent).toMatchObject({ day, logged: true, totals, possible_duplicate_ids: ['a', 'b'], water: { plain_ml: 600.25, total_ml: 775.25, total_coverage: 'partial' } });
+      expect(result.structuredContent).toMatchObject({ day, logged: true, totals, labels: sectionNames, possible_duplicate_ids: ['a', 'b'], water: { plain_ml: 600.25, total_ml: 775.25, total_coverage: 'partial' } });
     });
     expect(range.mock.calls).toEqual([[0, 999], [1000, 1999]]);
+  });
+
+  it('lists active sections in get_day even when the day is empty', async () => {
+    const day = target.day;
+    const labels = mealLabels();
+    const maybeSingle = async () => ({ data: null });
+    const query = { order: () => query, range: async () => ({ data: [] }) };
+    await from.withImplementation((table) => {
+      if (table === 'meal_labels') return labels;
+      if (table === 'entry_nutrients') return { select: () => ({ eq: () => query }) };
+      if (table === 'prefs') return { select: () => ({ maybeSingle }) };
+      if (table === 'daily_totals') return { select: () => ({ eq: () => ({ maybeSingle }) }) };
+      throw new Error(`Unexpected table: ${table}`);
+    }, async () => {
+      const result = await client.callTool({ name: 'get_day', arguments: { day } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ day, logged: false, labels: sectionNames });
+    });
+    expect(labels.select).toHaveBeenCalledWith('id,name');
+    expect(labels.is).toHaveBeenCalledWith('archived_at', null);
+    expect(labels.order).toHaveBeenCalledWith('sort_order');
   });
 
   it('reports the character counts of the published MCP catalog', async () => {
@@ -282,9 +312,49 @@ describe('nutrition tools over MCP', () => {
       const result = await client.callTool({ name: 'log_entry', arguments: { ...entry, operation_id } });
       expect(result.structuredContent.entries).toEqual([{ ...entry, id: 'entry' }]);
     }
+    expect(from).not.toHaveBeenCalled();
     expect(rpc.mock.calls).toEqual(Array.from({ length: 2 }, () => ['mcp_write', {
       p_tool: 'log_entry', p_id: operation_id, p_payload: entry,
     }]));
+  });
+
+  it('resolves the active section before sending a labeled entry to mcp_write', async () => {
+    const labels = mealLabels();
+    const operation_id = '00000000-0000-4000-8000-000000000001';
+    rpc.mockResolvedValue({ data: [] });
+    await from.withImplementation(() => labels, async () => {
+      const entry = { item: 'QA', grams: 100, operation_id };
+      for (const label of ['Preentreno', 'Pre-entreno']) {
+        const result = await client.callTool({ name: 'log_entry', arguments: { ...entry, label } });
+        expect(result.isError).not.toBe(true);
+      }
+    });
+    expect(from).toHaveBeenCalledWith('meal_labels');
+    expect(labels.is).toHaveBeenCalledWith('archived_at', null);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc.mock.calls[0]).toEqual(rpc.mock.calls[1]);
+    expect(rpc).toHaveBeenCalledWith('mcp_write', {
+      p_tool: 'log_entry', p_id: operation_id, p_payload: { item: 'QA', grams: 100, label: 'Pre-entreno' },
+    });
+  });
+
+  it('rejects an unknown section without a write', async () => {
+    await from.withImplementation(mealLabels, async () => {
+      const result = await client.callTool({ name: 'log_entry', arguments: { item: 'QA', grams: 100, label: 'Merienda' } });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Sección "Merienda" no existe. Usa una de: Desayuno, Pre-entreno, Colación.');
+    });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it.each([null, '', '  '])('logs %j as no section without reading labels', async (label) => {
+    rpc.mockResolvedValue({ data: [] });
+    const result = await client.callTool({ name: 'log_entry', arguments: { item: 'QA', grams: 100, label } });
+    expect(result.isError).not.toBe(true);
+    expect(from).not.toHaveBeenCalled();
+    expect(rpc).toHaveBeenCalledWith('mcp_write', {
+      p_tool: 'log_entry', p_payload: { item: 'QA', grams: 100, label: null },
+    });
   });
 
   it('shows rounded calories but estimates alcohol from the unrounded gap', async () => {
