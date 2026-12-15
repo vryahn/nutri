@@ -1234,7 +1234,7 @@ export function normalizeTo100(f, basis, basisUnit) {
   const result = {
     ...f,
     // A review only covers the original composition per 100 g.
-    reviewed_at: null,
+    ...('reviewed_at' in f && { reviewed_at: null }),
     kcal: scale(f.kcal, 1),
     protein_g: scale(f.protein_g, 2),
     carbs_g: scale(f.carbs_g, 2),
