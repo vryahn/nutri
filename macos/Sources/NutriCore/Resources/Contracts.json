@@ -735,6 +735,7 @@
     "SODIUM_CEILING_MG": 2300
   },
   "strings": {
+    "Posible repetición. Pueden ser porciones distintas.": "Possible duplicate. These may be separate servings.",
     "%n cambios pendientes de sincronizar": "%n changes waiting to sync",
     "Hay cambios que requieren revisión.": "Some changes need review.",
     "Revisar cambios": "Review changes",

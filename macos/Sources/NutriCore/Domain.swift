@@ -377,20 +377,54 @@ public enum Domain {
     }
 
     public static func lastWaterEntry(_ rows: [Record]) -> Record? {
-        let iso = Date.ISO8601FormatStyle()
-        let precise = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
         var last: Record?
         var lastTime = Date.distantPast
         for row in rows {
-            let value = row.text("created_at")
-            let fractional: Date? = try? precise.parse(value)
-            let timestamp: Date = fractional ?? (try? iso.parse(value)) ?? Date.distantPast
+            let timestamp = entryCreationTime(row.text("created_at")) ?? Date.distantPast
             if last == nil || timestamp > lastTime || (timestamp == lastTime && row.text("id") > (last?.text("id") ?? "")) {
                 last = row
                 lastTime = timestamp
             }
         }
         return last
+    }
+
+    private static func entryCreationTime(_ value: String) -> Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+            ?? (try? Date.ISO8601FormatStyle().parse(value))
+    }
+
+    public static func potentialDuplicateEntryIDs(_ entries: [Record], waterID: String) -> Set<String> {
+        struct Portion: Hashable {
+            let day: String
+            let meal: String
+            let food: String
+            let recipe: String
+            let grams: Double
+        }
+
+        var ids: Set<String> = []
+        var byPortion: [Portion: [(id: String, time: Date)]] = [:]
+        for row in entries {
+            let id = row.text("id")
+            let day = row.text("day")
+            let food = row.text("food_id")
+            let recipe = row.text("recipe_id")
+            let timestamp = row.text("created_at")
+            guard !id.isEmpty, !day.isEmpty, !food.isEmpty || !recipe.isEmpty,
+                  case let .number(grams)? = row["grams"], grams.isFinite, grams > 0,
+                  !waterEntry(row, waterID: waterID),
+                  timestamp.range(of: #"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)$"#, options: .regularExpression) != nil,
+                  let time = entryCreationTime(timestamp) else { continue }
+            let key = Portion(day: day, meal: row.text("meal_label_id"), food: food, recipe: recipe, grams: grams)
+            // ponytail: scan the few records of the same portion. Sort by timestamp if a bucket grows large.
+            for other in byPortion[key] ?? [] where other.id != id && abs(time.timeIntervalSince(other.time)) <= 30 * 60 {
+                ids.insert(other.id)
+                ids.insert(id)
+            }
+            byPortion[key, default: []].append((id, time))
+        }
+        return ids
     }
 
     public static func kcalFromMacros(_ food: Record) -> Double {

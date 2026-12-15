@@ -40,6 +40,7 @@ import {
   isWaterEntry,
   isWaterSentinel,
   lastWaterEntry,
+  potentialDuplicateEntryIds,
   microCoverage,
   knownMicros,
   MICROS,
@@ -1258,6 +1259,7 @@ export default function Today({ userId }) {
   const frequentDayEntries = dayEntries;
   const waterEntries = dayEntries.filter((e) => isWaterEntry(e, prefs.water_food_id));
   const foodEntries = dayEntries.filter((e) => !isWaterEntry(e, prefs.water_food_id));
+  const duplicateEntryIds = useMemo(() => potentialDuplicateEntryIds(dayEntries, prefs.water_food_id), [dayEntries, prefs.water_food_id]);
   const deletingDay = pendingOps.some((op) => op.op === 'delete-many' && op.day === date && op.owner === userId);
   const waterMl = waterEntries.reduce((s, e) => s + Number(e.grams), 0); // density 1: grams = ml
 
@@ -1497,6 +1499,7 @@ export default function Today({ userId }) {
                     key={g.id}
                     group={g}
                     isOver={dragOverSection === g.id}
+                    duplicateEntryIds={duplicateEntryIds}
                     dimmed={draggingSection != null && draggingSection !== g.id}
                     editingId={editing?.id}
                     collapsed={collapsed.has(String(g.id))}
@@ -1510,6 +1513,7 @@ export default function Today({ userId }) {
                     key="none"
                     group={g}
                     isOver={dragOverSection === 'none'}
+                    duplicateEntryIds={duplicateEntryIds}
                     dimmed={draggingSection != null}
                     editingId={editing?.id}
                     collapsed={collapsed.has('none')}
@@ -1523,7 +1527,7 @@ export default function Today({ userId }) {
             <DragOverlay>
               {activeEntry && (
                 <div className="rounded-2xl bg-surface border border-border p-3 flex justify-between items-center gap-3 shadow-lg scale-[1.02]">
-                  <CardBody entry={activeEntry} />
+                  <CardBody entry={activeEntry} possibleDuplicate={duplicateEntryIds.has(activeEntry.id)} />
                 </div>
               )}
             </DragOverlay>
@@ -1772,7 +1776,7 @@ function SectionBar({ name, items, isOver, collapsed, onToggle, onAdd, dragProps
 // (cards from other sections). While dragging it "lifts" like a slab: the outer node only
 // translates (dnd-kit overrides its transition, so scale/rotate there would jump); the inner
 // one animates scale, tilt, accent halo and shadow. The other sections are dimmed (`dimmed`).
-function SortableSection({ group: g, isOver, dimmed, editingId, collapsed, onToggle, onAdd, onEditEntry, onDeleteEntry }) {
+function SortableSection({ group: g, isOver, dimmed, editingId, duplicateEntryIds, collapsed, onToggle, onAdd, onEditEntry, onDeleteEntry }) {
   const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: `section-${g.id}`,
     data: { type: 'section', labelId: g.id },
@@ -1811,7 +1815,7 @@ function SortableSection({ group: g, isOver, dimmed, editingId, collapsed, onTog
         {!collapsed && (
           <SortableContext items={g.items.map((e) => `card-${e.id}`)} strategy={verticalListSortingStrategy}>
             {g.items.map((e) => (
-              <SwipeCard key={e.id} entry={e} labelId={g.id} editing={e.id === editingId} onEdit={() => onEditEntry(e)} onDelete={() => onDeleteEntry(e)} />
+              <SwipeCard key={e.id} entry={e} labelId={g.id} editing={e.id === editingId} possibleDuplicate={duplicateEntryIds.has(e.id)} onEdit={() => onEditEntry(e)} onDelete={() => onDeleteEntry(e)} />
             ))}
           </SortableContext>
         )}
@@ -1821,7 +1825,7 @@ function SortableSection({ group: g, isOver, dimmed, editingId, collapsed, onTog
 }
 
 // "Sin etiqueta": the section is not reorderable, but its cards are; droppable for cross-section moves.
-function DropOnlySection({ group: g, isOver, dimmed, editingId, collapsed, onToggle, onEditEntry, onDeleteEntry }) {
+function DropOnlySection({ group: g, isOver, dimmed, editingId, duplicateEntryIds, collapsed, onToggle, onEditEntry, onDeleteEntry }) {
   const { setNodeRef } = useDroppable({ id: 'section-none', data: { type: 'section', labelId: null } });
   return (
     <div
@@ -1833,7 +1837,7 @@ function DropOnlySection({ group: g, isOver, dimmed, editingId, collapsed, onTog
       {!collapsed && (
         <SortableContext items={g.items.map((e) => `card-${e.id}`)} strategy={verticalListSortingStrategy}>
           {g.items.map((e) => (
-            <SwipeCard key={e.id} entry={e} labelId={g.id} editing={e.id === editingId} onEdit={() => onEditEntry(e)} onDelete={() => onDeleteEntry(e)} />
+            <SwipeCard key={e.id} entry={e} labelId={g.id} editing={e.id === editingId} possibleDuplicate={duplicateEntryIds.has(e.id)} onEdit={() => onEditEntry(e)} onDelete={() => onDeleteEntry(e)} />
           ))}
         </SortableContext>
       )}
@@ -1847,7 +1851,7 @@ function DropOnlySection({ group: g, isOver, dimmed, editingId, collapsed, onTog
 // dnd-kit's tolerance so both gestures "auto-cancel" each other consistently.
 // On lg+ with a pointer (hover/focus-within), ✎/✕ icons appear on the right — a separate
 // layer (not inside the swipe's <button>: nesting <button> breaks the HTML).
-function SwipeCard({ entry: e, labelId, editing, onEdit, onDelete }) {
+function SwipeCard({ entry: e, labelId, editing, possibleDuplicate, onEdit, onDelete }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: `card-${e.id}`,
     data: { type: 'card', entryId: e.id, labelId },
@@ -1867,7 +1871,7 @@ function SwipeCard({ entry: e, labelId, editing, onEdit, onDelete }) {
         dragAttributes={attributes}
         className={`${editing ? 'bg-surface-2' : 'bg-surface'} border border-border p-3 flex justify-between items-center gap-3 ${isDragging ? 'opacity-30' : ''}`}
       >
-        <CardBody entry={e} />
+        <CardBody entry={e} possibleDuplicate={possibleDuplicate} />
       </SwipeToDelete>
       <div className="hidden lg:group-hover:flex lg:group-focus-within:flex absolute right-3 top-1/2 -translate-y-1/2 gap-1 bg-surface rounded-lg">
         <button
@@ -1898,7 +1902,7 @@ function SwipeCard({ entry: e, labelId, editing, onEdit, onDelete }) {
 }
 
 // Inner content of a card, shared between SwipeCard and the DragOverlay ghost.
-function CardBody({ entry: e }) {
+function CardBody({ entry: e, possibleDuplicate }) {
   const minerals = [
     { key: 'sodio_mg', symbol: 'Na', name: 'Sodio', threshold: SODIUM_HIGH_MG, warning: 'Alto en sodio', tone: 'bg-[color-mix(in_srgb,var(--danger)_6%,var(--surface))] text-danger' },
     { key: 'potasio_mg', symbol: 'K', name: 'Potasio', threshold: POTASSIUM_HIGH_MG, warning: 'Alto en potasio', tone: 'bg-[color-mix(in_srgb,var(--warn)_6%,var(--surface))] text-warn' },
@@ -1930,6 +1934,9 @@ function CardBody({ entry: e }) {
             );
           })}
         </div>
+        {possibleDuplicate && (
+          <p className="mt-1 text-xs text-text-2">{t('Posible repetición. Pueden ser porciones distintas.')}</p>
+        )}
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
         {e._pending && <CloudOff size={14} className="text-text-3 shrink-0" aria-label={t('Pendiente de sincronizar')} />}

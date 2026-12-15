@@ -1188,18 +1188,43 @@ export function waterSummary(entries, dailyTotals, waterFoodId) {
 }
 
 export function lastWaterEntry(rows) {
-  const time = (row) => {
-    const raw = row.created_at ?? '';
-    const millis = Date.parse(raw);
-    const fraction = raw.match(/\.(\d{4,})(?=Z|[+-])/i)?.[1];
-    return Number.isFinite(millis) ? millis + Number(`0.${fraction?.slice(3) ?? '0'}`) : -Infinity;
-  };
   return rows.reduce((latest, row) => {
     if (!latest) return row;
-    const current = time(row);
-    const previous = time(latest);
+    const current = entryCreationTime(row.created_at) ?? -Infinity;
+    const previous = entryCreationTime(latest.created_at) ?? -Infinity;
     return current > previous || (current === previous && row.id > latest.id) ? row : latest;
   }, null);
+}
+
+function entryCreationTime(raw) {
+  if (typeof raw !== 'string') return null;
+  const millis = Date.parse(raw);
+  const fraction = raw.match(/\.(\d{4,})(?=Z|[+-])/i)?.[1];
+  return Number.isFinite(millis) ? millis + Number(`0.${fraction?.slice(3) ?? '0'}`) : null;
+}
+
+export function potentialDuplicateEntryIds(entries, waterFoodId) {
+  const ids = new Set();
+  const byPortion = new Map();
+  for (const row of entries) {
+    const { id, day, food_id, recipe_id, grams, meal_label_id, created_at } = row;
+    if (!id || !day || (!food_id && !recipe_id) || !Number.isFinite(grams) || grams <= 0 || isWaterEntry(row, waterFoodId)) continue;
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)$/.test(created_at ?? '')) continue;
+    const time = entryCreationTime(created_at);
+    if (time == null) continue;
+    const key = JSON.stringify([day, meal_label_id || null, food_id || null, recipe_id || null, grams]);
+    const earlier = byPortion.get(key) ?? [];
+    // ponytail: scan the few records of the same portion. Sort by timestamp if a bucket grows large.
+    for (const other of earlier) {
+      if (other.id !== id && Math.abs(time - other.time) <= 30 * 60 * 1000) {
+        ids.add(other.id);
+        ids.add(id);
+      }
+    }
+    earlier.push({ id, time });
+    byPortion.set(key, earlier);
+  }
+  return ids;
 }
 
 export function round(n, decimals) {

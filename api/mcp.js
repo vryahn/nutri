@@ -7,7 +7,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createClient } from '@supabase/supabase-js';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { BODY_METRICS, MICROS, groupRecipeIngredients, resolveTarget, waterSummary } from '../src/lib/domain.js';
+import { BODY_METRICS, MICROS, groupRecipeIngredients, potentialDuplicateEntryIds, resolveTarget, waterSummary } from '../src/lib/domain.js';
 import {
   ATWATER_FORMULA,
   BOUND_KEYS,
@@ -179,7 +179,7 @@ async function readDayEntries(supabase, day) {
   const pageSize = 1000;
   while (true) {
     const { data, error } = await supabase.from('entry_nutrients')
-      .select('id,day,item,meal,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,created_at')
+      .select('id,day,item,meal,meal_label_id,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,created_at')
       .eq('day', day).order('created_at').order('id').range(entries.length, entries.length + pageSize - 1);
     if (error) throw new Error(error.message);
     entries.push(...data);
@@ -201,7 +201,9 @@ async function getDay(supabase, { day, time_zone }) {
   if (!totals && !entries.length) {
     return { day: d, logged: false, water, message: `Sin registros para ${d}.` };
   }
-  return { day: d, logged: true, totals: totals || null, entries, water };
+  const possible = potentialDuplicateEntryIds(entries, prefs?.water_food_id);
+  return { day: d, logged: true, totals: totals || null, entries, water,
+    possible_duplicate_ids: [...possible] };
 }
 
 async function getTargets(supabase, { day, time_zone }) {
@@ -410,7 +412,7 @@ export function buildServer(supabase, uid) {
     {
       title: 'Ver registros del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
-      description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). null indica ausencia de valor. Default hoy.',
+      description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). null indica ausencia de valor. possible_duplicate_ids son posibles repeticiones, pueden ser porciones distintas.',
       inputSchema: localDate,
     },
     async (input) => {

@@ -10,8 +10,39 @@ import {
   autoAgg, resolveAgg, reduceBucket, bucketRows, mergeFoodResults, normalizeTo100, recipeWeightFromEstimate,
   cleanBounds, classifyBounds, classifyNutrient, impliedBounds, effectiveBound, draftToRows,
   entryNutrients, isWaterEntry, isWaterSentinel, waterSummary, lastWaterEntry, knownMicros, microCoverage, microCoverageForEntries,
+  potentialDuplicateEntryIds,
   addDaysISO, cleanRules, evalRules, DEFICIT_RATE_CAP,
 } from './domain.js';
+
+describe('potential duplicate journal entries', () => {
+  const row = { id: 'original', food_id: 'oats', day: '2026-12-14', meal_label_id: 'breakfast', grams: 120,
+    created_at: '2026-12-14T11:00:00Z' };
+
+  it('marks both IDs at the inclusive 30-minute boundary and handles offsets', () => {
+    const second = { ...row, id: 'second', created_at: '2026-12-14T06:30:00-05:00' };
+    expect(potentialDuplicateEntryIds([second, row])).toEqual(new Set(['original', 'second']));
+    expect(potentialDuplicateEntryIds([row, { ...second, created_at: '2026-12-14T11:30:00.000001+00:00' }]).size).toBe(0);
+  });
+
+  it('matches recipes, including entries without labels, and checks every part of the identity', () => {
+    const recipe = { ...row, food_id: null, recipe_id: row.food_id, meal_label_id: null };
+    expect(potentialDuplicateEntryIds([recipe, { ...recipe, id: 'second' }])).toEqual(new Set(['original', 'second']));
+    for (const other of [row, { ...row, id: '' }, { ...recipe, id: 'other' }, { ...row, id: 'other', food_id: 'rice' },
+      { ...row, id: 'other', day: '2026-12-15' }, { ...row, id: 'other', meal_label_id: 'archived-label' },
+      { ...row, id: 'other', grams: 120.01 }]) {
+      expect(potentialDuplicateEntryIds([row, other]).size).toBe(0);
+    }
+  });
+
+  it('skips unknown weight or time and skips plain water', () => {
+    for (const portion of [{ ...row, grams: null }, { ...row, grams: 0 }, { ...row, created_at: null },
+      { ...row, created_at: row.day }, { ...row, created_at: '2026-12-14T11:00:00' },
+      { ...row, created_at: '2026-12-14T11:00:00Zjunk' }, { ...row, food_id: 'configured-water' },
+      { ...row, food_id: 'historical-water', kcal: 0, micros: { agua_ml: row.grams } }]) {
+      expect(potentialDuplicateEntryIds([portion, { ...portion, id: 'other' }], 'configured-water').size).toBe(0);
+    }
+  });
+});
 
 describe('journal water entries', () => {
   it('separates plain water by ID or nutrition from observed water in meals', () => {

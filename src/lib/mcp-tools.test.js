@@ -77,6 +77,9 @@ describe('nutrition tools over MCP', () => {
     const preferred = { day, food_id: 'preferred', grams: 250, kcal: 0, micros: { agua_ml: 250, sodio_mg: 5 } };
     const legacy = { day, food_id: 'legacy', grams: 350.25, kcal: 0, micros: { agua_ml: 350.25 } };
     const rows = [...Array.from({ length: 998 }, () => ({ day, food_id: 'dry', micros: {} })), recipe, preferred, legacy];
+    const portion = { day, grams: 50, food_id: 'cereal', meal_label_id: 'lunch', kcal: 75 };
+    rows[0] = { ...portion, id: 'a', created_at: day + 'T12:00:00Z' };
+    rows.push({ ...portion, id: 'b', created_at: day + 'T12:22:00Z' });
     const totals = { day, micros: { agua_ml: 775.25 }, micros_complete: {} };
     const range = vi.fn(async (start, end) => ({ data: rows.slice(start, end + 1) }));
     const query = { order: () => query, range };
@@ -88,7 +91,7 @@ describe('nutrition tools over MCP', () => {
     }, async () => {
       const result = await client.callTool({ name: 'get_day', arguments: { day } });
       expect(result.isError).not.toBe(true);
-      expect(result.structuredContent).toMatchObject({ day, logged: true, totals, water: { plain_ml: 600.25, total_ml: 775.25, total_coverage: 'partial' } });
+      expect(result.structuredContent).toMatchObject({ day, logged: true, totals, possible_duplicate_ids: ['a', 'b'], water: { plain_ml: 600.25, total_ml: 775.25, total_coverage: 'partial' } });
     });
     expect(range.mock.calls).toEqual([[0, 999], [1000, 1999]]);
   });

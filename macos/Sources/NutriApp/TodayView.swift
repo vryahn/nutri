@@ -387,6 +387,7 @@ struct TodayView: View {
     }
 
     private var journal: some View {
+        let duplicateEntryIDs = Domain.potentialDuplicateEntryIDs(rows, waterID: waterID)
         let spacing: CGFloat = nutriPhoneLayout ? 9 : 16
         let bottomPadding: CGFloat = nutriPhoneLayout ? 12 : desktop ? 80 : 88
         let hasUntagged = !entries(in: "").isEmpty
@@ -449,9 +450,11 @@ struct TodayView: View {
                             Text(store.tr("Sin registros este día")).foregroundStyle(palette.text2)
                                 .frame(maxWidth: .infinity).padding(.vertical, 24)
                         }
-                        ForEach(labels.map { ($0.text("id"), $0) }, id: \.0) { id, label in section(label).id(id) }
+                        ForEach(labels.map { ($0.text("id"), $0) }, id: \.0) { id, label in
+                            section(label, duplicateEntryIDs: duplicateEntryIDs).id(id)
+                        }
                         if includesUntagged {
-                            section(nil)
+                            section(nil, duplicateEntryIDs: duplicateEntryIDs)
                                 .opacity(hidesUntagged ? 0 : 1)
                                 .accessibilityHidden(hidesUntagged)
                                 .allowsHitTesting(!hidesUntagged)
@@ -840,7 +843,7 @@ struct TodayView: View {
         }.sorted(by: Self.rowOrder)
     }
 
-    private func section(_ label: Record?) -> some View {
+    private func section(_ label: Record?, duplicateEntryIDs: Set<String>) -> some View {
         let id = label?.text("id") ?? ""
         let name = label?.text("name") ?? store.tr("Sin etiqueta")
         let entries = entries(in: id)
@@ -907,12 +910,14 @@ struct TodayView: View {
                 return move(payload, label: id, over: nil)
             }, isTargeted: { sectionHover = $0 ? key : nil })
             if !hidden {
-                ForEach(entries.map { ($0.text("id"), $0) }, id: \.0) { _, row in entryCard(row, label: id) }
+                ForEach(entries.map { ($0.text("id"), $0) }, id: \.0) { entryID, row in
+                    entryCard(row, label: id, possibleDuplicate: duplicateEntryIDs.contains(entryID))
+                }
             }
         }
     }
 
-    private func entryCard(_ row: Record, label: String) -> some View {
+    private func entryCard(_ row: Record, label: String, possibleDuplicate: Bool) -> some View {
         let id = row.text("id")
         let selected = editingInline && editor?.id.contains(id) == true
         #if os(macOS)
@@ -947,6 +952,11 @@ struct TodayView: View {
                             }
                         }
                         .font(.nutriMono(12))
+                        if possibleDuplicate {
+                            Text(store.tr("Posible repetición. Pueden ser porciones distintas."))
+                                .font(.nutriSans(12)).foregroundStyle(palette.text2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     Spacer(minLength: 0)
                     if row["_pending"]?.bool == true {
@@ -3814,11 +3824,36 @@ func checkJournalFidelity() throws {
         ["id": .string(id), "day": .string(Day.key(Day.add(date, -age))), "food_id": food.map(JSONValue.string) ?? .null,
          "recipe_id": recipe.map(JSONValue.string) ?? .null, "grams": .number(grams), "meal_label_id": .string(label)]
     }
+    func stamped(_ row: Record, _ time: String) -> Record {
+        row.merging(["created_at": .string(time)]) { _, new in new }
+    }
+    let start = "2026-11-16T11:00:00Z"
+    let first = stamped(entry("first", age: 0, food: "oats", grams: 120), start)
+    let second = stamped(entry("second", age: 0, food: "oats", grams: 120), "2026-11-16T06:30:00-05:00")
+    try check(Domain.potentialDuplicateEntryIDs([second, first], waterID: "") == ["first", "second"], "duplicate warning within 30 minutes including time-zone offset")
+    let recipe = stamped(entry("recipe", age: 0, recipe: "oats", grams: 120, label: ""), start)
+    let secondRecipe = recipe.merging(["id": .string("second-recipe")]) { _, new in new }
+    try check(Domain.potentialDuplicateEntryIDs([recipe, secondRecipe], waterID: "") == ["recipe", "second-recipe"],
+              "duplicate warning for untagged recipe")
+    for other in [first, stamped(second, "2026-11-16T11:30:00.000001+00:00"),
+                  stamped(second, "2026-11-16"), stamped(second, "2026-11-16T11:00:00"), stamped(second, start + "junk"),
+                  entry("untimed", age: 0, food: "oats", grams: 120),
+                  stamped(entry("other-day", age: 1, food: "oats", grams: 120), start),
+                  stamped(entry("other-label", age: 0, food: "oats", grams: 120, label: "archived-label"), start),
+                  stamped(entry("other-kind", age: 0, recipe: "oats", grams: 120), start),
+                  stamped(entry("other-amount", age: 0, food: "oats", grams: 120.01), start),
+                  second.merging(["grams": .null]) { _, new in new }] {
+        try check(Domain.potentialDuplicateEntryIDs([first, other], waterID: "").isEmpty, "duplicate warning checks identity, time and weight")
+    }
+    try check(Domain.potentialDuplicateEntryIDs([first, second], waterID: "oats").isEmpty, "configured water has no duplicate warning")
     let waterMeta: Record = ["kcal": .number(0), "micros": .object(["agua_ml": .number(100)])]
     let oldWaterMeta: Record = ["kcal": .number(0),
                                 "micros": .object(["agua_ml": .number(100), "sodio_mg": .number(0), "potasio_mg": .number(0)])]
     let water = entry("water", age: 1, food: "water", grams: 1000, label: "")
         .merging(Domain.scaled(oldWaterMeta, grams: 1000)) { _, new in new }
+    let otherWater = water.merging(["id": .string("second-water")]) { _, new in new }
+    try check(Domain.potentialDuplicateEntryIDs([stamped(water, start), stamped(otherWater, start)], waterID: "").isEmpty,
+              "legacy water has no duplicate warning")
     let queuedWater = entry("queued-water", age: 0, food: "new-water", grams: 250)
         .merging(Domain.scaled(waterMeta, grams: 250)) { _, new in new }
         .merging(["_pending": .bool(true)]) { _, new in new }

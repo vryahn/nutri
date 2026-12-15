@@ -6,6 +6,7 @@ import { subscribeBands, getActiveBands, setActiveBands } from './domain.js';
 // Spanish (it never breaks, never renders "undefined"). Interpolation: the key
 // carries the literal %n / %s marker and the caller performs .replace() after t().
 const EN = {
+  'Posible repetición. Pueden ser porciones distintas.': 'Possible duplicate. These may be separate servings.',
   "%n cambios pendientes de sincronizar": "%n changes waiting to sync",
   "Hay cambios que requieren revisión.": "Some changes need review.",
   "Revisar cambios": "Review changes",
