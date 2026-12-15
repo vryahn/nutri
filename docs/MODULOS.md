@@ -104,3 +104,9 @@ Las medidas aceptan cero y valores positivos. Si el borrador contiene un valor i
 ## Alcance de las comprobaciones
 
 Usa datos sintéticos para probar fórmulas, importaciones, estados y gestos. Los escenarios de este manual se pueden repetir en la demo o con fixtures. La paridad de Mac registra pruebas de dominio, renders y escrituras autenticadas con una cuenta designada, además de flujos que aún requieren interacción directa. La suite de iPhone ejercita gestos con datos locales. La captura de cámara, los permisos y las condiciones de red del teléfono se verifican en el dispositivo físico. Para comprobar un proveedor de IA real hace falta una cuenta admitida por el proxy. [Matriz macOS](../macos/PARITY.md) · [Pruebas nativas](../macos/Tests/NutriChecks/NutriChecks.swift) · [Alcance iPhone](../ios/README.md)
+
+### Aislamiento de referencias
+
+La [migración 034](../supabase/migrations/034_owner_references.sql) limita las altas y ediciones de ingestas e ingredientes a alimentos propios o del catálogo base. Receta y etiqueta de comida deben pertenecer a la cuenta. La lectura y los borrados mantienen sus políticas anteriores. Las reglas aplican a los tres clientes y a MCP.
+
+En PostgreSQL desechable, ejecutar [referencias entre cuentas](../supabase/tests/034_owner_references_rollback.sql) y [aislamiento de metadatos de fotos](../supabase/tests/storage_isolation_rollback.sql) con el esquema y las políticas instalados. La prueba de fotos usa una tabla local de prueba. Para comprobar los bytes del objeto privado se usa la cuenta de QA y la prueba de escritura y limpieza de NutriChecks. El [control de dos identidades](../supabase/tests/owner_isolation_rollback.sql) revierte todas sus filas.
