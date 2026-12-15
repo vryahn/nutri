@@ -44,6 +44,28 @@ describe('nutrition tools over MCP', () => {
 
   afterAll(() => vi.unstubAllEnvs());
 
+  it('separates plain water from the observed total in get_day across entry pages', async () => {
+    const day = target.day;
+    const recipe = { day, recipe_id: 'soup', grams: 175, kcal: 0, micros: { agua_ml: 175 } };
+    const preferred = { day, food_id: 'preferred', grams: 250, kcal: 0, micros: { agua_ml: 250, sodio_mg: 5 } };
+    const legacy = { day, food_id: 'legacy', grams: 350.25, kcal: 0, micros: { agua_ml: 350.25 } };
+    const rows = [...Array.from({ length: 998 }, () => ({ day, food_id: 'dry', micros: {} })), recipe, preferred, legacy];
+    const totals = { day, micros: { agua_ml: 775.25 }, micros_complete: {} };
+    const range = vi.fn(async (start, end) => ({ data: rows.slice(start, end + 1) }));
+    const query = { order: () => query, range };
+    await from.withImplementation((table) => {
+      if (table === 'entry_nutrients') return { select: () => ({ eq: () => query }) };
+      if (table === 'prefs') return { select: () => ({ maybeSingle: async () => ({ data: { water_food_id: 'preferred' } }) }) };
+      if (table === 'daily_totals') return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: totals }) }) }) };
+      throw new Error(`Unexpected table: ${table}`);
+    }, async () => {
+      const result = await client.callTool({ name: 'get_day', arguments: { day } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ day, logged: true, totals, water: { plain_ml: 600.25, total_ml: 775.25, total_coverage: 'partial' } });
+    });
+    expect(range.mock.calls).toEqual([[0, 999], [1000, 1999]]);
+  });
+
   it('reports the character counts of the published MCP catalog', async () => {
     const response = await client.listTools();
     const names = ['create_food', 'update_food', 'set_target_bounds', 'log_measurement'];
@@ -131,12 +153,21 @@ describe('nutrition tools over MCP', () => {
     });
   });
 
-  it('publishes all bound keys', async () => {
+  it('publishes all bound keys and the operational sodium floor', async () => {
     const { tools } = await client.listTools();
-    const { bounds } = tools.find(({ name }) => name === 'set_target_bounds').inputSchema.properties;
+    const tool = tools.find(({ name }) => name === 'set_target_bounds');
+    const { bounds } = tool.inputSchema.properties;
+    expect(tool.description).toContain('El piso operativo de sodio en Nutri es de 1,500 mg.');
     expect(bounds.propertyNames.enum).toEqual([...BOUND_KEYS]);
     expect(bounds.propertyNames.enum).toEqual(expect.arrayContaining(['kcal', 'protein_g', 'sodio_mg']));
     expect(bounds).not.toHaveProperty('properties');
+  });
+
+  it('distinguishes recorded measurements from derived FFMI', async () => {
+    const { tools } = await client.listTools();
+    const { description } = tools.find(({ name }) => name === 'get_measurements');
+    expect(description).toContain('FFMI sin normalizar con el peso y la grasa de Medidas y la altura del Perfil');
+    expect(description).toContain('Anthropometry registra el FFMI normalizado de la BIA');
   });
 
   it('reports all valid bound keys before reading or writing targets', async () => {

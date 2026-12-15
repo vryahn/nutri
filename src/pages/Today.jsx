@@ -235,7 +235,7 @@ function deltaText(mode, delta, base, decimals) {
 
 // Pending items (chips of the mini layout and of the fixed mini-summary). base = the
 // target (or the sodium floor) against which the % is computed in 'pct' mode. Sodium
-// below the medical floor is ALWAYS included, even if the user removed it from their
+// below the operational floor is ALWAYS included, even if the user removed it from their
 // items — safety rule, not configurable.
 function pendingFor(items, totals, target, hasFood) {
   const sodium = Number(totals.sodio_mg || 0);

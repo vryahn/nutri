@@ -81,7 +81,7 @@ const EN = {
   'Faltan valores de este nutriente en algunos alimentos; la suma observada no prueba cumplimiento.': 'Some foods lack a value for this nutrient; the observed sum does not prove adherence.',
   'En %a de %b días faltan valores de este nutriente en uno o más alimentos.': 'On %a of %b days, one or more foods lack a value for this nutrient.',
   '⚠ Parcial: faltan valores de algunos alimentos; la suma observada no prueba cumplimiento.': '⚠ Partial: some foods lack values; the observed sum does not prove adherence.',
-  'Sodio observado bajo el piso; faltan datos.': 'Observed sodium is below the floor; some data is missing.',
+  'Sodio observado bajo el piso operativo; faltan datos.': 'Observed sodium is below the operational floor; some data is missing.',
   'Agua simple registrada': 'Logged plain water',
   'Sin micros con cobertura completa en este periodo.': 'No micronutrients have complete coverage in this period.',
   'Agua simple sin configurar': 'Plain water not configured',
@@ -557,7 +557,7 @@ const EN = {
   'Proteína semanal vs piso': 'Weekly protein vs floor',
   Piso: 'Floor',
   'Sodio diario vs piso': 'Daily sodium vs floor',
-  'Sodio diario vs piso y techo': 'Daily sodium vs floor and ceiling',
+  'Sodio diario vs piso operativo y techo': 'Daily sodium vs operational floor and ceiling',
   'Top alimentos': 'Top foods',
   'Nutriente': 'Nutrient',
   'En %a de %b días no registraste este nutriente. El 0 puede significar \'no lo anotaste\', no \'no lo comiste\'.':
@@ -917,7 +917,8 @@ const EN = {
   'Carbs · Grasa': 'Carbs · Fat',
   'Límites (grasa sat., azúcar añadido…)': 'Limits (sat. fat, added sugar…)',
   'Holgura sobre el techo antes del aviso': 'Slack above the ceiling before warning',
-  'Piso médico fijo, no configurable.': 'Fixed medical floor, not configurable.',
+  'Piso operativo de sodio: %s mg.': 'Operational sodium floor: %s mg.',
+  'Piso operativo fijo de Nutri.': 'Fixed operational floor in Nutri.',
   'Secciones de comida': 'Meal sections',
 
   // CustomChart.jsx ("Mis gráficas") — previously missing entirely
@@ -982,8 +983,11 @@ const EN = {
   grasa: 'fat',
   y: 'and',
   'Se calculan con tu peso del día y tu última %s registrada.': 'Calculated from your weight that day and your last recorded %s.',
-  'IMC y FFMI requieren tu altura — regístrala en tu Perfil (menú de usuario).':
-    'BMI and FFMI require your height — set it in your Profile (user menu).',
+  'FFMI sin normalizar': 'Unnormalized FFMI',
+  'peso × (1 − grasa% / 100) / altura². Peso y grasa de Medidas, altura del Perfil en m. Anthropometry registra el FFMI normalizado de la BIA.':
+    'Weight × (1 − body fat % / 100) / height². Weight and body fat are from Measurements, height in m is from Profile. Anthropometry records the normalized FFMI from the BIA.',
+  'IMC y FFMI sin normalizar requieren la altura del Perfil (menú de usuario).':
+    'BMI and unnormalized FFMI require your height from Profile (user menu).',
 
   // Today.jsx
   'Ver resumen del día': 'View day summary',
@@ -1105,7 +1109,7 @@ const EN = {
   'Agua (ml)': 'Water (ml)',
   'Potasio (mg)': 'Potassium (mg)',
   'Magnesio (mg)': 'Magnesium (mg)',
-  'Sodio: piso médico %f mg y techo %c mg, fijos en la app.': 'Sodium: medical floor %f mg and ceiling %c mg, fixed in the app.',
+  'Sodio: piso operativo %f mg y techo %c mg, fijos en la app.': 'Sodium: operational floor %f mg and ceiling %c mg, fixed in the app.',
   'Máximos a no rebasar. Opcionales: déjalos vacíos si no los usas.': 'Maximums not to exceed. Optional: leave them empty if unused.',
   'Grasa sat. (g)': 'Sat. fat (g)',
   'Az. añadido (g)': 'Added sugar (g)',

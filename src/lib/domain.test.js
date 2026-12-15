@@ -9,11 +9,28 @@ import {
   DASH_VARS_BY_KEY, axisUnits, buildDashSeries, dashVarTarget,
   autoAgg, resolveAgg, reduceBucket, bucketRows, mergeFoodResults, normalizeTo100, recipeWeightFromEstimate,
   cleanBounds, classifyBounds, classifyNutrient, impliedBounds, effectiveBound, draftToRows,
-  entryNutrients, isWaterEntry, isWaterSentinel, lastWaterEntry, knownMicros, microCoverage, microCoverageForEntries,
+  entryNutrients, isWaterEntry, isWaterSentinel, waterSummary, lastWaterEntry, knownMicros, microCoverage, microCoverageForEntries,
   addDaysISO, cleanRules, evalRules, DEFICIT_RATE_CAP,
 } from './domain.js';
 
 describe('journal water entries', () => {
+  it('separates plain water by ID or nutrition from observed water in meals', () => {
+    const first = '2026-01-01';
+    const second = '2026-01-02';
+    const entries = [
+      { day: first, food_id: 'preferred', grams: 250.5, kcal: null },
+      { day: second, food_id: 'legacy', grams: 350, kcal: 0, micros: { agua_ml: 350, calcio_mg: 0 } },
+      { day: second, recipe_id: 'soup', grams: 175, kcal: 0, micros: { agua_ml: 175 } },
+      { day: second, food_id: 'drink', grams: 75, kcal: 0, carbs_g: 0.01, micros: { agua_ml: 75 } },
+    ];
+    const totals = [{ day: first, micros: {} }, { day: second, micros: { agua_ml: 600 }, micros_complete: { agua_ml: true } }];
+    expect(waterSummary(entries, totals, 'preferred')).toEqual({ plainMl: 600.5, plainDays: 2, totalMl: 600, totalCoverage: 'partial' });
+    expect(waterSummary(entries, totals, null)).toMatchObject({ plainMl: 350, plainDays: 1 });
+    expect(waterSummary([], [totals[0]], null)).toEqual({ plainMl: null, plainDays: 0, totalMl: null, totalCoverage: 'unknown' });
+    expect(waterSummary([], [{ micros: { agua_ml: 0 }, micros_complete: { agua_ml: true } }], null))
+      .toMatchObject({ totalMl: 0, totalCoverage: 'complete' });
+  });
+
   it('removes the latest take even when the order of diary rows changes after reload', () => {
     const registered = { id: 'c', grams: 175, created_at: '2026-12-05T17:00:00.003Z', sort_order: 0 };
     const prior = { id: 'b', grams: 250, created_at: '2026-12-05T17:00:00.002999+00:00', sort_order: 0 };
@@ -695,7 +712,7 @@ describe('bounds explícitos (targets.bounds)', () => {
     expect(classifyNutrient('kcal', 2000, 2000, { goal: 'deficit' })).toBe('ok');
     expect(classifyNutrient('calcio_mg', 900, 1000)).toBe('warn'); // meta
     expect(classifyNutrient('calcio_mg', 900, null)).toBeNull();
-    // sodium: medical floor is not relaxable, ceiling is
+    // sodium: operational floor is not relaxable, ceiling is
     expect(classifyNutrient('sodio_mg', 1400, null, { bounds: { min: 1000, max: 3000 } })).toBe('danger');
     expect(effectiveBound('sodio_mg', null, null, { min: 1600, max: 1800 })).toEqual({ min: 1600, max: 1800 });
     expect(classifyNutrient('sodio_mg', 1550, null, { bounds: { min: 1600, max: 1800 } })).toBe('warn');
@@ -954,7 +971,7 @@ describe('sodium period coverage', () => {
     expect(sodiumPeriodAssessment(value, coverage)).toMatchObject({ status, limit });
   });
 
-  it('keeps the medical floor and uses stricter configured bounds', () => {
+  it('keeps the operational floor and uses stricter configured bounds', () => {
     expect(sodiumPeriodAssessment(1499, 'complete', { min: 1000 })).toMatchObject({ limit: 'low', threshold: 1500 });
     expect(sodiumPeriodAssessment(1550, 'complete', { min: 1600 })).toMatchObject({ limit: 'low', threshold: 1600 });
     expect(sodiumPeriodAssessment(2050, 'partial', { max: 2000 })).toMatchObject({ limit: 'high', threshold: 2000 });

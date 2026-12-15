@@ -39,6 +39,7 @@ import {
   microGroups,
   microCoverage,
   isWaterEntry,
+  waterSummary,
   todayISO,
   addDaysISO,
   weekdayOf,
@@ -711,13 +712,13 @@ function downloadCSV(lines, filename) {
   URL.revokeObjectURL(url);
 }
 
-async function readRangeEntries(columns, start, end) {
+async function readRangeRows(table, columns, start, end) {
   const rows = [];
   const pageSize = 1000;
   while (true) {
-    const { data, error } = await supabase.from('entry_nutrients')
-      .select(columns).gte('day', start).lte('day', end).order('day').order('id')
-      .range(rows.length, rows.length + pageSize - 1);
+    const query = supabase.from(table).select(columns).gte('day', start).lte('day', end).order('day');
+    if (table === 'entry_nutrients') query.order('id');
+    const { data, error } = await query.range(rows.length, rows.length + pageSize - 1);
     if (error) throw error;
     rows.push(...data);
     if (data.length < pageSize) return rows;
@@ -1020,12 +1021,13 @@ export default function Dashboard({ userId }) {
     const historyEnd = addDaysISO(todayISO(), -1); // today, only half-elapsed, does not enter the completeness median
     const historyStart = addDaysISO(historyEnd, -89);
     const results = await Promise.all([
-      supabase.from('daily_totals').select('*').gte('day', start).lte('day', end),
+      readRangeRows('daily_totals', '*', start, end).then((data) => ({ data }), (error) => ({ error })),
       supabase.from('daily_totals').select('*').gte('day', prevStart).lte('day', prevEnd),
       supabase.from('daily_totals').select('day,kcal').gte('day', historyStart).lte('day', historyEnd),
       supabase.from('targets').select('*'),
       supabase.from('prefs').select('data').maybeSingle(),
-      supabase.from('entry_nutrients').select('day,meal,food_id,recipe_id,item,grams,kcal,protein_g,micros').gte('day', start).lte('day', end),
+      readRangeRows('entry_nutrients', 'day,meal,food_id,recipe_id,item,grams,kcal,protein_g,carbs_g,fat_g,micros', start, end)
+        .then((data) => ({ data }), (error) => ({ error })),
       supabase.from('body_metrics').select('day,metrics').gte('day', start).lte('day', end),
     ]);
     if (results.some((r) => r.error)) {
@@ -1063,7 +1065,7 @@ export default function Dashboard({ userId }) {
       const [{ data: dt, error }, items] = await Promise.all([
         supabase.from('daily_totals').select('*').gte('day', plan.date_from).lte('day', plan.date_to),
         plan.need_detail
-          ? readRangeEntries('day,item,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete', plan.date_from, plan.date_to)
+          ? readRangeRows('entry_nutrients', 'day,item,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete', plan.date_from, plan.date_to)
           : null,
       ]);
       if (error) throw error;
@@ -1086,7 +1088,7 @@ export default function Dashboard({ userId }) {
     setCsvNotice('');
     let all;
     try {
-      all = await readRangeEntries('day,meal,item,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete', start, end);
+      all = await readRangeRows('entry_nutrients', 'day,meal,item,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete', start, end);
     } catch {
       setCsvNotice(t('No se pudo consultar el rango para exportar. Intenta de nuevo.'));
       return;
@@ -1196,9 +1198,9 @@ export default function Dashboard({ userId }) {
   const nutByDay = new Map(dailyTotals.map((d) => [d.day, d]));
   const bodyByDay = new Map(bodyRows.map((d) => [d.day, d]));
   const rangeItems = phaseMode ? itemRows.filter((r) => dateSet.has(r.day)) : itemRows;
-  const simpleWaterEntries = rangeItems.filter((r) => isWaterEntry(r, waterFoodId));
-  const simpleWaterMl = simpleWaterEntries.reduce((total, r) => total + Number(r.grams || 0), 0);
-  const simpleWaterDays = new Set(simpleWaterEntries.map((r) => r.day)).size;
+  const waterTotals = dailyTotals.filter((row) => dateSet.has(row.day));
+  const { plainMl: simpleWaterMl, plainDays: simpleWaterDays, totalMl: totalWaterMl, totalCoverage: waterCoverage } =
+    waterSummary(rangeItems, waterTotals, waterFoodId);
   const stats = computeStats(dates, dailyTotals, targets);
   const daysWithTarget = dates.filter((d) => resolveTarget(targets, d)).length;
 
@@ -1321,13 +1323,9 @@ export default function Dashboard({ userId }) {
   const sodiumCoverage = coverageInfo(registeredDays, 'sodio_mg');
   const previousSodiumComplete = prevStats.chartData.every((d) => !d.registrado || microCoverage(d, 'sodio_mg') === 'complete');
   const sodiumState = sodiumPeriodAssessment(stats.avgSodio, msSodio.n ? sodiumCoverage.warn ? 'partial' : 'complete' : 'unknown', sodiumBounds);
-  const totalWaterMl = stats.microsConsumed.agua_ml || 0;
-  const waterTotalDays = chartData.filter((d) => nutByDay.has(d.day));
-  const waterTotalPartial = waterTotalDays.some((d) => microCoverage(d, 'agua_ml') !== 'complete');
-  const simpleWaterText = simpleWaterDays
-    ? fmtMl(simpleWaterMl)
-    : t(waterFoodId ? 'Sin registro' : 'Agua simple sin configurar');
-  const totalWaterText = waterTotalDays.length ? fmtMl(totalWaterMl) : t('Sin dato');
+  const waterTotalPartial = waterCoverage === 'partial';
+  const simpleWaterText = simpleWaterMl == null ? t('Sin registro') : fmtMl(simpleWaterMl);
+  const totalWaterText = totalWaterMl == null ? t('Sin dato') : fmtMl(totalWaterMl);
   const waterPlanDays = chartData.filter((d) => d.day >= '2026-10-07' && d.day <= '2026-12-31' && d.targetMicros?.agua_ml === 3500 && d.bounds?.agua_ml?.min === 2000);
   const phaseHintText = unionMode
     ? `Estás viendo ${selectedPhases.length} fases de ${selectionLabel}, cada una con sus propios objetivos. El cálculo usa sus ${advancedDays.length} días completos.`
@@ -1809,7 +1807,7 @@ export default function Dashboard({ userId }) {
             <p className="text-text-3">{t('Agua simple registrada')}</p>
             <p className="font-mono tabular-nums text-d-carb">{simpleWaterText}</p>
           </div>
-          <p className="text-xs text-text-3">{simpleWaterDays}/{dates.length} {t('días con registro')}. {t('Solo cuenta el alimento de agua simple de Hoy.')}</p>
+          <p className="text-xs text-text-3">{simpleWaterDays}/{dates.length} {t('días con registro')}</p>
           <div className="flex flex-wrap justify-between gap-1 text-sm">
             <p className="text-text-3">{t('Agua total observada')}</p>
             <p className="font-mono tabular-nums text-text-2">{totalWaterText}{waterTotalPartial ? ` · ${t('Datos parciales')}` : ''}</p>
@@ -2025,7 +2023,7 @@ export default function Dashboard({ userId }) {
         </section>
 
         <section className="lg:col-span-6 rounded-2xl bg-surface border border-border p-4">
-          <p className="text-sm text-text-3 mb-2">{t('Sodio diario vs piso y techo')}</p>
+          <p className="text-sm text-text-3 mb-2">{t('Sodio diario vs piso operativo y techo')}</p>
           <div className="h-[200px] lg:h-80">
           <ResponsiveContainer width="100%" height="100%">
             <ComposedChart data={chartData}>

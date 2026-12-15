@@ -115,7 +115,7 @@ struct SettingsView: View {
                 bandSection("Límites (grasa sat., azúcar añadido…)", tag: "techo", color: palette.danger) {
                     slider("Holgura sobre el techo antes del aviso", kind: "techo", key: "warn", max: 30)
                 }
-                settingInfo("lock", title: "Sodio", subtitle: "Piso médico fijo, no configurable.") {
+                settingInfo("lock", title: "Sodio", subtitle: "Piso operativo fijo de Nutri.") {
                     Text("1500–2300 mg").font(.nutriMono(13)).foregroundStyle(palette.text2)
                 }
                 settingInfo("moon", title: "Sueño", subtitle: "Umbral del checkpoint de Medidas: “dormí menos de N horas”.") {

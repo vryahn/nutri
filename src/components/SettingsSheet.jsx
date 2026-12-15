@@ -142,7 +142,7 @@ export default function SettingsSheet({ onClose }) {
         <Lock size={18} className="text-text-3 flex-none" />
         <div className="flex-1">
           <p className="text-[13px] text-text-2">{t('Sodio')} · <span className="font-mono">{SODIUM_FLOOR_MG}–{SODIUM_CEILING_MG} mg</span></p>
-          <p className="text-[11px] text-text-3 mt-0.5">{t('Piso médico fijo, no configurable.')}</p>
+          <p className="text-[11px] text-text-3 mt-0.5">{t('Piso operativo fijo de Nutri.')}</p>
         </div>
       </div>
 

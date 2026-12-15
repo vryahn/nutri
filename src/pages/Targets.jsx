@@ -1278,7 +1278,7 @@ const MINI_INPUT = 'min-h-[44px] w-full rounded-lg bg-surface-2 border border-bo
 // Objective input; with `range`, the mín/máx pair stacked below it. Placeholders =
 // the bounds the app assumes today for that objective (impliedBounds), so the user
 // sees the default and only types what differs. Non-blocking ⚠ for an objective
-// outside its own range, mín > máx, or a sodium floor under the medical 1,500 mg
+// outside its own range, mín > máx, or a sodium minimum under the operational floor
 // (cleanBounds raises it on save).
 function MiniNumberField({ label, value, onChange, nutrientKey, goal, range, bound, onBound }) {
   const id = useId();
@@ -1286,7 +1286,7 @@ function MiniNumberField({ label, value, onChange, nutrientKey, goal, range, bou
   let warn = null;
   if (range) {
     const v = numOrNull(value), mn = numOrNull(bound?.min), mx = numOrNull(bound?.max);
-    if (nutrientKey === 'sodio_mg' && mn != null && mn < SODIUM_FLOOR_MG) warn = t('piso médico 1,500 mg: no baja');
+    if (nutrientKey === 'sodio_mg' && mn != null && mn < SODIUM_FLOOR_MG) warn = t('Piso operativo de sodio: %s mg.').replace('%s', SODIUM_FLOOR_MG.toLocaleString(locale()));
     else if (mn != null && mx != null && mn > mx) warn = t('mín > máx');
     else if (v != null && ((mn != null && v < mn) || (mx != null && v > mx))) warn = t('objetivo fuera del rango');
   }

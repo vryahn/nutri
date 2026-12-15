@@ -277,7 +277,7 @@ export const BODY_METRIC_MAX = {
 export const DERIVED_BODY = [
   { key: 'ffm_kg', label: 'Masa libre de grasa', unit: 'kg', formula: 'peso × (1 − grasa% / 100)' },
   { key: 'imc', label: 'IMC', unit: 'kg/m²', formula: 'peso / altura² (altura del Perfil, en m)' },
-  { key: 'ffmi', label: 'FFMI', unit: 'kg/m²', formula: 'masa libre de grasa / altura² (altura del Perfil, en m)' },
+  { key: 'ffmi', label: 'FFMI sin normalizar', unit: 'kg/m²', formula: 'peso × (1 − grasa% / 100) / altura². Peso y grasa de Medidas, altura del Perfil en m. Anthropometry registra el FFMI normalizado de la BIA.' },
 ];
 
 export function derivedBodyMetrics(m, heightCm) {
@@ -574,7 +574,7 @@ export function cleanMicros(m) {
 }
 
 // targets.bounds: { key: { min?, max? } }. Drops empty sides and keys with no
-// side; sodium's floor is medical (SODIUM_FLOOR_MG) and cannot be lowered.
+// side; sodium has a fixed operational floor (SODIUM_FLOOR_MG) and cannot be lowered.
 export function cleanBounds(b) {
   const out = {};
   for (const k of Object.keys(b || {}).sort()) {
@@ -952,7 +952,7 @@ export function evalRules({ targets, bodyMetrics, dailyTotals, todayISO: today }
 //            not a caloric target): laxer than kcal.
 //   techo  — maximum not to exceed; shortfall is harmless, excess = danger. Saturated/
 //            trans fat, added sugar, alcohol, cholesterol.
-//   sodio  — dual: fixed medical floor (SODIUM_FLOOR_MG) + ceiling (SODIUM_CEILING_MG).
+//   sodio  — dual: fixed operational floor (SODIUM_FLOOR_MG) + ceiling (SODIUM_CEILING_MG).
 //   meta   — default (rest of the micros): reach the RDA; warn if <, excess harmless.
 export const NUTRIENT_KIND = {
   kcal: 'diana',
@@ -1070,7 +1070,7 @@ export function sodiumIsLow(sodiumMg, hasEntries) {
 }
 
 // The ceiling can be raised/lowered by an explicit bound (targets.bounds.sodio_mg.max);
-// the floor never (medical rule).
+// the floor never (project rule).
 export function sodiumIsHigh(sodiumMg, hasEntries, ceiling = SODIUM_CEILING_MG) {
   return hasEntries && sodiumMg > ceiling;
 }
@@ -1128,7 +1128,7 @@ export function impliedBounds(key, target, goal) {
 
 // Effective bound = explicit sides + implied ones for the sides left empty (what
 // the editor shows greyed as placeholder is exactly what applies). null when there
-// is no explicit bound at all. Sodium: the floor is always the medical one.
+// is no explicit bound at all. Sodium: the floor is always at least the operational floor.
 export function effectiveBound(key, target, goal, bounds) {
   if (!hasBound(bounds)) return null;
   const imp = impliedBounds(key, target, goal);
@@ -1138,7 +1138,7 @@ export function effectiveBound(key, target, goal, bounds) {
 }
 
 // Single dispatcher for Hoy and Dashboard: explicit bound first, then archetype.
-// Sodium below the medical floor is ALWAYS danger (bounds cannot relax it); a
+// Sodium below the operational floor is ALWAYS danger (bounds cannot relax it); a
 // sodium bound may only move the ceiling.
 export function classifyNutrient(key, value, target, { goal = null, hasFood = true, bounds = null } = {}) {
   const kind = nutrientKind(key);
@@ -1173,6 +1173,18 @@ export function isWaterSentinel(f) {
 
 export function isWaterEntry(entry, waterFoodId) {
   return Boolean(entry.food_id && !entry.recipe_id && (entry.food_id === waterFoodId || isWaterSentinel(entry)));
+}
+
+export function waterSummary(entries, dailyTotals, waterFoodId) {
+  const plain = entries.filter((row) => isWaterEntry(row, waterFoodId) && Number.isFinite(row.grams) && row.grams > 0);
+  const observed = dailyTotals.map((row) => row.micros?.agua_ml).filter(Number.isFinite);
+  const complete = observed.length === dailyTotals.length && dailyTotals.every((row) => microCoverage(row, 'agua_ml') === 'complete');
+  return {
+    plainMl: plain.length ? plain.reduce((sum, row) => sum + row.grams, 0) : null,
+    plainDays: new Set(plain.map((row) => row.day)).size,
+    totalMl: observed.length ? observed.reduce((sum, ml) => sum + ml, 0) : null,
+    totalCoverage: observed.length ? (complete ? 'complete' : 'partial') : 'unknown',
+  };
 }
 
 export function lastWaterEntry(rows) {

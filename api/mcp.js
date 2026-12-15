@@ -7,7 +7,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createClient } from '@supabase/supabase-js';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { BODY_METRICS, MICROS, groupRecipeIngredients, resolveTarget } from '../src/lib/domain.js';
+import { BODY_METRICS, MICROS, groupRecipeIngredients, resolveTarget, waterSummary } from '../src/lib/domain.js';
 import {
   ATWATER_FORMULA,
   BOUND_KEYS,
@@ -169,22 +169,34 @@ async function deleteEntry(supabase, entryId) {
   return { deleted: data.length > 0, entry_id: entryId };
 }
 
+async function readDayEntries(supabase, day) {
+  const entries = [];
+  const pageSize = 1000;
+  while (true) {
+    const { data, error } = await supabase.from('entry_nutrients')
+      .select('id,day,item,meal,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,created_at')
+      .eq('day', day).order('created_at').order('id').range(entries.length, entries.length + pageSize - 1);
+    if (error) throw new Error(error.message);
+    entries.push(...data);
+    if (data.length < pageSize) return entries;
+  }
+}
+
 async function getDay(supabase, day) {
   const d = day || todayLocal();
-  const [{ data: totals, error: e1 }, { data: entries, error: e2 }] = await Promise.all([
+  const [{ data: totals, error: totalsError }, { data: prefs, error: prefsError }, entries] = await Promise.all([
     supabase.from('daily_totals').select('*').eq('day', d).maybeSingle(),
-    supabase
-      .from('entry_nutrients')
-      .select('id,item,meal,grams,kcal,protein_g,carbs_g,fat_g,micros,created_at')
-      .eq('day', d)
-      .order('created_at'),
+    supabase.from('prefs').select('water_food_id:data->>water_food_id').maybeSingle(),
+    readDayEntries(supabase, d),
   ]);
-  if (e1) throw new Error(e1.message);
-  if (e2) throw new Error(e2.message);
-  if (!totals && (!entries || entries.length === 0)) {
-    return { day: d, logged: false, message: `Sin registros para ${d}.` };
+  if (totalsError) throw new Error(totalsError.message);
+  if (prefsError) throw new Error(prefsError.message);
+  const { plainMl, totalMl, totalCoverage } = waterSummary(entries, totals ? [totals] : [], prefs?.water_food_id);
+  const water = { plain_ml: plainMl, total_ml: totalMl, total_coverage: totalCoverage };
+  if (!totals && !entries.length) {
+    return { day: d, logged: false, water, message: `Sin registros para ${d}.` };
   }
-  return { day: d, logged: true, totals: totals || null, entries: entries || [] };
+  return { day: d, logged: true, totals: totals || null, entries, water };
 }
 
 async function getTargets(supabase, day) {
@@ -393,7 +405,7 @@ export function buildServer(supabase, uid) {
     {
       title: 'Ver registros del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
-      description: 'Totales del día (daily_totals) + registros individuales (entry_nutrients), con etiqueta y nombre. Default hoy.',
+      description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). null indica ausencia de valor. Default hoy.',
       inputSchema: { day: z.string().optional().describe('AAAA-MM-DD, default hoy') },
     },
     async ({ day }) => {
@@ -422,7 +434,7 @@ export function buildServer(supabase, uid) {
       title: 'Fijar mín/máx por nutriente',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Usa las claves listadas en el esquema de bounds. Piso de sodio médico 1,500 mg (no baja).',
+        'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Usa las claves listadas en el esquema de bounds. El piso operativo de sodio en Nutri es de 1,500 mg.',
       inputSchema: {
         day: z.string().optional().describe('AAAA-MM-DD, default hoy'),
         bounds: boundsSchema,
@@ -532,7 +544,7 @@ export function buildServer(supabase, uid) {
     {
       title: 'Ver mediciones corporales',
       annotations: { readOnlyHint: true, openWorldHint: false },
-      description: 'Mediciones corporales por rango de fechas (ambos extremos opcionales), orden descendente por día.',
+      description: 'Mediciones corporales por rango de fechas (ambos extremos opcionales), orden descendente por día. Devuelve los datos registrados en Medidas. Nutri calcula el FFMI sin normalizar con el peso y la grasa de Medidas y la altura del Perfil. Anthropometry registra el FFMI normalizado de la BIA.',
       inputSchema: {
         from: z.string().optional().describe('AAAA-MM-DD, inicio del rango'),
         to: z.string().optional().describe('AAAA-MM-DD, fin del rango'),

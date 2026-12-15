@@ -570,7 +570,7 @@ export default function Body({ userId }) {
             )}
             {missingHeight && (
               <p className="text-[11px] text-text-3" style={{ margin: 0 }}>
-                {t('IMC y FFMI requieren tu altura — regístrala en tu Perfil (menú de usuario).')}
+                {t('IMC y FFMI sin normalizar requieren la altura del Perfil (menú de usuario).')}
               </p>
             )}
           </div>

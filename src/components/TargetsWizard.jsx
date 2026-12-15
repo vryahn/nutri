@@ -529,7 +529,7 @@ function StepWater({ electro, setElectro }) {
         <NumField label={t('Magnesio (mg)')} value={electro.magnesio_mg} onChange={(v) => set('magnesio_mg', v)} />
       </div>
       <p className="text-[12px] text-text-3" style={{ margin: 0 }}>
-        {t('Sodio: piso médico %f mg y techo %c mg, fijos en la app.')
+        {t('Sodio: piso operativo %f mg y techo %c mg, fijos en la app.')
           .replace('%f', SODIUM_FLOOR_MG.toLocaleString(locale()))
           .replace('%c', SODIUM_CEILING_MG.toLocaleString(locale()))}
       </p>

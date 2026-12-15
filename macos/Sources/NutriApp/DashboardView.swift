@@ -1197,7 +1197,7 @@ struct DashboardView: View {
         let water = waterStats(data)
         return VStack(alignment: .leading, spacing: 8) {
             waterRow("Agua simple registrada", value: water.simple, color: palette.carbs)
-            Text("\(water.days)/\(data.days.count) \(store.tr("días con registro")). \(store.tr("Solo cuenta el alimento de agua simple de Hoy."))")
+            Text("\(water.days)/\(data.days.count) \(store.tr("días con registro"))")
                 .font(.nutriSans(12)).foregroundStyle(palette.text3)
             waterRow("Agua total observada", value: water.total, color: palette.text2)
             if water.plan {
@@ -1224,20 +1224,16 @@ struct DashboardView: View {
     }
 
     private func waterStats(_ data: DashboardSnapshot) -> (simple: String, total: String, days: Int, plan: Bool) {
-        let observed = data.days.filter { !$0.total.isEmpty }
-        let partial = observed.contains { $0.coverage("agua_ml") != .complete }
-        let water = observed.compactMap { nutritionValue($0.total, "agua_ml") }.reduce(0, +)
-        let simple = data.entries.filter { Domain.waterEntry($0, waterID: waterFoodID) }
-        let simpleTotal = simple.compactMap { $0.number("grams") }.reduce(0, +)
-        let simpleText = simple.isEmpty
-            ? store.tr(waterFoodID.isEmpty ? "Agua simple sin configurar" : "Sin registro")
-            : formatWater(simpleTotal)
-        let totalText = (observed.isEmpty ? store.tr("Sin dato") : formatWater(water)) + (partial ? " · " + store.tr("Datos parciales") : "")
+        let totals = data.days.map(\.total).filter { !$0.isEmpty }
+        let summary = Domain.waterSummary(data.entries, dailyTotals: totals, waterID: waterFoodID)
+        let simpleText = summary.plainMl.map(formatWater) ?? store.tr("Sin registro")
+        let totalText = (summary.totalMl.map(formatWater) ?? store.tr("Sin dato")) +
+            (summary.totalCoverage == .partial ? " · " + store.tr("Datos parciales") : "")
         let plan = data.days.contains {
             $0.id >= "2026-10-07" && $0.id <= "2026-12-31" &&
             $0.target?.object("micros").number("agua_ml") == 3500 && $0.target?.object("bounds").object("agua_ml").number("min") == 2000
         }
-        return (simpleText, totalText, Set(simple.map { $0.text("day") }).count, plan)
+        return (simpleText, totalText, summary.plainDays, plan)
     }
 
     private func formatWater(_ ml: Double) -> String {
@@ -1320,7 +1316,7 @@ struct DashboardView: View {
     }
 
     private func sodiumTrend(_ data: DashboardSnapshot) -> some View {
-        dashboardCard("Sodio diario vs piso y techo") {
+        dashboardCard("Sodio diario vs piso operativo y techo") {
             DashboardSodiumPlot(days: data.days, ceiling: data.sodium.ceiling, height: windowWidth >= 1024 ? 320 : 200)
         }
     }

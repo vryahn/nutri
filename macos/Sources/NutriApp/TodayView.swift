@@ -2689,7 +2689,7 @@ private struct JournalSummary: View {
         } else { nil }
         let amount = nutrient.value.map { journalNumber($0, digits: nutrient.decimals) + " " + nutrient.unit }
         let alert: String? = if nutrient.lowSodium {
-            nutrient.coverage == .complete ? "Sodio bajo" : "Sodio parcial bajo el piso"
+            nutrient.coverage == .complete ? "Sodio bajo" : "Sodio parcial bajo el piso operativo"
         } else if nutrient.highSodium { "Sodio alto" } else { nil }
         let color = alert != nil || nutrient.status == .danger ? palette.danger
             : nutrient.status == .warn ? palette.warn

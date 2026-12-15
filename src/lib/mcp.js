@@ -128,7 +128,7 @@ export function recipeResponse(items, cookedWeightG) {
 // Patch semantics over targets.bounds: each key sent replaces that nutrient's
 // bound; `null` (or an object with both sides null) removes it; keys not sent are
 // untouched. Keys: kcal/protein_g/carbs_g/fat_g or MICROS. Returns the merged,
-// cleaned bounds (cleanBounds raises sodium's floor to the medical one).
+// cleaned bounds (cleanBounds raises the sodium minimum to the operational floor).
 export const BOUND_KEYS = new Set(['kcal', 'protein_g', 'carbs_g', 'fat_g', ...MICRO_KEYS]);
 export function mergeBounds(existing, patch) {
   const bad = Object.keys(patch || {}).filter((k) => !BOUND_KEYS.has(k));

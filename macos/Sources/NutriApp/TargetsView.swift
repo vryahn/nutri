@@ -1245,7 +1245,7 @@ private struct TargetNumberField: View {
         let reversed = lo.flatMap { lower in hi.map { lower > $0 } } ?? false
         let outside = point.map { $0 < (lo ?? -.infinity) || $0 > (hi ?? .infinity) } ?? false
         let warning: String? =
-            key == "sodio_mg" && (lo ?? Domain.sodiumFloor) < Domain.sodiumFloor ? "piso médico 1,500 mg: no baja" :
+            key == "sodio_mg" && (lo ?? Domain.sodiumFloor) < Domain.sodiumFloor ? "Piso operativo de sodio: %s mg." :
             reversed ? "mín > máx" : outside ? "objetivo fuera del rango" : nil
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
@@ -1259,7 +1259,7 @@ private struct TargetNumberField: View {
                 TextField(bounds.max.map { "≤ " + draftNumber(Domain.round($0, 1)) } ?? "—", text: field($values.max))
                     .nutriDecimalKeyboard().font(.nutriMono(12)).nutriInput().accessibilityLabel(store.tr(label) + " " + store.tr("máx"))
                 if let warning {
-                    Text("⚠ " + store.tr(warning)).font(.nutriSans(10)).foregroundStyle(palette.warn)
+                    Text("⚠ " + store.tr(warning).replacingOccurrences(of: "%s", with: numberText(Domain.sodiumFloor, digits: 0))).font(.nutriSans(10)).foregroundStyle(palette.warn)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1726,7 +1726,7 @@ private struct TargetWizard: View {
         case 4:
             Text(store.tr("Se aplican a todos los tipos de día. Valores de referencia — ajústalos a tu plan.")).foregroundStyle(palette.text2)
             sharedFields(electrolytes)
-            Text(store.tr("Sodio: piso médico %f mg y techo %c mg, fijos en la app.")
+            Text(store.tr("Sodio: piso operativo %f mg y techo %c mg, fijos en la app.")
                 .replacingOccurrences(of: "%f", with: numberText(Domain.sodiumFloor, digits: 0))
                 .replacingOccurrences(of: "%c", with: numberText(Domain.sodiumCeiling, digits: 0)))
                 .font(.nutriSans(12)).foregroundStyle(palette.text3)

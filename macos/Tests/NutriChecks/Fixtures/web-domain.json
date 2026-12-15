@@ -597,7 +597,7 @@
       "expected": null
     },
     {
-      "name": "sodium medical floor cannot be lowered",
+      "name": "sodium operational floor cannot be lowered",
       "fn": "classifyNutrient",
       "args": [
         "sodio_mg",
@@ -670,7 +670,7 @@
       "expected": "danger"
     },
     {
-      "name": "sodium raised minimum can warn above medical floor",
+      "name": "sodium raised minimum can warn above operational floor",
       "fn": "classifyNutrient",
       "args": [
         "sodio_mg",

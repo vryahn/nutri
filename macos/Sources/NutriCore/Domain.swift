@@ -345,20 +345,35 @@ public enum Domain {
 
     public static func water(_ food: Record) -> Bool {
         let micros = food.object("micros")
-        guard food.number("kcal") == 0, let water = micros.number("agua_ml") else { return false }
-        let grams = food.number("grams") ?? 100
+        guard food["kcal"] == .number(0), case let .number(water)? = micros["agua_ml"], water.isFinite else { return false }
+        let weight = food["grams"] ?? .null
+        guard case let .number(grams) = (weight == .null ? .number(100) : weight) else { return false }
         // Legacy water foods have explicit zero/null minerals. Preserve them as
         // water, but do not hide other zero-calorie foods or mineral drinks.
         return grams > 0 && abs(water - grams) < 0.01
             && ["protein_g", "carbs_g", "fat_g"].allSatisfy { key in
-                food[key] == nil || food[key] == .null || food.number(key) == 0
+                food[key] == nil || food[key] == .null || food[key] == .number(0)
             }
-            && micros.allSatisfy { key, value in key == "agua_ml" || value == .null || value.number == 0 }
+            && micros.allSatisfy { key, value in key == "agua_ml" || value == .null || value == .number(0) }
     }
 
     public static func waterEntry(_ entry: Record, waterID: String) -> Bool {
         let foodID = entry.text("food_id")
         return !foodID.isEmpty && entry.text("recipe_id").isEmpty && (foodID == waterID || water(entry))
+    }
+
+    public static func waterSummary(_ entries: [Record], dailyTotals: [Record], waterID: String) -> (plainMl: Double?, plainDays: Int, totalMl: Double?, totalCoverage: Coverage) {
+        let plain = entries.compactMap { row -> (day: String, grams: Double)? in
+            guard waterEntry(row, waterID: waterID), case let .number(grams)? = row["grams"], grams.isFinite, grams > 0 else { return nil }
+            return (row.text("day"), grams)
+        }
+        let observed = dailyTotals.compactMap { row -> Double? in
+            guard case let .number(ml)? = row.object("micros")["agua_ml"], ml.isFinite else { return nil }
+            return ml
+        }
+        let complete = observed.count == dailyTotals.count && dailyTotals.allSatisfy { coverage($0, "agua_ml") == .complete }
+        return (plain.isEmpty ? nil : plain.reduce(0) { $0 + $1.grams }, Set(plain.map { $0.day }).count,
+                observed.isEmpty ? nil : observed.reduce(0, +), observed.isEmpty ? .unknown : (complete ? .complete : .partial))
     }
 
     public static func lastWaterEntry(_ rows: [Record]) -> Record? {

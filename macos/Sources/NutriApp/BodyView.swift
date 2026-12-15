@@ -14,7 +14,7 @@ struct BodyMetric: Identifiable {
     static let derived = [
         BodyMetric(key: "ffm_kg", label: "Masa libre de grasa", unit: "kg", category: "Derivadas", max: nil),
         BodyMetric(key: "imc", label: "IMC", unit: "kg/m²", category: "Derivadas", max: nil),
-        BodyMetric(key: "ffmi", label: "FFMI", unit: "kg/m²", category: "Derivadas", max: nil)
+        BodyMetric(key: "ffmi", label: "FFMI sin normalizar", unit: "kg/m²", category: "Derivadas", max: nil)
     ]
     static let fields = [
         BodyMetric(key: "peso_kg", label: "Peso", unit: "kg", category: "Composición", max: 500),
@@ -532,7 +532,7 @@ struct BodyView: View {
         let draft = values.compactMapValues { decimal($0).map(JSONValue.number) }
         let fat = inheritedFat
         let derived = derivedBody(draft.merging(fat.map { ["grasa_pct": .number($0)] } ?? [:]) { current, _ in current }, heightCm: height)
-        let formulas = ["ffm_kg": "peso × (1 − grasa% / 100)", "imc": "peso / altura² (altura del Perfil, en m)", "ffmi": "masa libre de grasa / altura² (altura del Perfil, en m)"]
+        let formulas = ["ffm_kg": "peso × (1 − grasa% / 100)", "imc": "peso / altura² (altura del Perfil, en m)", "ffmi": "peso × (1 − grasa% / 100) / altura². Peso y grasa de Medidas, altura del Perfil en m. Anthropometry registra el FFMI normalizado de la BIA."]
         return VStack(alignment: .leading, spacing: 8) {
             Text(store.tr("Derivadas")).font(.nutriSans(12)).foregroundStyle(palette.text3)
             LazyVGrid(columns: grid, spacing: 12) {
@@ -564,7 +564,7 @@ struct BodyView: View {
                 Text(store.tr("Se calculan con tu peso del día y tu última %s registrada.")
                     .replacingOccurrences(of: "%s", with: "\(store.tr("grasa")) \(numberText(fat)) %"))
             }
-            if (height ?? 0) <= 0 { Text(store.tr("IMC y FFMI requieren tu altura — regístrala en tu Perfil (menú de usuario).")) }
+            if (height ?? 0) <= 0 { Text(store.tr("IMC y FFMI sin normalizar requieren la altura del Perfil (menú de usuario).")) }
         }.font(.nutriSans(11)).foregroundStyle(palette.text3)
     }
 

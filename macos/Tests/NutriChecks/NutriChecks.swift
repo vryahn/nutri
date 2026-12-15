@@ -19,6 +19,7 @@ struct NutriChecks {
                 try await liveReadOnly()
             } else {
                 let checked = try checkWebDomain()
+                try checkWaterSummary()
                 try checkSQLBoundaries()
                 try checkCSV()
                 try checkOutbox()
@@ -38,6 +39,34 @@ struct NutriChecks {
             FileHandle.standardError.write(Data(("NutriChecks: " + message + "\n").utf8))
             exit(1)
         }
+    }
+
+    private static func checkWaterSummary() throws {
+        let first = "2026-01-01", second = "2026-01-02"
+        let entries: [Record] = [
+            ["day": .string(first), "food_id": .string("preferred"), "grams": .number(250.5), "kcal": .null],
+            ["day": .string(second), "food_id": .string("legacy"), "grams": .number(350), "kcal": .number(0),
+             "micros": .object(["agua_ml": .number(350), "calcio_mg": .number(0)])],
+            ["day": .string(second), "recipe_id": .string("soup"), "grams": .number(175), "kcal": .number(0),
+             "micros": .object(["agua_ml": .number(175)])],
+            ["day": .string(second), "food_id": .string("drink"), "grams": .number(75), "kcal": .number(0),
+             "carbs_g": .number(0.01), "micros": .object(["agua_ml": .number(75)])],
+        ]
+        let missing: Record = ["day": .string(first), "micros": .object([:])]
+        let observed: Record = ["day": .string(second), "micros": .object(["agua_ml": .number(600)]),
+                                "micros_complete": .object(["agua_ml": .bool(true)])]
+        let summary = Domain.waterSummary(entries, dailyTotals: [missing, observed], waterID: "preferred")
+        try require(summary.plainMl == 600.5 && summary.plainDays == 2 && summary.totalMl == 600 && summary.totalCoverage == .partial,
+                    "Water summary separates preferred and legacy water from observed water in recipes and drinks")
+        let legacy = Domain.waterSummary(entries, dailyTotals: [observed], waterID: "")
+        try require(legacy.plainMl == 350 && legacy.plainDays == 1 && legacy.totalCoverage == .complete,
+                    "Legacy water counts without a preferred food")
+        let unknown = Domain.waterSummary([], dailyTotals: [missing], waterID: "")
+        try require(unknown.plainMl == nil && unknown.totalMl == nil && unknown.totalCoverage == .unknown,
+                    "Unknown water amounts stay absent")
+        let zero = Domain.waterSummary([], dailyTotals: [["micros": .object(["agua_ml": .number(0)]),
+                                                          "micros_complete": .object(["agua_ml": .bool(true)])]], waterID: "")
+        try require(zero.totalMl == 0 && zero.totalCoverage == .complete, "Declared zero is known")
     }
 
     private struct WebOracle: Decodable { let cases: [Case] }

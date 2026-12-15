@@ -66,6 +66,14 @@ func runModuleChecks() async throws {
     let encoded = try values.encoded()
     try check(encoded.object("micros").number("potasio_mg") == 0, "target explicit zero survives")
     try check(encoded.object("bounds").object("sodio_mg").number("min") == 1500, "target sodium floor")
+    try check(Domain.translate("Piso operativo fijo de Nutri.", language: "en") == "Fixed operational floor in Nutri.",
+              "sodium floor label in English")
+
+    let ffmi = BodyMetric.derived.first { $0.key == "ffmi" }
+    let body: Record = ["peso_kg": .number(80), "grasa_pct": .number(20)]
+    try check(ffmi?.label == "FFMI sin normalizar" && derivedBody(body, heightCm: 175).number("ffmi") == 20.9,
+              "unnormalized FFMI retains its key and value")
+    try check(Domain.translate(ffmi?.label ?? "", language: "en") == "Unnormalized FFMI", "FFMI label in English")
 
     let today = Day.date("2026-11-15") ?? Date(timeIntervalSince1970: 0)
     func key(_ offset: Int) -> String { Day.key(addingDays(offset, to: today)) }
