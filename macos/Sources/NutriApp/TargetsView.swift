@@ -293,7 +293,7 @@ struct TargetsView: View {
     private func finishDraft(_ location: DraftLocation) {
         if let id = draftID(location) { dirtyDrafts.remove(id); savingDrafts.remove(id) }
         switch location {
-        case .modal: draft = nil; previewPhase = nil; previewOverride = nil
+        case .modal: draft = nil // Cancel returns to the preview. A successful save clears it in phaseEditor.
         case .phase: inlinePhase = nil
         case .override: inlineOverride = nil
         case .rules: rulesDraft = nil
