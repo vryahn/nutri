@@ -432,6 +432,34 @@ final class NutriUITests: XCTestCase {
     }
 
     @MainActor
+    func testEntryDraftConfirmsBeforeClosingOrDraggingSheet() {
+        let app = launch(demo: true)
+        let add = app.buttons["today.add"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.tap()
+        let search = app.textFields["entryEditor.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Yogur natural")
+        app.buttons["Yogur natural"].tap()
+        let amount = app.textFields["entryEditor.amount"]
+        XCTAssertTrue(amount.waitForExistence(timeout: 5))
+        app.buttons["sheet.close"].tap()
+        let confirm = app.alerts["¿Descartar los cambios sin guardar?"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        confirm.buttons["Cancelar"].tap()
+        XCTAssertTrue(amount.exists)
+
+        let grabber = app.buttons["Tirador de la hoja"]
+        XCTAssertTrue(grabber.waitForExistence(timeout: 5))
+        grabber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)))
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        confirm.buttons["Descartar cambios"].tap()
+        XCTAssertTrue(amount.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
     func testLocalDemoJournalSearchRegistersRecipeFromCatalog() {
         let fixture = "--ios-ui-catalog"
         let warm = launch(demo: true, arguments: [fixture, "--ios-ui-catalog-reset"])
@@ -1323,6 +1351,28 @@ final class NutriUITests: XCTestCase {
         capture("QA-I15 tipos de día")
         XCTAssertEqual(original, "Entreno")
         XCTAssertEqual(updated, "Entreno largo")
+    }
+
+    @MainActor
+    func testTargetDraftConfirmOnBackdropAndCloseWhenRestored() {
+        let app = launch(demo: true)
+        selectTab("targets", in: app)
+        app.buttons["+ Programar"].tap()
+        let name = app.textFields["Nombre de fase"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        name.tap()
+        name.typeText("Fase")
+        let backdrop = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+        backdrop.tap()
+        let confirm = app.alerts["¿Descartar los cambios sin guardar?"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        confirm.buttons["Cancelar"].tap()
+        XCTAssertEqual(name.value as? String, "Fase")
+        name.tap()
+        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4))
+        backdrop.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(confirm.exists)
     }
 
     @MainActor

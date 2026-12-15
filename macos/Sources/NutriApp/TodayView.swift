@@ -1,6 +1,8 @@
 import Foundation
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 import NutriCore
 import SwiftUI
@@ -29,6 +31,8 @@ struct TodayView: View {
     @State private var focusQuickAdd = 0
     @State private var proposal: PhaseProposal?
     @State private var editor: Sheet?
+    @State private var dirtyEditor: String?
+    @State private var confirmDiscard = false
     @State private var failedDay = ""
     @State private var confirmingDeleteDay = false
     @State private var busy = false
@@ -164,6 +168,10 @@ struct TodayView: View {
         }
         .preference(key: NutriPresentedModalKey.self, value: presentedModal)
         .preference(key: NutriModalVisibleKey.self, value: hasModal)
+        .nutriDiscardAlert(store, isPresented: Binding(
+            get: { confirmDiscard && !(nutriPhoneLayout && editor?.usesPhoneSheet == true) },
+            set: { if !nutriPhoneLayout || editor?.usesPhoneSheet != true { confirmDiscard = $0 } }
+        ), discard: dismissEditor)
         .nutriSectionActions(sectionActions)
         .nutriContextAction(.today) { beginAdd("") }
         .task(id: day) {
@@ -175,10 +183,10 @@ struct TodayView: View {
         #if os(macOS)
         .background {
             JournalKeys { command in
-                guard !accountOverlay else { return false }
+                guard !accountOverlay, !confirmDiscard else { return false }
                 if command == .escape, editor != nil || confirmingDeleteDay {
                     if confirmingDeleteDay { confirmingDeleteDay = false }
-                    else { dismissEditor() }
+                    else { requestDismissEditor() }
                     return true
                 }
                 guard !hasModal else { return false }
@@ -267,6 +275,12 @@ struct TodayView: View {
                 phoneEditor(sheet)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
+                    .background {
+                        if sheet.isEntry {
+                            JournalSheetDismissal(isDirty: { dirtyEditor == sheet.id }, requestDismiss: requestDismissEditor)
+                        }
+                    }
+                    .nutriDiscardAlert(store, isPresented: $confirmDiscard, discard: dismissEditor)
                     .nutriKeyboardDismissal(store.tr("Listo"), isActive: !sheet.isEntry && !showWaterSettings && !showSummarySettings)
                     .nutriErrorAlert(store, isActive: !showWaterSettings && !showSummarySettings)
             }
@@ -324,7 +338,7 @@ struct TodayView: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         HStack {
-                            Button(action: dismissEditor) {
+                            Button(action: requestDismissEditor) {
                                 Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -369,7 +383,7 @@ struct TodayView: View {
         guard let editor, !editingInline, !(nutriPhoneLayout && editor.usesPhoneSheet) else { return nil }
         let modalWidth: CGFloat = editor.id == "import" ? 512 : 384
         let adding: Bool = if case .entry(nil, _, _, _) = editor { true } else { false }
-        return NutriPresentedModal(editor.id, close: dismissEditor, maxWidth: modalWidth, topAligned: adding) { editorContent(editor) }
+        return NutriPresentedModal(editor.id, close: requestDismissEditor, maxWidth: modalWidth, topAligned: adding) { editorContent(editor) }
     }
 
     private var journal: some View {
@@ -588,7 +602,7 @@ struct TodayView: View {
     private func editorContent(_ sheet: Sheet) -> some View {
         switch sheet {
         case let .entry(row, label, food, amount):
-            JournalSheet(row?.text("item") ?? store.tr("Añadir registro"), keepMounted: row == nil, close: dismissEditor) {
+            JournalSheet(row?.text("item") ?? store.tr("Añadir registro"), keepMounted: row == nil, close: requestDismissEditor) {
                 VStack(alignment: .leading, spacing: 12) {
                     JournalSummary(mode: "mini", totals: totals, target: currentTarget, hasFood: hasFood,
                                    energy: $energy, desktop: false, presentation: .live, customize: {}, cycle: {})
@@ -612,7 +626,12 @@ struct TodayView: View {
         EntryEditor(row: row, day: day, initialLabel: label, initialFood: food, initialAmount: amount,
                     labels: labels, frequent: frequent, historyVersion: historyVersion, placement: placement,
                     focusToken: placement == .inline ? focusQuickAdd : 0,
-                    autoFocus: placement == .inline && quickKey > 0, close: dismissEditor,
+                    autoFocus: placement == .inline && quickKey > 0, close: dismissEditor, requestClose: requestDismissEditor,
+                    onDirty: { dirty in
+                        guard placement != .inline else { return }
+                        let id = Sheet.entry(row, label, food, amount).id
+                        if editor?.id == id { dirtyEditor = dirty ? id : nil }
+                    },
                     liveSummary: JournalSummary(mode: "mini", totals: totals, target: currentTarget, hasFood: hasFood,
                                                 energy: $energy, desktop: false, presentation: .live, customize: {}, cycle: {}),
                     onPreview: { result in
@@ -630,7 +649,18 @@ struct TodayView: View {
                     })
     }
 
-    private func dismissEditor() { editor = nil; preview = nil; previewedID = nil }
+    private func requestDismissEditor() {
+        if let editor, editor.id == dirtyEditor { confirmDiscard = true }
+        else { dismissEditor() }
+    }
+
+    private func dismissEditor() {
+        editor = nil
+        dirtyEditor = nil
+        confirmDiscard = false
+        preview = nil
+        previewedID = nil
+    }
 
     private var waterGlass: Double {
         let glass = store.prefs.number("water_glass_ml") ?? 1000
@@ -1321,6 +1351,70 @@ private func entryPayload(_ row: Record) -> Record {
      "recipe_id": row["recipe_id"] ?? .null, "grams": row["grams"] ?? .null]
 }
 
+#if os(iOS)
+private struct JournalSheetDismissal: UIViewControllerRepresentable {
+    let isDirty: () -> Bool
+    let requestDismiss: () -> Void
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.isDirty = isDirty
+        controller.requestDismiss = requestDismiss
+        controller.install()
+    }
+
+    final class Controller: UIViewController, UIAdaptivePresentationControllerDelegate {
+        var isDirty: () -> Bool = { false }
+        var requestDismiss: () -> Void = {}
+        private weak var previousDelegate: UIAdaptivePresentationControllerDelegate?
+        private weak var sheet: UIPresentationController?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            install()
+        }
+
+        func install() {
+            var ancestor = parent
+            while let controller = ancestor {
+                if let presentation = controller.presentationController, controller.presentingViewController != nil {
+                    if presentation.delegate !== self {
+                        previousDelegate = presentation.delegate
+                        presentation.delegate = self
+                        sheet = presentation
+                    }
+                    return
+                }
+                ancestor = controller.parent
+            }
+        }
+
+        override func willMove(toParent parent: UIViewController?) {
+            if parent == nil, sheet?.delegate === self { sheet?.delegate = previousDelegate }
+            super.willMove(toParent: parent)
+        }
+
+        func presentationControllerShouldDismiss(_ controller: UIPresentationController) -> Bool {
+            !isDirty() && (previousDelegate?.presentationControllerShouldDismiss?(controller) ?? true)
+        }
+
+        func presentationControllerDidAttemptToDismiss(_ controller: UIPresentationController) {
+            if isDirty() { requestDismiss() }
+            else { previousDelegate?.presentationControllerDidAttemptToDismiss?(controller) }
+        }
+
+        func presentationControllerWillDismiss(_ controller: UIPresentationController) {
+            previousDelegate?.presentationControllerWillDismiss?(controller)
+        }
+
+        func presentationControllerDidDismiss(_ controller: UIPresentationController) {
+            previousDelegate?.presentationControllerDidDismiss?(controller)
+        }
+    }
+}
+#endif
+
 private struct EntryEditor: View {
     enum Placement { case inline, rail, sheet }
 
@@ -1340,6 +1434,8 @@ private struct EntryEditor: View {
     let focusToken: Int
     let autoFocus: Bool
     let close: () -> Void
+    let requestClose: () -> Void
+    let onDirty: (Bool) -> Void
     let liveSummary: JournalSummary
     let onPreview: (Record?) -> Void
     let onSave: (String) -> Void
@@ -1361,9 +1457,9 @@ private struct EntryEditor: View {
 
     private var density: Double? { selected?.row.number("density_g_ml") }
     private var grams: Double? {
-        if amount.isEmpty { return suggested }
-        guard let value = decimal(amount), let g = Domain.grams(value, unit: unit, density: density) else { return nil }
-        return unit == "g" ? g : Domain.round(g, 1)
+        if amount.isEmpty { return suggested.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
+        guard let value = decimal(amount) else { return nil }
+        return journalEntryGrams(value, unit: unit, density: density)
     }
     private var isRecipe: Bool { selected?.isRecipe == true }
     private var isAdding: Bool { row == nil }
@@ -1381,6 +1477,16 @@ private struct EntryEditor: View {
 
     private var canSave: Bool { grams != nil && selected != nil }
 
+    private var hasChanges: Bool {
+        guard hasInitialized else { return false }
+        let originalChoice = (row ?? initialFood).map { JournalChoice($0).id }
+        if selected?.id != originalChoice || label != (row?.text("meal_label_id") ?? initialLabel) { return true }
+        if selected == nil { return !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if amount.isEmpty { return suggested != (row?.number("grams") ?? initialAmount) }
+        guard let grams else { return true }
+        return grams != (row?.number("grams") ?? initialAmount)
+    }
+
     private var fields: some View {
         VStack(alignment: .leading, spacing: 16) {
             if placement == .rail {
@@ -1389,7 +1495,7 @@ private struct EntryEditor: View {
                      Text(row?.text("brand").isEmpty == false ? "  " + (row?.text("brand") ?? "") : "")
                         .font(.nutriSans(14)).foregroundColor(palette.text3))
                     Spacer(minLength: 0)
-                    Button(action: close) { NutriIcon("x").frame(width: 36, height: 36) }
+                    Button(action: requestClose) { NutriIcon("x").frame(width: 36, height: 36) }
                         .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel(store.tr("Cerrar"))
                 }
             }
@@ -1485,6 +1591,7 @@ private struct EntryEditor: View {
         .onChange(of: day) { _, _ in updateChips() }
         .onChange(of: focusToken) { _, _ in queryFocused = true }
         .onChange(of: livePreview) { _, value in onPreview(value) }
+        .onChange(of: hasChanges, initial: true) { _, changed in onDirty(changed) }
         .onChange(of: store.units) { _, units in changeUnit(units == "us" ? "oz" : "g") }
         .onDisappear {
             resetMoreSearch()
@@ -1669,6 +1776,12 @@ private struct EntryEditor: View {
                 .accessibilityIdentifier("entryEditor.amount")
             if unit != "g", !amount.isEmpty, let grams {
                 Text(massEstimate(grams)).font(.nutriMono(12)).foregroundStyle(palette.text3)
+            } else if unit != "g", let value = decimal(amount), let raw = Domain.grams(value, unit: unit, density: density),
+                      raw < 0.05, let factor = Domain.grams(1, unit: unit, density: density) {
+                let minimum = draftNumber(ceil(0.05 / factor * 1e9) / 1e9)
+                Text(store.tr("Cantidad mínima: %n para registrar 0.1 g.")
+                    .replacingOccurrences(of: "%n", with: minimum + " " + unit))
+                    .font(.nutriSans(12)).foregroundStyle(palette.warn)
             }
             if !portions.isEmpty {
                 NutriFlow {
@@ -1924,7 +2037,9 @@ private struct EntryEditor: View {
     }
 
     private func changeUnit(_ next: String) {
-        if !amount.isEmpty, let grams { amount = draftNumber(convert(grams, to: next)) }
+        if let value = decimal(amount), let raw = Domain.grams(value, unit: unit, density: density) {
+            amount = draftNumber(convert(grams ?? raw, to: next))
+        }
         unit = next
     }
 
@@ -3428,6 +3543,12 @@ private struct JournalSuggestions {
     }
 }
 
+private func journalEntryGrams(_ value: Double, unit: String, density: Double?) -> Double? {
+    guard let raw = Domain.grams(value, unit: unit, density: density), raw.isFinite else { return nil }
+    let grams = unit == "g" ? raw : Domain.round(raw, 1)
+    return grams > 0 && grams.isFinite ? grams : nil
+}
+
 private func journalEntryContribution(meta: Record, grams: Double, existing: Record?) -> Record {
     if meta.isEmpty, let existing, existing.number("grams") == grams {
         return existing.filter { Domain.macroKeys.contains($0.key) || ["micros", "micros_complete"].contains($0.key) }
@@ -3673,6 +3794,12 @@ func checkJournalFidelity() throws {
     func check(_ value: @autoclosure () -> Bool, _ name: String) throws {
         guard value() else { throw NutriError("Hoy · " + name) }
     }
+
+    try check(journalEntryGrams(0.0017, unit: "oz", density: nil) == nil, "amount below first rounded ounce result")
+    try check(journalEntryGrams(0.0018, unit: "oz", density: nil) == 0.1, "smallest rounded ounce result")
+    try check(journalEntryGrams(0.0008, unit: "fl oz", density: 2) == nil, "amount below first rounded fluid ounce result")
+    try check(journalEntryGrams(0.0009, unit: "fl oz", density: 2) == 0.1, "smallest rounded fluid ounce result")
+    try check(journalEntryGrams(0.001, unit: "g", density: nil) == 0.001, "small gram amount keeps existing precision")
 
     let importFoods: [(String, Record)] = [
         ("avena", ["id": .string("a")]), ("avena", ["id": .string("b")]),

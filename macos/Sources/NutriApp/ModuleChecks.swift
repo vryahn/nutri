@@ -274,6 +274,42 @@ private func checkRejectedCatalogDependencies() async throws {
             throw FeatureError("Failed \(table) edits must not block entries; failed creations still must.")
         }
     }
+    let parent = try reject("foods", kind: .insert)
+    let parentMutation = outbox.operations.last!
+    func rejectedEntry(_ kind: RecordMutation.Kind, resource: String, body: Record) throws -> RecordMutation {
+        var operation = RecordMutation(owner: owner, kind: kind, resource: resource, body: .object(body))
+        operation.failure = "Synthetic rejection"
+        operation.attempted = true
+        try outbox.save(operation)
+        return operation
+    }
+    let child = try rejectedEntry(.insert, resource: "entries", body: ["food_id": parent["id"] ?? .null])
+    let unchecked = try rejectedEntry(.update, resource: "entries", body: ["grams": .number(50)])
+    let guarded = try rejectedEntry(.rpc, resource: "edit_entry", body: ["p_expected": .object(["grams": .number(30)])])
+    let reopened = Store(offlineFixture: auth, root: root)
+    guard reopened.canRetrySyncProblem(guarded), !reopened.canRetrySyncProblem(unchecked) else {
+        throw FeatureError("Only entry edits with an original baseline may be retried.")
+    }
+    for (id, retry) in [(child.id, true), (parentMutation.id, false), (unchecked.id, true)] {
+        do {
+            try reopened.resolveSyncProblem(id, account: reopened.identity, retry: retry)
+            throw FeatureError("Unsafe resolution of a rejected operation was allowed.")
+        } catch is NutriError {}
+    }
+    try reopened.resolveSyncProblem(child.id, account: UUID(), retry: false)
+    guard reopened.syncProblems.contains(where: { $0.id == child.id }) else {
+        throw FeatureError("An action from another session must leave this account's rejection intact.")
+    }
+    try reopened.resolveSyncProblem(child.id, account: reopened.identity, retry: false)
+    try reopened.resolveSyncProblem(parentMutation.id, account: reopened.identity, retry: false)
+    try reopened.resolveSyncProblem(guarded.id, account: reopened.identity, retry: true)
+    let persisted = try RecordOutbox(directory: root, owner: owner).operations
+    let saved = persisted.first { $0.id == guarded.id }
+    guard let saved, saved.failure == nil, saved.request == guarded.request, saved.attempted == guarded.attempted,
+          !persisted.contains(where: { $0.id == child.id || $0.id == parentMutation.id }),
+          try RecordOutbox(directory: root, owner: UUID().uuidString).operations.isEmpty else {
+        throw FeatureError("Resolution must persist per account and preserve the original operation ID and payload on retry.")
+    }
 }
 
 @MainActor

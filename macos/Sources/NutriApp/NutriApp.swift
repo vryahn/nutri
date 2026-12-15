@@ -172,6 +172,8 @@ struct RootView: View {
     @State private var settings: AccountSheet?
     @State private var confirmExit = false
     @State private var showSyncProblems = false
+    @State private var discardSyncProblem: UUID?
+    @State private var syncActionError: String?
     @State private var menu: Popup?
     @State private var moduleModalVisible = false
     @State private var actions: [NutriSectionAction] = []
@@ -241,6 +243,9 @@ struct RootView: View {
         .onChange(of: store.owner) { _, _ in
             menu = nil
             settings = nil
+            showSyncProblems = false
+            discardSyncProblem = nil
+            syncActionError = nil
             #if os(iOS)
             phoneActions = [:]
             progressModule = .dashboard
@@ -602,14 +607,14 @@ struct RootView: View {
 
     private var syncStatus: some View {
         Group {
-            let count = store.pending + store.bodyPhotoOperations.count
+            let count = max(0, store.pending - store.syncProblems.count) + store.bodyPhotoOperations.count
             let needsReview = store.queueUnavailable || !store.syncProblems.isEmpty
             if store.offline || count > 0 || needsReview {
                 let state = store.tr(needsReview ? "Revisar cambios" : store.offline ? "Sin conexión" : "Sincronizando")
                 let pending = count > 0 ? " · \(count) \(store.tr("pendientes"))" : ""
                 let help = state + pending
                 Button {
-                    if needsReview { showSyncProblems = true }
+                    if needsReview { syncActionError = nil; showSyncProblems = true }
                     else { store.resume() }
                 } label: {
                     NutriIcon(needsReview ? "triangle-alert" : store.offline ? "cloud-off" : "loader-circle", size: 16)
@@ -627,9 +632,14 @@ struct RootView: View {
     }
 
     private var syncProblemsSheet: some View {
-        NutriSheet(store.tr("Revisar cambios"), close: { showSyncProblems = false }, showsFooter: false) {
+        let account = store.identity
+        return NutriSheet(store.tr("Revisar cambios"), close: { showSyncProblems = false }, showsFooter: false) {
             VStack(alignment: .leading, spacing: 16) {
                 if store.queueUnavailable { Text(store.tr("No se pudo abrir la cola de cambios de esta cuenta.")) }
+                if let syncActionError { Text(syncActionError).foregroundStyle(palette.warn) }
+                if !store.queueUnavailable && store.syncProblems.isEmpty {
+                    Text(store.tr("No hay cambios pendientes de revisión."))
+                }
                 ForEach(store.syncProblems) { operation in
                     DisclosureGroup {
                         let encoder = JSONEncoder()
@@ -637,6 +647,15 @@ struct RootView: View {
                         Text(data.map { String(decoding: $0, as: UTF8.self) } ?? "")
                             .font(.nutriMono(12)).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        if store.canRetrySyncProblem(operation) {
+                            Text(store.tr("El reintento conserva los datos originales y respeta los cambios del servidor."))
+                                .font(.nutriSans(12)).foregroundStyle(palette.text2)
+                            Button(store.tr("Reintentar")) { resolveSyncProblem(operation.id, account: account, retry: true) }
+                        } else {
+                            Text(store.tr("Abre el registro actualizado para aplicar el cambio."))
+                                .font(.nutriSans(12)).foregroundStyle(palette.text2)
+                        }
+                        Button(store.tr("Descartar cambio local"), role: .destructive) { discardSyncProblem = operation.id }
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(store.tr(syncResource(operation))).font(.nutriSans(14))
@@ -646,6 +665,22 @@ struct RootView: View {
                 }
             }.frame(maxWidth: 480, alignment: .leading)
         } footer: { EmptyView() }
+        .alert(store.tr("¿Descartar el cambio local?"), isPresented: Binding(
+            get: { discardSyncProblem != nil }, set: { if !$0 { discardSyncProblem = nil } }
+        ), presenting: discardSyncProblem) { id in
+            Button(store.tr("Cancelar"), role: .cancel) {}
+            Button(store.tr("Descartar"), role: .destructive) { resolveSyncProblem(id, account: account, retry: false) }
+        } message: { _ in
+            Text(store.tr("Se eliminará de este dispositivo el cambio guardado para revisión."))
+        }
+    }
+
+    private func resolveSyncProblem(_ id: UUID, account: UUID, retry: Bool) {
+        discardSyncProblem = nil
+        do {
+            try store.resolveSyncProblem(id, account: account, retry: retry)
+            syncActionError = nil
+        } catch { syncActionError = error.localizedDescription }
     }
 
     private func syncResource(_ operation: RecordMutation) -> String {

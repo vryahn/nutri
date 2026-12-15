@@ -81,6 +81,18 @@ private struct PhaseDraft: Identifiable {
             TargetValues((kind == .override ? rows.first : rows.first { $0.number("dow") == Double(dow) }) ?? [:])
         }
     }
+
+    func hasChanges(from baseline: PhaseDraft) -> Bool {
+        func fields(_ days: [TargetValues]) -> [[Record]] {
+            days.map { day in
+                [day.point, day.min, day.max].map { values in
+                    values.filter { !$0.value.isEmpty }.mapValues { decimal($0).map(JSONValue.number) ?? .string($0) }
+                }
+            }
+        }
+        return Day.key(date) != Day.key(baseline.date) || label != baseline.label || description != baseline.description
+            || goal != baseline.goal || fields(weekdays) != fields(baseline.weekdays)
+    }
 }
 
 struct TargetsView: View {
@@ -94,6 +106,9 @@ struct TargetsView: View {
     @State private var previewPhase: String?
     @State private var previewOverride: Record?
     @State private var rulesDraft: PhaseDraft?
+    @State private var dirtyDrafts: Set<UUID> = []
+    @State private var savingDrafts: Set<UUID> = []
+    @State private var discardDraft: DraftLocation?
     @State private var historyOpen = false
     @State private var historyDate: String?
     @State private var deletePhase: String?
@@ -106,6 +121,8 @@ struct TargetsView: View {
     @State private var loadRequest: UUID?
     @State private var didLoad = false
     @State private var errorText = ""
+
+    private enum DraftLocation { case modal, phase, override, rules }
 
     private let targetsQuery = ["order": "valid_from.desc.nullslast,dow.asc"]
     private var today: String { Day.key(Date()) }
@@ -176,17 +193,25 @@ struct TargetsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .nutriTargetsChanged)) { _ in Task { await reload() } }
         .preference(key: NutriPresentedModalKey.self, value: presentedModal)
         .preference(key: NutriModalVisibleKey.self, value: presentedModal != nil)
+        .alert(store.tr("¿Descartar los cambios sin guardar?"), isPresented: Binding(
+            get: { discardDraft != nil }, set: { if !$0 { discardDraft = nil } }
+        ), presenting: discardDraft) { location in
+            Button(store.tr("Cancelar"), role: .cancel) {}
+            Button(store.tr("Descartar cambios"), role: .destructive) { finishDraft(location) }
+        } message: { _ in
+            Text(store.tr("Si descartas los cambios, tendrás que volver a introducirlos."))
+        }
         .nutriOnExitCommand {
             if decision != nil { decision = nil }
-            else if rulesDraft != nil { rulesDraft = nil }
+            else if rulesDraft != nil { requestClose(.rules) }
             else if deletePhase != nil {
                 if !deletingPhase { deletePhase = nil }
-            } else if draft != nil { closeDraft() }
+            } else if draft != nil { requestClose(.modal) }
             else if previewPhase != nil { previewPhase = nil }
             else if previewOverride != nil { previewOverride = nil }
             else if historyOpen { historyOpen = false; historyDate = nil }
-            else if inlinePhase != nil { inlinePhase = nil }
-            else if inlineOverride != nil { inlineOverride = nil }
+            else if inlinePhase != nil { requestClose(.phase) }
+            else if inlineOverride != nil { requestClose(.override) }
         }
     }
 
@@ -212,18 +237,20 @@ struct TargetsView: View {
             }
         }
         if let input = rulesDraft {
-            return targetModal("targets-rules", scrolls: true, close: { rulesDraft = nil }) {
-                TargetRulesSheet(input: input, close: { rulesDraft = nil }) { rules in
+            return targetModal("targets-rules", scrolls: true, dragToClose: true, close: { requestClose(.rules) }) {
+                TargetRulesSheet(input: input, close: { requestClose(.rules) },
+                    onDirty: { setDraftStatus(&dirtyDrafts, id: input.id, active: $0) },
+                    onSaving: { setDraftStatus(&savingDrafts, id: input.id, active: $0) }) { rules in
                     guard let original = input.original else { return }
                     _ = try await store.update("targets", phaseFilter(original), ["rules": .object(rules)])
-                    rulesDraft = nil
+                    finishDraft(.rules)
                     await reload()
                 }
             }
         }
         if let input = draft {
-            return targetModal("targets-editor", scrolls: true, close: closeDraft) {
-                phaseEditor(input) { draft = nil }
+            return targetModal("targets-editor", scrolls: true, dragToClose: true, close: { requestClose(.modal) }) {
+                phaseEditor(input, location: .modal)
             }
         }
         if let date = previewPhase, let phase = byStart[date] {
@@ -247,16 +274,40 @@ struct TargetsView: View {
         return nil
     }
 
-    private func closeDraft() {
-        draft = nil
-        previewPhase = nil
-        previewOverride = nil
+    private func draftID(_ location: DraftLocation) -> UUID? {
+        switch location {
+        case .modal: draft?.id
+        case .phase: inlinePhase?.id
+        case .override: inlineOverride?.id
+        case .rules: rulesDraft?.id
+        }
     }
 
-    private func targetModal<Content: View>(_ id: String, scrolls: Bool = false, close: @escaping () -> Void,
+    private func requestClose(_ location: DraftLocation) {
+        guard let id = draftID(location), !savingDrafts.contains(id) else { return }
+        if dirtyDrafts.contains(id) { discardDraft = location }
+        else { finishDraft(location) }
+    }
+
+    private func finishDraft(_ location: DraftLocation) {
+        if let id = draftID(location) { dirtyDrafts.remove(id); savingDrafts.remove(id) }
+        switch location {
+        case .modal: draft = nil; previewPhase = nil; previewOverride = nil
+        case .phase: inlinePhase = nil
+        case .override: inlineOverride = nil
+        case .rules: rulesDraft = nil
+        }
+    }
+
+    private func setDraftStatus(_ status: inout Set<UUID>, id: UUID, active: Bool) {
+        if active { status.insert(id) }
+        else { status.remove(id) }
+    }
+
+    private func targetModal<Content: View>(_ id: String, scrolls: Bool = false, dragToClose: Bool = false, close: @escaping () -> Void,
                                             @ViewBuilder content: () -> Content) -> NutriPresentedModal {
         NutriPresentedModal(id, close: close, scrimOpacity: 0.72) {
-            TargetSheetContent(close: close, scrolls: scrolls, content: content())
+            TargetSheetContent(close: close, scrolls: scrolls, dragToClose: dragToClose, content: content())
         }
     }
 
@@ -264,7 +315,7 @@ struct TargetsView: View {
         VStack(alignment: .leading, spacing: 24) {
             if let active, let phase = byStart[active] {
                 if let input = inlinePhase, input.kind == .current {
-                    phaseEditor(input) { inlinePhase = nil }
+                    phaseEditor(input, location: .phase)
                 } else {
                     phaseCard(active, rows: phase, kind: .current)
                 }
@@ -290,7 +341,7 @@ struct TargetsView: View {
                     ForEach(upcoming, id: \.self) { date in
                         let entries = byStart[date] ?? []
                         if let input = inlinePhase, input.kind == .scheduled, input.original == date {
-                            phaseEditor(input) { inlinePhase = nil }
+                            phaseEditor(input, location: .phase)
                         } else {
                             let days = elapsed(today, date)
                             compactPhase(date, rows: entries, detail: relative("en %n %d", days), kind: .scheduled) {
@@ -322,7 +373,7 @@ struct TargetsView: View {
                 accentAction("+ " + store.tr("Añadir")) { editOverride(nil) }
             }
             if let input = inlineOverride, input.recordID.isEmpty {
-                phaseEditor(input) { inlineOverride = nil }
+                phaseEditor(input, location: .override)
             }
             if overrides.isEmpty {
                 Text(store.tr("Sin fechas específicas aún")).font(.nutriSans(13)).foregroundStyle(palette.text2)
@@ -330,7 +381,7 @@ struct TargetsView: View {
             VStack(spacing: 8) {
                 ForEach(overrides, id: \.self) { row in
                     if let input = inlineOverride, input.recordID == row.text("id") {
-                        phaseEditor(input) { inlineOverride = nil }
+                        phaseEditor(input, location: .override)
                     } else {
                         overrideRow(row)
                     }
@@ -339,9 +390,11 @@ struct TargetsView: View {
         }.frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private func phaseEditor(_ input: PhaseDraft, close: @escaping () -> Void) -> some View {
+    private func phaseEditor(_ input: PhaseDraft, location: DraftLocation) -> some View {
         PhaseEditor(draft: input, activeRows: active.flatMap { byStart[$0] } ?? [], phaseRows: phaseRows,
-                    onClose: close, onDecision: { decision = $0 }) { draft, version in
+                    onCancel: { requestClose(location) }, onClose: { finishDraft(location) }, onDecision: { decision = $0 },
+                    onDirty: { setDraftStatus(&dirtyDrafts, id: input.id, active: $0) },
+                    onSaving: { setDraftStatus(&savingDrafts, id: input.id, active: $0) }) { draft, version in
             try await save(draft, newVersion: version)
             previewPhase = nil
             previewOverride = nil
@@ -959,6 +1012,7 @@ private struct TargetSheetContent<Content: View>: View {
     @Environment(\.nutriPalette) private var palette
     let close: () -> Void
     let scrolls: Bool
+    var dragToClose = false
     let content: Content
 
     var body: some View {
@@ -983,7 +1037,17 @@ private struct TargetSheetContent<Content: View>: View {
 
     private var paper: some View {
         VStack(spacing: 4) {
-            Capsule().fill(palette.surface3).frame(width: 36, height: 4).padding(.top, 10).padding(.bottom, 4)
+            if dragToClose && nutriPhoneLayout {
+                Capsule().fill(palette.surface3).frame(width: 36, height: 4)
+                    .frame(maxWidth: .infinity, minHeight: 30)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(DragGesture().onEnded { value in
+                        if value.translation.height > 44 { close() }
+                    })
+                    .accessibilityHidden(true)
+            } else {
+                Capsule().fill(palette.surface3).frame(width: 36, height: 4).padding(.top, 10).padding(.bottom, 4)
+            }
             content.frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 24)
         }
@@ -1061,10 +1125,14 @@ private struct PhaseEditor: View {
     @EnvironmentObject private var store: Store
     @Environment(\.nutriPalette) private var palette
     @State var draft: PhaseDraft
+    let baseline: PhaseDraft
     let activeRows: [Record]
     let phaseRows: [Record]
+    let onCancel: () -> Void
     let onClose: () -> Void
     let onDecision: (PhaseDraft) -> Void
+    let onDirty: (Bool) -> Void
+    let onSaving: (Bool) -> Void
     let onSave: (PhaseDraft, Bool) async throws -> Void
     @State private var groups: [[Int]]
     @State private var expanded: Int?
@@ -1072,14 +1140,20 @@ private struct PhaseEditor: View {
     @State private var error = ""
     @State private var busy = false
 
-    init(draft: PhaseDraft, activeRows: [Record], phaseRows: [Record], onClose: @escaping () -> Void,
-         onDecision: @escaping (PhaseDraft) -> Void, onSave: @escaping (PhaseDraft, Bool) async throws -> Void) {
+    init(draft: PhaseDraft, activeRows: [Record], phaseRows: [Record], onCancel: @escaping () -> Void,
+         onClose: @escaping () -> Void, onDecision: @escaping (PhaseDraft) -> Void,
+         onDirty: @escaping (Bool) -> Void, onSaving: @escaping (Bool) -> Void,
+         onSave: @escaping (PhaseDraft, Bool) async throws -> Void) {
         _draft = State(initialValue: draft)
         _groups = State(initialValue: weekGroups(draft.weekdays))
+        baseline = draft
         self.activeRows = activeRows
         self.phaseRows = phaseRows
+        self.onCancel = onCancel
         self.onClose = onClose
         self.onDecision = onDecision
+        self.onDirty = onDirty
+        self.onSaving = onSaving
         self.onSave = onSave
     }
 
@@ -1119,7 +1193,7 @@ private struct PhaseEditor: View {
             }
             if !error.isEmpty { Text(error).font(.nutriSans(12)).foregroundStyle(palette.danger) }
             HStack(spacing: 8) {
-                Button(action: onClose) { Text(store.tr("Cancelar")).frame(maxWidth: .infinity) }
+                Button(action: onCancel) { Text(store.tr("Cancelar")).frame(maxWidth: .infinity) }
                     .buttonStyle(NutriButtonStyle(.secondary)).keyboardShortcut(.cancelAction)
                 Button {
                     if draft.kind == .current { onDecision(draft) }
@@ -1129,6 +1203,7 @@ private struct PhaseEditor: View {
             }
         }
         .padding(16).nutriCard().disabled(busy)
+        .onChange(of: draft.hasChanges(from: baseline), initial: true) { _, changed in onDirty(changed) }
     }
 
     private func groupEditor(_ group: [Int], dow: Int) -> some View {
@@ -1169,8 +1244,9 @@ private struct PhaseEditor: View {
     private func submit() {
         Task {
             busy = true
+            onSaving(true)
             error = ""
-            defer { busy = false }
+            defer { busy = false; onSaving(false) }
             do {
                 try await onSave(draft, false)
                 onClose()
@@ -1289,16 +1365,23 @@ private struct TargetRulesSheet: View {
     @EnvironmentObject private var store: Store
     @Environment(\.nutriPalette) private var palette
     @State private var rules: Record
+    let baseline: Record
     let scopes: [(String, [Int])]
     let close: () -> Void
+    let onDirty: (Bool) -> Void
+    let onSaving: (Bool) -> Void
     let onSave: (Record) async throws -> Void
     @State private var busy = false
     @State private var error = ""
 
-    init(input: PhaseDraft, close: @escaping () -> Void, onSave: @escaping (Record) async throws -> Void) {
+    init(input: PhaseDraft, close: @escaping () -> Void, onDirty: @escaping (Bool) -> Void,
+         onSaving: @escaping (Bool) -> Void, onSave: @escaping (Record) async throws -> Void) {
         _rules = State(initialValue: input.rules)
+        baseline = input.rules
         scopes = weekGroups(input.weekdays).map { ("", $0) }
         self.close = close
+        self.onDirty = onDirty
+        self.onSaving = onSaving
         self.onSave = onSave
     }
 
@@ -1313,7 +1396,8 @@ private struct TargetRulesSheet: View {
                     Button {
                         Task {
                             busy = true
-                            defer { busy = false }
+                            onSaving(true)
+                            defer { busy = false; onSaving(false) }
                             do { try await onSave(normalizedRules(rules)) }
                             catch { self.error = store.failure(error, "No se pudieron guardar las reglas.") }
                         }
@@ -1322,6 +1406,23 @@ private struct TargetRulesSheet: View {
                     }.buttonStyle(NutriButtonStyle(.primary))
                 }
         }.disabled(busy)
+            .onChange(of: comparison(rules) != comparison(baseline), initial: true) { _, changed in onDirty(changed) }
+    }
+
+    private func comparison(_ values: Record) -> Record {
+        func numbers(_ row: Record, keys: [String]) -> Record {
+            var result = row
+            for key in keys {
+                if let text = row[key]?.string { result[key] = decimal(text).map(JSONValue.number) ?? row[key] }
+            }
+            return result
+        }
+        var result = numbers(values, keys: ["kcal_min", "kcal_max"])
+        result["items"] = .array(values.array("items").map { item in
+            guard let row = item.object else { return item }
+            return .object(numbers(row, keys: ["days", "value", "weeks", "delta_carbs_g"]))
+        })
+        return result
     }
 }
 
@@ -1970,6 +2071,12 @@ private struct TargetWizard: View {
 #if DEBUG
 func checkTargetParity() throws {
     let day = "2026-11-16"
+    let initial = PhaseDraft(kind: .override, date: day)
+    var edited = initial
+    edited.weekdays[0].point["kcal"] = "1900"
+    guard edited.hasChanges(from: initial) else { throw NutriError("Changed target draft loses discard protection") }
+    edited.weekdays[0].point["kcal"] = ""
+    guard !edited.hasChanges(from: initial) else { throw NutriError("Restored target draft still prompts on exit") }
     let phase: Record = ["valid_from": .string(day), "dow": .number(1), "kcal": .number(2100)]
     let empty: Record = ["day": .string(day), "label": .string("Empty")]
     let negative: Record = ["day": .string(day), "kcal": .number(-100)]

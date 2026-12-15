@@ -309,6 +309,16 @@ struct NutriPhoneSheetVisibleKey: PreferenceKey {
 
 extension View {
     @MainActor
+    func nutriDiscardAlert(_ store: Store, isPresented: Binding<Bool>, discard: @escaping () -> Void) -> some View {
+        alert(store.tr("¿Descartar los cambios sin guardar?"), isPresented: isPresented) {
+            Button(store.tr("Cancelar"), role: .cancel) {}
+            Button(store.tr("Descartar cambios"), role: .destructive, action: discard)
+        } message: {
+            Text(store.tr("Si descartas los cambios, tendrás que volver a introducirlos."))
+        }
+    }
+
+    @MainActor
     func nutriErrorAlert(_ store: Store, isActive: Bool = true) -> some View {
         alert(store.tr("Error de Nutri"), isPresented: Binding(
             get: { isActive && store.errorMessage != nil },

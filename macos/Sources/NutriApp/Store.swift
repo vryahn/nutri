@@ -943,29 +943,97 @@ final class Store: ObservableObject {
     }
 
     func referencesRejectedCatalogCreation(_ operation: EntryOperation) -> Bool {
-        let references = [operation.payload.text("food_id"), operation.payload.text("recipe_id"), operation.payload.text("meal_label_id")]
-            + operation.orderRequest.array("p_changes").compactMap(\.object).map { $0.text("meal_label_id") }
-        guard references.contains(where: { !$0.isEmpty }) else { return false }
-        return syncProblems.contains { problem in
-            problem.changes.contains { change in
-                guard let id = change.after?["id"]?.string, !id.isEmpty, references.contains(id) else { return false }
-                switch change.table {
-                case "foods":
-                    return change.before == nil && confirmedCatalog.item("f:" + id) == nil
-                case "recipes":
-                    let creation = problem.kind == .rpc
-                        ? problem.resource == "restore_recipe" ||
-                          (problem.resource == "save_recipe_checked" && problem.body?.object?["p_recipe_id"]?.string == nil)
-                        : change.before == nil
-                    return creation && confirmedCatalog.item("r:" + id) == nil
-                case "meal_labels":
-                    return change.before == nil && knownRows["meal_labels"]?[id] == nil
-                        && cache?.find("meal_labels", matching: ["id": "eq." + id]).isEmpty != false
-                default:
-                    return false
-                }
+        let mutation = legacyMutation(operation, owner: operation.owner)
+        return syncProblems.contains { depends(mutation, on: $0) }
+    }
+
+    func canRetrySyncProblem(_ operation: RecordMutation) -> Bool {
+        let body = operation.body?.object ?? [:]
+        switch operation.kind {
+        case .insert: return true
+        case .upsert: return operation.bodyCaptureRequest != nil
+        case .update, .delete:
+            return operation.expected?.isEmpty == false || operation.expectedRows?.isEmpty == false
+        case .rpc:
+            switch operation.resource {
+            case "save_recipe_checked", "save_target_phase_checked", "save_target_override_checked", "save_targets_wizard",
+                 "restore_recipe", "restore_target_override": return true
+            case "edit_entry": return body.object("p_expected").isEmpty == false
+            case "merge_prefs", "delete_recipe_with_snapshot", "delete_target_override": return operation.expected?.isEmpty == false
+            default: return false
             }
         }
+    }
+
+    func resolveSyncProblem(_ id: UUID, account: UUID, retry: Bool) throws {
+        guard identity == account, !signingOut, var queue = recordOutbox,
+              var operation = queue.operations.first(where: { $0.id == id && $0.failure != nil && $0.owner == owner }) else { return }
+        if retry {
+            guard canRetrySyncProblem(operation) else {
+                throw NutriError(tr("Abre el registro actualizado para aplicar el cambio."))
+            }
+            guard !syncProblems.contains(where: { depends(operation, on: $0) }) else {
+                throw NutriError(tr("Resuelve primero el cambio del que depende esta operación."))
+            }
+            operation.failure = nil
+        } else {
+            let legacy = (outbox?.operations ?? []).map { legacyMutation($0, owner: $0.owner) }
+            guard !(queue.operations + legacy).contains(where: { depends($0, on: operation) }) else {
+                throw NutriError(tr("Resuelve primero los cambios que dependen de esta operación."))
+            }
+        }
+        // A crash can leave a legacy entry in both files after the rejection was saved.
+        if let legacy = outbox?.operations.first(where: { $0.id == id }) { try outbox?.finish(legacy, applied: false) }
+        if retry { try queue.save(operation) }
+        else { try queue.replace(queue.operations.filter { $0.id != id }) }
+        recordOutbox = queue
+        changedRecords()
+        if operation.resource == "body_metrics" { bodyRecordVersion += 1 }
+        flush(resetBackoff: true)
+    }
+
+    private func depends(_ operation: RecordMutation, on prerequisite: RecordMutation) -> Bool {
+        guard operation.id != prerequisite.id, operation.owner == prerequisite.owner else { return false }
+        var tokens = Set(prerequisite.changes.compactMap { change -> String? in
+            guard let id = change.after?["id"]?.string, !id.isEmpty else { return nil }
+            switch change.table {
+            case "foods": return change.before == nil && confirmedCatalog.item("f:" + id) == nil ? id : nil
+            case "recipes":
+                let creation = prerequisite.kind == .rpc
+                    ? prerequisite.resource == "restore_recipe" || (prerequisite.resource == "save_recipe_checked" && prerequisite.body?.object?["p_recipe_id"]?.string == nil)
+                    : change.before == nil
+                return creation && confirmedCatalog.item("r:" + id) == nil ? id : nil
+            case "meal_labels":
+                return change.before == nil && knownRows["meal_labels"]?[id] == nil
+                    && cache?.find("meal_labels", matching: ["id": "eq." + id]).isEmpty != false ? id : nil
+            case "body_metrics", "targets": return change.before == nil ? id : nil
+            default: return nil
+            }
+        })
+        if prerequisite.resource == "entries", prerequisite.kind == .insert, let body = prerequisite.body {
+            tokens.formUnion((body.array ?? [body]).compactMap { $0.object?["id"]?.string })
+        }
+        if prerequisite.resource == "edit_entry", let revision = prerequisite.body?.object?["p_edit_id"]?.string {
+            tokens.insert(revision)
+        }
+        let revision = "local:" + prerequisite.id.uuidString.lowercased() + ":"
+        func matches(_ value: JSONValue) -> Bool {
+            switch value {
+            case .string(let value): return tokens.contains(value) || value.hasPrefix(revision)
+            case .array(let values): return values.contains(where: matches)
+            case .object(let fields): return fields.values.contains(where: matches)
+            default: return false
+            }
+        }
+        let snapshot = operation.body?.object?["p_snapshot"]?.string.flatMap { try? JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }
+        let filters = operation.filter.values.flatMap { filter -> [String] in
+            if filter.hasPrefix("eq.") { return [String(filter.dropFirst(3))] }
+            if filter.hasPrefix("in.(") { return filter.dropFirst(4).dropLast().split(separator: ",").map(String.init) }
+            return []
+        }
+        return (operation.body.map(matches) ?? false) || (snapshot.map(matches) ?? false) || filters.contains(where: tokens.contains)
+            || (operation.expected.map { matches(.object($0)) } ?? false)
+            || (operation.expectedRows?.contains { matches(.object($0)) } ?? false)
     }
 
     func queuedDay(_ rows: [Record], _ day: String) -> [Record] {
@@ -1082,6 +1150,11 @@ final class Store: ObservableObject {
             catch { report(error); return }
             guard let operation = candidate else { return }
             do {
+                if syncProblems.contains(where: { $0.id == operation.id }) {
+                    try outbox?.finish(operation, applied: false)
+                    changedEntries()
+                    continue
+                }
                 let saved = try await sendLegacy(operation, owner: uid)
                 let savedRow = operation.editRequest == nil ? nil : saved.object
                 guard identity == current, !Task.isCancelled else { return }
@@ -1096,6 +1169,7 @@ final class Store: ObservableObject {
                     do {
                         guard recordOutbox != nil else { throw NutriError("La cola local no está disponible.") }
                         var rejected = legacyMutation(operation, owner: uid)
+                        rejected.attempted = true
                         rejected.failure = error.localizedDescription
                         try recordOutbox?.save(rejected)
                         try outbox?.finish(operation, applied: false)
@@ -1623,6 +1697,9 @@ private extension Store {
         guard let api else { return false }
         var operation = staged
         do {
+            if syncProblems.contains(where: { depends(operation, on: $0) }) {
+                throw NutriError("Resuelve primero el cambio del que depende esta operación.", code: "PT409")
+            }
             operation.attempted = true
             try recordOutbox?.save(operation)
             try await uploadAvatar(operation, using: api)
@@ -1696,6 +1773,12 @@ private extension Store {
             }
             changes.removeAll { $0.table == operation.resource }
             changes += applied
+            if operation.resource == "entries", operation.kind == .insert {
+                changes.removeAll { $0.table == "entry_nutrients" }
+                changes += written.map { RecordChange("entry_nutrients", after: entryPreview($0)) }
+            }
+        } else if operation.resource == "edit_entry", let row = value.object {
+            changes = [RecordChange("entry_nutrients", after: row)]
         } else if operation.resource == "merge_prefs", let data = value.object {
             changes = [RecordChange("prefs", keys: ["owner"], before: ["owner": .string(operation.owner)],
                 after: ["owner": .string(operation.owner), "data": .object(data)])]

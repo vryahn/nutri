@@ -1,6 +1,18 @@
 // Native labels complement the web translations bundled in NutriCore.
 let nativeTranslations: [String: String] = [
     "Revisar cambios": "Review changes",
+    "No hay cambios pendientes de revisión.": "There are no changes to review.",
+    "El reintento conserva los datos originales y respeta los cambios del servidor.": "Retry uses the original values and respects changes on the server.",
+    "Abre el registro actualizado para aplicar el cambio.": "Open the current record to apply the change.",
+    "Descartar cambio local": "Discard local change",
+    "¿Descartar el cambio local?": "Discard the local change?",
+    "Descartar": "Discard",
+    "Se eliminará de este dispositivo el cambio guardado para revisión.": "This removes the change saved for review from this device.",
+    "Resuelve primero el cambio del que depende esta operación.": "Resolve the change this operation depends on first.",
+    "Resuelve primero los cambios que dependen de esta operación.": "Resolve the changes that depend on this operation first.",
+    "Cantidad mínima: %n para registrar 0.1 g.": "Enter at least %n to log 0.1 g.",
+    "¿Descartar los cambios sin guardar?": "Discard unsaved changes?",
+    "Si descartas los cambios, tendrás que volver a introducirlos.": "If you discard these changes, you will need to enter them again.",
     "Ver los cambios guardados en este dispositivo": "View changes saved on this device",
     "No se pudo abrir la cola de cambios de esta cuenta.": "Could not open this account’s change queue.",
     "Estos datos aún no están guardados en el dispositivo. Abre esta sección con conexión e inténtalo de nuevo.": "This data is not saved on this device yet. Open this section online and try again.",
