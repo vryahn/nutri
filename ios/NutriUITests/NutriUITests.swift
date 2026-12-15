@@ -1361,7 +1361,7 @@ final class NutriUITests: XCTestCase {
         let name = app.textFields["Nombre de fase"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
         name.tap()
-        name.typeText("Fase")
+        name.typeText("Fase\n")
         let backdrop = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
         backdrop.tap()
         let confirm = app.alerts["¿Descartar los cambios sin guardar?"]
@@ -1369,7 +1369,7 @@ final class NutriUITests: XCTestCase {
         confirm.buttons["Cancelar"].tap()
         XCTAssertEqual(name.value as? String, "Fase")
         name.tap()
-        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4))
+        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4) + "\n")
         backdrop.tap()
         XCTAssertTrue(name.waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(confirm.exists)
