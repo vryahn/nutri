@@ -133,12 +133,23 @@ public enum Domain {
         return !values.isEmpty && values.allSatisfy { $0.isFinite && $0 >= 0 }
     }
 
-    public static func resolveTarget(_ targets: [Record], _ day: String) -> Record? {
-        if let exact = targets.first(where: { $0.text("day") == day && hasUsableTargetValues($0) }) { return exact }
-        guard let dow = Day.weekday(day) else { return nil }
-        return targets.filter {
+    public static func phaseValidUntil(_ rules: Record) -> String? {
+        let end = rules.text("valid_until")
+        return isoDate(end) == nil ? nil : end
+    }
+
+    public static func targetResolution(_ targets: [Record], _ day: String) -> (target: Record?, expiredUntil: String?) {
+        if let exact = targets.first(where: { $0.text("day") == day && hasUsableTargetValues($0) }) { return (exact, nil) }
+        guard let dow = Day.weekday(day) else { return (nil, nil) }
+        let candidate = targets.filter {
             $0.number("dow") == Double(dow) && !$0.text("valid_from").isEmpty && $0.text("valid_from") <= day
         }.max { $0.text("valid_from") < $1.text("valid_from") }
+        if let end = candidate.flatMap({ phaseValidUntil($0.object("rules")) }), end < day { return (nil, end) }
+        return (candidate, nil)
+    }
+
+    public static func resolveTarget(_ targets: [Record], _ day: String) -> Record? {
+        targetResolution(targets, day).target
     }
 
     public static func activePhase(_ targets: [Record], day: String) -> [Record] {
@@ -146,7 +157,9 @@ public enum Domain {
             $0.number("dow") != nil && !$0.text("valid_from").isEmpty && $0.text("valid_from") <= day
         }
         guard let latest = phases.map({ $0.text("valid_from") }).max() else { return [] }
-        return phases.filter { $0.text("valid_from") == latest }
+        let phase = phases.filter { $0.text("valid_from") == latest }
+        if let first = phase.first, let end = phaseValidUntil(first.object("rules")), end < day { return [] }
+        return phase
     }
 
     public static func knownMicros(_ micros: Record) -> Record {

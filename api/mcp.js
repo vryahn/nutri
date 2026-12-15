@@ -7,7 +7,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createClient } from '@supabase/supabase-js';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { BODY_METRICS, MICROS, groupRecipeIngredients, potentialDuplicateEntryIds, resolveTarget, waterSummary } from '../src/lib/domain.js';
+import { BODY_METRICS, MICROS, groupRecipeIngredients, microCoverage, potentialDuplicateEntryIds, targetResolution, waterSummary } from '../src/lib/domain.js';
 import {
   ATWATER_FORMULA,
   BOUND_KEYS,
@@ -179,7 +179,7 @@ async function readDayEntries(supabase, day) {
   const pageSize = 1000;
   while (true) {
     const { data, error } = await supabase.from('entry_nutrients')
-      .select('id,day,item,meal,meal_label_id,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,created_at')
+      .select('id,day,item,meal,meal_label_id,food_id,recipe_id,grams,kcal,protein_g,carbs_g,fat_g,micros,micros_complete,created_at')
       .eq('day', day).order('created_at').order('id').range(entries.length, entries.length + pageSize - 1);
     if (error) throw new Error(error.message);
     entries.push(...data);
@@ -203,6 +203,7 @@ async function getDay(supabase, { day, time_zone }) {
   }
   const possible = potentialDuplicateEntryIds(entries, prefs?.water_food_id);
   return { day: d, logged: true, totals: totals || null, entries, water,
+    micro_coverage: Object.fromEntries(MICROS.map(({ key }) => [key, microCoverage(totals, key)])),
     possible_duplicate_ids: [...possible] };
 }
 
@@ -210,7 +211,8 @@ async function getTargets(supabase, { day, time_zone }) {
   const d = day || todayLocal(time_zone);
   const { data: targets, error } = await supabase.from('targets').select('*');
   if (error) throw new Error(error.message);
-  const resolved = resolveTarget(targets || [], d);
+  const { target: resolved, expiredUntil } = targetResolution(targets || [], d);
+  if (expiredUntil) return { day: d, resolved: null, expired_until: expiredUntil, message: `Referencia vencida. Último día de vigencia ${expiredUntil}.` };
   if (!resolved) return { day: d, resolved: null, message: `Sin objetivo que aplique al ${d}.` };
   return { day: d, resolved };
 }
@@ -412,7 +414,7 @@ export function buildServer(supabase, uid) {
     {
       title: 'Ver registros del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
-      description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). null indica ausencia de valor. possible_duplicate_ids son posibles repeticiones, pueden ser porciones distintas.',
+      description: 'Totales y registros del día. water separa agua simple registrada (plain_ml) y agua total observada (total_ml), con total_coverage (complete, partial, unknown). micro_coverage indica cobertura por nutriente. Solo califica valores complete. possible_duplicate_ids son posibles repeticiones, pueden ser porciones distintas.',
       inputSchema: localDate,
     },
     async (input) => {
@@ -426,7 +428,7 @@ export function buildServer(supabase, uid) {
     {
       title: 'Ver objetivo del día',
       annotations: { readOnlyHint: true, openWorldHint: false },
-      description: 'Objetivo resuelto para una fecha (día específico si existe, si no la fase dow vigente), con label/goal de la fase y `bounds` ({clave:{min,max}} explícitos por nutriente; vacío = arquetipo por defecto). Default hoy.',
+      description: 'Objetivo resuelto para una fecha (día específico si existe, si no la fase dow vigente), con label/goal de la fase y `bounds` ({clave:{min,max}} explícitos por nutriente; vacío = arquetipo por defecto). Una fase vencida devuelve resolved:null y expired_until. Default hoy.',
       inputSchema: localDate,
     },
     async (input) => {
@@ -441,7 +443,7 @@ export function buildServer(supabase, uid) {
       title: 'Fijar mín/máx por nutriente',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       description:
-        'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Usa las claves listadas en el esquema de bounds. El piso operativo de sodio en Nutri es de 1,500 mg.',
+        'Fija límites explícitos mín/máx por nutriente en el objetivo que aplica a una fecha: su día específico si existe, si no TODA la fase vigente/programada (las fases pasadas o vencidas se rechazan). Patch por clave: {min,max} reemplaza el bound de ese nutriente, null lo quita, las claves no enviadas se conservan; un lado vacío sigue siendo el implícito de la app (p. ej. máx de proteína no borra su piso). Usa las claves listadas en el esquema de bounds. El piso operativo de sodio en Nutri es de 1,500 mg.',
       inputSchema: {
         ...localDate,
         bounds: boundsSchema,

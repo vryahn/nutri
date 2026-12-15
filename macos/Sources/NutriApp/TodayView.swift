@@ -105,7 +105,8 @@ struct TodayView: View {
     private var waterID: String { store.prefs.text("water_food_id") }
     private var foodRows: [Record] { journalFoods(rows, waterID: waterID) }
     private var waterRows: [Record] { rows.filter { Domain.waterEntry($0, waterID: waterID) } }
-    private var currentTarget: Record? { Domain.resolveTarget(targets, day) }
+    private var targetResolution: (target: Record?, expiredUntil: String?) { Domain.targetResolution(targets, day) }
+    private var currentTarget: Record? { targetResolution.target }
     private var totals: Record {
         let dayRows = rows.filter { $0.text("id") != previewedID } + (preview.map { [$0] } ?? [])
         return journalTotals(dayRows, foodRows: journalFoods(dayRows, waterID: waterID))
@@ -427,7 +428,11 @@ struct TodayView: View {
                                 proxy.frame(in: .scrollView(axis: .vertical)).maxY <= 0
                             } action: { summaryScrolledOffscreen = $0 }
                     }
-                    if let proposal { proposalCard(proposal) }
+                    if let expiredUntil = targetResolution.expiredUntil {
+                        Text(store.tr("Referencia vencida. Último día de vigencia %n.").replacingOccurrences(of: "%n", with: expiredUntil))
+                            .font(.nutriSans(14)).foregroundStyle(palette.text2)
+                            .padding(12).frame(maxWidth: .infinity, alignment: .leading).nutriCard()
+                    } else if let proposal { proposalCard(proposal) }
                     if !desktop && !nutriPhoneLayout { waterPanel }
                     if failedDay == day {
                         VStack(spacing: 8) {

@@ -11,7 +11,7 @@ import {
   cleanBounds, classifyBounds, classifyNutrient, impliedBounds, effectiveBound, draftToRows,
   entryNutrients, isWaterEntry, isWaterSentinel, waterSummary, lastWaterEntry, knownMicros, microCoverage, microCoverageForEntries,
   potentialDuplicateEntryIds,
-  addDaysISO, cleanRules, evalRules, DEFICIT_RATE_CAP,
+  addDaysISO, cleanRules, evalRules, DEFICIT_RATE_CAP, phaseList, targetPhases, targetResolution,
 } from './domain.js';
 
 describe('potential duplicate journal entries', () => {
@@ -286,6 +286,25 @@ describe('computeRecipePer100g', () => {
 });
 
 describe('resolveTarget', () => {
+  it('ends a phase on the inclusive date without reviving an older phase', () => {
+    const end = '2026-12-31';
+    const following = '2027-01-01';
+    const first = { valid_from: '2026-12-01', dow: 5, kcal: 1700 };
+    const phase = { valid_from: '2026-12-12', kcal: 2078, rules: { valid_until: end } };
+    const rows = [first, { ...phase, dow: 4 }, { ...phase, dow: 5 }];
+    const override = { day: following, kcal: 2200 };
+    const successor = { valid_from: following, dow: 5, kcal: 2300 };
+    expect(targetResolution(rows, end)).toEqual({ target: rows[1], expiredUntil: null });
+    expect(targetResolution(rows, following)).toEqual({ target: null, expiredUntil: end });
+    expect(targetResolution([...rows, { day: following }], following).expiredUntil).toBe(end);
+    expect(resolveTarget([...rows, successor], end)).toBe(rows[1]);
+    expect(resolveTarget([...rows, successor], following)).toBe(successor);
+    expect(resolveTarget([...rows, successor, override], following)).toBe(override);
+    expect(resolveTarget([...rows, override], following)).toBe(override);
+    expect(resolveTarget([first], following)).toBe(first);
+    expect(phaseList(rows).at(-1).end).toBe(end);
+    expect(targetPhases(rows, [end, following])).toEqual([{ vf: phase.valid_from, days: [end] }, { vf: null, days: [following] }]);
+  });
   it('uses the phase for a historical empty or negative override and preserves zero and range-only exceptions', () => {
     const day = '2026-11-16';
     const phase = { valid_from: day, dow: 1, kcal: 2100 };
@@ -809,6 +828,10 @@ describe('entryNutrients (client replica of the entry_nutrients view)', () => {
 });
 
 describe('cleanRules', () => {
+  it('preserves a real inclusive end and ignores invalid metadata', () => {
+    expect(cleanRules({ valid_until: '2026-12-31' }).valid_until).toBe('2026-12-31');
+    expect(cleanRules({ valid_until: '2026-02-29' })).not.toHaveProperty('valid_until');
+  });
   it('discards items with unknown kind', () => {
     expect(cleanRules({ items: [{ id: 'x', kind: 'bogus', value: 1, weeks: 1 }] }).items).toEqual([]);
   });
@@ -863,6 +886,17 @@ describe('evalRules', () => {
 
   const bodyMetrics35 = () => weightFixture({ recentDays: [0, 1, 2, 3, 4, 5, 6], recentWeight: 80.6, pastDays: [14, 15, 16, 17, 18, 19, 20], pastWeight: 80.0 });
   const dailyTotalsGood = () => dailyTotalsFixture([0, 1, 2, 4, 5, 6, 8, 9, 10, 12], 2000); // 10 of 14 days registered, on target
+
+  it('only proposes a changed phase if tomorrow is within its approved interval', () => {
+    const targets = baseTargets({ rulesItems: [{ id: 'r1', kind: 'ritmo_alto', value: 0.25, weeks: 2, delta_carbs_g: -25, auto: true }] });
+    const evaluate = (until) => evalRules({
+      targets: targets.map((row) => ({ ...row, rules: { ...row.rules, valid_until: until } })),
+      bodyMetrics: bodyMetrics35(), dailyTotals: dailyTotalsGood(), todayISO: today,
+    });
+    expect(evaluate(addDaysISO(today, -1))).toBeNull();
+    expect(evaluate(today)).toBeNull();
+    expect(evaluate(addDaysISO(today, 1))?.rows[0].rules.valid_until).toBe(addDaysISO(today, 1));
+  });
 
   it('1) ritmo_alto fires with +0.3 kg/sem over 2 weeks and ok adherence; rows are correct', () => {
     const targets = baseTargets({ rulesItems: [{ id: 'r1', kind: 'ritmo_alto', value: 0.25, weeks: 2, delta_carbs_g: -25, scope: null, auto: false }] });

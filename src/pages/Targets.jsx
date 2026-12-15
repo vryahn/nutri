@@ -9,7 +9,7 @@ import { supabase } from '../lib/supabase.js';
 import { getSessionCache } from '../lib/cache.js';
 import { useToast } from '../lib/useToast.js';
 import { useSectionAdd } from '../lib/sectionMenu.js';
-import { MICROS, microGroups, PHASE_GOALS, goalLabel, todayISO, addDaysISO, resolveTarget, numOrNull, cleanMicros, cleanBounds, cleanRules, draftToRows, targetValueError, impliedBounds, SODIUM_FLOOR_MG } from '../lib/domain.js';
+import { MICROS, microGroups, PHASE_GOALS, goalLabel, todayISO, addDaysISO, resolveTarget, phaseValidUntil, numOrNull, cleanMicros, cleanBounds, cleanRules, draftToRows, targetValueError, impliedBounds, SODIUM_FLOOR_MG } from '../lib/domain.js';
 import { t, useLang, getLang, locale } from '../lib/i18n.js';
 import SwipeToDelete from '../components/SwipeToDelete.jsx';
 import ConfirmSheet from '../components/ConfirmSheet.jsx';
@@ -286,6 +286,8 @@ export default function Targets() {
   async function writePhase(rows, newVf, original = null, baseline = []) {
     const errorKey = rows.map((row) => targetValueError(row)).find(Boolean);
     if (errorKey) return t(errorKey);
+    const end = phaseValidUntil(rows[0]?.rules);
+    if (end && end < newVf) return t('La fecha final debe ser igual o posterior a la fecha de inicio.');
     const { error } = await supabase.rpc('save_target_phase_checked', {
       p_old_valid_from: original, p_new_valid_from: newVf, p_rows: rows, p_expected: baseline.map((row) => row._revision ?? null),
     });
@@ -300,13 +302,14 @@ export default function Targets() {
     return error;
   }
   async function nuevaFaseDesdeHoy(draft) {
-    const rows = draftToRows(draft.groups, { validFrom: today, label: draft.label, description: draft.description, goal: draft.goal, owner: userId });
+    const validUntil = draft.rules?.valid_until !== rulesOf(draft.original).valid_until ? draft.rules?.valid_until : null;
+    const rows = draftToRows(draft.groups, { validFrom: today, label: draft.label, description: draft.description, goal: draft.goal, owner: userId, rules: { valid_until: validUntil } });
     const error = await writePhase(rows, today);
     if (!error) afterVigenteSave();
     return error;
   }
   async function saveNewPhase(draft) {
-    const rows = draftToRows(draft.groups, { validFrom: draft.validFrom, label: draft.label, description: draft.description, goal: draft.goal, owner: userId });
+    const rows = draftToRows(draft.groups, { validFrom: draft.validFrom, label: draft.label, description: draft.description, goal: draft.goal, owner: userId, rules: draft.rules });
     const error = await writePhase(rows, draft.validFrom);
     if (!error) { setSheet(null); load(); }
     return error;
@@ -737,6 +740,7 @@ function PhaseCard({ asSheet = false, variant, validFrom, label = '', descriptio
   const showValidFrom = variant === 'programada' || variant === 'new';
   const appliedRule = week ? week.find((r) => r?.applied_rule)?.applied_rule || null : null;
   const phaseRules = storedPhaseRules(week);
+  const phaseEnd = phaseValidUntil(phaseRules);
   const [editing, setEditing] = useState(initialEditing);
   const [draft, setDraft] = useState(makeDraft);
   const [initialDraft, setInitialDraft] = useState(draft);
@@ -771,7 +775,9 @@ function PhaseCard({ asSheet = false, variant, validFrom, label = '', descriptio
   }
   async function save() {
     setBusy(true);
-    const rawError = draft.groups?.map(({ values }) => targetValueError(values)).find(Boolean);
+    const rawError = draft.rules?.valid_until && !phaseValidUntil(draft.rules)
+      ? 'La fecha final debe ser igual o posterior a la fecha de inicio.'
+      : draft.groups?.map(({ values }) => targetValueError(values)).find(Boolean);
     const err = rawError ? t(rawError) : await onSave(draft);
     setBusy(false);
     if (err) setSaveError(typeof err === 'string' ? err : t('No se pudo guardar.'));
@@ -807,7 +813,9 @@ function PhaseCard({ asSheet = false, variant, validFrom, label = '', descriptio
   const card = (
     <div className="rounded-2xl bg-surface border border-border p-4 flex flex-col gap-3">
       <div className="flex items-start justify-between gap-3">
-        <Kicker variant={variant} />
+        {variant === 'vigente' && phaseEnd && phaseEnd < today
+          ? <span className="text-xs text-text-2">{t('Fase vencida')}</span>
+          : <Kicker variant={variant} />}
         {!editing && (
           <div className="flex items-center gap-2 shrink-0">
             {variant === 'vigente' && onEditRules && (
@@ -838,10 +846,14 @@ function PhaseCard({ asSheet = false, variant, validFrom, label = '', descriptio
           <TextField label={t('Descripción')} value={draft.description} onChange={(v) => setDraft((d) => ({ ...d, description: v }))} placeholder={t('Objetivo de la fase')} />
           <GoalField value={draft.goal} onChange={(v) => setDraft((d) => ({ ...d, goal: v }))} />
           {showValidFrom && <DateField label={t('Aplica desde')} value={draft.validFrom} onChange={(v) => setDraft((d) => ({ ...d, validFrom: v }))} />}
+          <DateField label={t('Último día de vigencia (opcional)')} value={draft.rules?.valid_until || ''}
+            onChange={(v) => setDraft((d) => ({ ...d, rules: { ...d.rules, valid_until: v || undefined } }))} />
+          {draft.rules?.valid_until && <button type="button" className="min-h-[44px] self-start px-2 text-xs text-text-2"
+            onClick={() => setDraft((d) => ({ ...d, rules: { ...d.rules, valid_until: undefined } }))}>{t('Quitar fecha final')}</button>}
         </div>
       )}
 
-      {!editing && <PhaseMeta variant={variant} validFrom={validFrom} nextVf={nextVf} today={today} />}
+      {!editing && <PhaseMeta variant={variant} validFrom={validFrom} nextVf={nextVf} validUntil={phaseEnd} today={today} />}
 
       {!editing && (appliedRule || hasConfiguredRules(phaseRules)) && (
         <div className="flex flex-col gap-1 border-t border-border pt-2">
@@ -1037,9 +1049,10 @@ function OverrideCard({ asSheet = false, variant, override, faseFor, initialEdit
   return <Sheet onClose={onCancel} hasDraft={editing && JSON.stringify(draft) !== JSON.stringify(initialDraft)}>{card}</Sheet>;
 }
 
-function PhaseMeta({ variant, validFrom, nextVf, today }) {
+function PhaseMeta({ variant, validFrom, nextVf, validUntil, today }) {
   const start = fmtShort(validFrom);
-  const endStr = nextVf ? fmtShort(addDaysISO(nextVf, -1)) : t('sin fin');
+  const end = [nextVf && addDaysISO(nextVf, -1), validUntil].filter(Boolean).sort()[0];
+  const endStr = end ? fmtShort(end) : t('sin fin');
 
   if (variant === 'programada' || variant === 'new') {
     const d = daysBetween(today, validFrom);
@@ -1053,7 +1066,7 @@ function PhaseMeta({ variant, validFrom, nextVf, today }) {
     );
   }
   if (variant === 'previa') {
-    const d = daysBetween(validFrom, nextVf);
+    const d = end ? daysBetween(validFrom, end) + 1 : 0;
     return (
       <div className="flex flex-col gap-1.5">
         <p className="font-mono text-[11px] text-text-3" style={{ margin: 0 }}>
@@ -1064,8 +1077,8 @@ function PhaseMeta({ variant, validFrom, nextVf, today }) {
     );
   }
   // 'vigente' variant (current phase)
-  const N = daysBetween(validFrom, today) + 1;
-  const M = nextVf ? daysBetween(validFrom, nextVf) : null;
+  const M = end ? daysBetween(validFrom, end) + 1 : null;
+  const N = Math.min(daysBetween(validFrom, today) + 1, M ?? Infinity);
   const pct = M ? Math.min(100, Math.max(0, (N / M) * 100)) : 0;
   return (
     <div className="flex flex-col gap-1.5">

@@ -531,15 +531,27 @@ export function weekdayOf(iso) {
   return new Date(`${iso}T00:00:00`).getDay(); // 0=Sunday, matches dow
 }
 
-// Target resolution for a date (§4.4): the per-day override if it exists;
-// otherwise, the dow=weekday(F) row with the highest valid_from <= F.
-export function resolveTarget(targets, dateISO) {
+export function phaseValidUntil(rules) {
+  const date = rules?.valid_until;
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000')) return null;
+  const value = new Date(`${date}T00:00:00Z`);
+  return Number.isFinite(value.getTime()) && value.toISOString().slice(0, 10) === date ? date : null;
+}
+
+// A usable date override wins. Once a phase begins, an expired reference
+// cannot bring back the phase it replaced.
+export function targetResolution(targets, dateISO) {
   const exact = targets.find((t) => t.day === dateISO && !targetValueError(t, true));
-  if (exact) return exact;
+  if (exact) return { target: exact, expiredUntil: null };
   const dow = weekdayOf(dateISO);
-  const candidates = targets.filter((t) => t.dow === dow && t.valid_from <= dateISO);
-  if (candidates.length === 0) return null;
-  return candidates.reduce((best, t) => (t.valid_from > best.valid_from ? t : best));
+  const candidate = targets.filter((t) => t.dow === dow && t.valid_from <= dateISO)
+    .reduce((best, t) => (!best || t.valid_from > best.valid_from ? t : best), null);
+  const end = phaseValidUntil(candidate?.rules);
+  return end && end < dateISO ? { target: null, expiredUntil: end } : { target: candidate, expiredUntil: null };
+}
+
+export function resolveTarget(targets, dateISO) {
+  return targetResolution(targets, dateISO).target;
 }
 
 // A daily energy choice is a guide, never an inferred/persisted target.
@@ -624,6 +636,8 @@ function ruleNum(v) {
 // non-numeric required fields. Never throws on garbage input.
 export function cleanRules(r) {
   const out = { items: [] };
+  const validUntil = phaseValidUntil(r);
+  if (validUntil) out.valid_until = validUntil;
   for (const [key, kind] of [['transition', 'coupled_band'], ['review', 'energy_reference']]) {
     const meta = r?.[key];
     if (meta?.kind !== kind) continue;
@@ -922,6 +936,7 @@ export function evalRules({ targets, bodyMetrics, dailyTotals, todayISO: today }
   const cfgRow = phaseRows.find((r) => r);
   if (!cfgRow) return null;
   const rulesCfg = cleanRules(cfgRow.rules);
+  if (rulesCfg.valid_until && rulesCfg.valid_until < today) return null;
   if (rulesCfg.paused_until && rulesCfg.paused_until >= today) return null;
 
   const weightByDay = new Map(
@@ -937,7 +952,7 @@ export function evalRules({ targets, bodyMetrics, dailyTotals, todayISO: today }
       : item.kind === 'techo_peso'
         ? evalTechoPeso(item, ctx)
         : evalRitmoOrEstancamiento(item, ctx);
-    if (result) return result;
+    if (result && (!result.rows.length || !rulesCfg.valid_until || addDaysISO(today, 1) <= rulesCfg.valid_until)) return result;
   }
   return null;
 }
@@ -1336,18 +1351,23 @@ export const PHASE_GOALS = [
 export const goalLabel = (goal) => PHASE_GOALS.find((g) => g.key === goal)?.label || null;
 
 // Target phases as closed intervals: [{ vf, end, label, goal }] in
-// chronological order. `end` = the day before the next valid_from, or null in the
-// last one (open-ended). label/goal are written identically in the 7 dow rows of
+// chronological order. `end` is the earlier of the inclusive limit and the day
+// before the next phase, or null if both are absent. Metadata is shared by the
 // the phase, so the first row carrying them suffices.
 export function phaseList(targets) {
   const rows = targets.filter((t) => t.dow != null);
   const vfs = [...new Set(rows.map((t) => t.valid_from))].sort();
-  return vfs.map((vf, i) => ({
-    vf,
-    end: i + 1 < vfs.length ? addDaysISO(vfs[i + 1], -1) : null,
-    label: rows.find((t) => t.valid_from === vf && t.label)?.label || '',
-    goal: rows.find((t) => t.valid_from === vf && t.goal)?.goal || null,
-  }));
+  return vfs.map((vf, i) => {
+    const phase = rows.filter((t) => t.valid_from === vf);
+    const nextEnd = i + 1 < vfs.length ? addDaysISO(vfs[i + 1], -1) : null;
+    const declaredEnd = phaseValidUntil(phase[0]?.rules);
+    return {
+      vf,
+      end: [nextEnd, declaredEnd].filter(Boolean).sort()[0] || null,
+      label: phase.find((t) => t.label)?.label || '',
+      goal: phase.find((t) => t.goal)?.goal || null,
+    };
+  });
 }
 
 // Segments `dates` into target phases by valid_from generation of the dow
@@ -1356,20 +1376,12 @@ export function phaseList(targets) {
 // therefore ONE phase even though the daily value varies by weekday.
 // One-off day=F rows (overrides) are ignored for this segmentation.
 // Returns [{ vf, days }] in chronological order; vf is null for the stretch
-// (if any) preceding the first applicable dow row.
+// (if any) without an applicable phase.
 export function targetPhases(targets, dates) {
-  const vfs = [...new Set(targets.filter((t) => t.dow != null).map((t) => t.valid_from))].sort();
-  const activeVF = (day) => {
-    let best = null;
-    for (const vf of vfs) {
-      if (vf <= day) best = vf;
-      else break;
-    }
-    return best;
-  };
+  const phases = phaseList(targets);
   const segments = [];
   for (const day of dates) {
-    const vf = activeVF(day);
+    const vf = phases.find((phase) => phase.vf <= day && (!phase.end || day <= phase.end))?.vf ?? null;
     const last = segments[segments.length - 1];
     if (last && last.vf === vf) last.days.push(day);
     else segments.push({ vf, days: [day] });

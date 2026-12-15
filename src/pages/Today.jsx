@@ -24,7 +24,7 @@ import AmountField from '../components/AmountField.jsx';
 import {
   todayISO,
   addDaysISO,
-  resolveTarget,
+  targetResolution,
   coupledBandMacros,
   nutrientKind,
   effectiveBound,
@@ -628,9 +628,10 @@ export default function Today({ userId }) {
   const [dailyTotals35, setDailyTotals35] = useState([]);
   // Rules are review signals. A new target requires a documented decision in
   // the master plan before it is entered through Targets.
+  const ruleDay = todayISO();
   const ruleResult = useMemo(
-    () => (userId && targets.length ? evalRules({ targets, bodyMetrics: bodyMetrics35, dailyTotals: dailyTotals35, todayISO: todayISO() }) : null),
-    [targets, bodyMetrics35, dailyTotals35, userId]
+    () => (userId && targets.length ? evalRules({ targets, bodyMetrics: bodyMetrics35, dailyTotals: dailyTotals35, todayISO: ruleDay }) : null),
+    [targets, bodyMetrics35, dailyTotals35, userId, ruleDay]
   );
   const [activeEntry, setActiveEntry] = useState(null); // entry being dragged (for the DragOverlay ghost)
   const [dragOverSection, setDragOverSection] = useState(null); // label id (or 'none') under a dragged card
@@ -1272,7 +1273,10 @@ export default function Today({ userId }) {
   const totalKeys = [...new Set([...BASE_ITEMS, ...viewCfg.items, ...miniCfg.items])];
   const displayTotals = todayNutrients(totalKeys, foodEntries, waterEntries, preview);
 
-  const target = resolveTarget(targets, date);
+  const { target, expiredUntil } = targetResolution(targets, date);
+  const expiredReference = expiredUntil
+    ? t('Referencia vencida. Último día de vigencia %n.').replace('%n', expiredUntil)
+    : null;
 
   // The sheet's live difference keeps configured order; the fixed mini-summary
   // and the main card retain their own renderers and semantics.
@@ -1294,7 +1298,8 @@ export default function Today({ userId }) {
   const daySummaryStrip = (
     <div>
       <p className="mb-2 text-[11px] uppercase tracking-wide text-text-3">{t('Hoy')} · {t('Diferencia en vivo')}</p>
-      {!hasSummaryFood ? <p className="text-sm text-text-2">{t('Sin registros')}</p>
+      {expiredReference ? <p className="text-sm text-text-2">{expiredReference}</p>
+        : !hasSummaryFood ? <p className="text-sm text-text-2">{t('Sin registros')}</p>
         : !target || summaryStates.length === 0 ? <p className="text-sm text-text-2">{t('Sin objetivos')}</p>
           : <div className="grid grid-cols-2 rounded-xl bg-surface-2 px-3 py-1">
               {summaryStates.map((state, index) => {
@@ -1404,7 +1409,11 @@ export default function Today({ userId }) {
         />
       </div>
 
-      {ruleResult && (
+      {expiredReference ? (
+        <p role="status" className="rounded-2xl bg-surface border border-border p-4 text-sm text-text-2 lg:col-start-1">
+          {expiredReference}
+        </p>
+      ) : ruleResult && (
         <div className="rounded-2xl bg-surface border border-border p-4 flex items-start justify-between gap-3 lg:col-start-1">
           <div className="min-w-0">
             <p className="text-[13.5px] font-medium" style={{ margin: 0 }}>{t('Regla de fase')}</p>

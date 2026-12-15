@@ -126,6 +126,7 @@ private struct DashboardDay: Identifiable {
     let offset: Int
     let total: Record
     let target: Record?
+    let expiredReference: Bool
     let completeness: DayCompleteness
     var registered: Bool { (total.number("kcal") ?? 0) > 0 }
     func coverage(_ key: String) -> Domain.Coverage {
@@ -177,11 +178,14 @@ private struct DashboardPhase: Identifiable {
         return keys.enumerated().compactMap { index, start in
             guard start <= end, let rows = groups[start] else { return nil }
             let next = index + 1 < keys.count ? isoDate(keys[index + 1]) : nil
-            let phaseEnd = next.map { min(end, Day.key(addingDays(-1, to: $0))) } ?? end
+            let declaredEnd = rows.first.flatMap { Domain.phaseValidUntil($0.object("rules")) }
+            let lastBeforeNext = next.map { Day.key(addingDays(-1, to: $0)) }
+            let trueEnd = [declaredEnd, lastBeforeNext].compactMap { $0 }.min()
+            let phaseEnd = min(end, trueEnd ?? end)
             guard start <= phaseEnd else { return nil }
             return Self(range: start...phaseEnd, label: rows.first(where: { !$0.text("label").isEmpty })?.text("label") ?? "",
                         goal: rows.first(where: { !$0.text("goal").isEmpty })?.text("goal") ?? "",
-                        ongoing: next.map { Day.key(addingDays(-1, to: $0)) > end } ?? true)
+                        ongoing: trueEnd.map { $0 > end } ?? true)
         }
     }
 }
@@ -197,6 +201,7 @@ private struct DashboardSnapshot {
     let trimmedToPhase: Bool
 
     var logged: [DashboardDay] { days.filter(\.registered) }
+    var mixesExpiredReference: Bool { days.contains { $0.registered && $0.expiredReference } }
     var complete: [DashboardDay] { days.filter { $0.registered && $0.completeness != .partial } }
     var sodium: DashboardSodium {
         let registered = logged
@@ -204,7 +209,7 @@ private struct DashboardSnapshot {
         return DashboardSodium(
             average: measured.isEmpty ? nil : measured.reduce(0, +) / Double(registered.count),
             complete: !measured.isEmpty && registered.allSatisfy { $0.coverage("sodio_mg") == .complete },
-            limits: periodBounds(days, key: "sodio_mg")
+            limits: mixesExpiredReference ? [:] : periodBounds(days, key: "sodio_mg")
         )
     }
 
@@ -224,7 +229,7 @@ private struct DashboardSnapshot {
         let periodStart = isoDate(period.start)
         days = period.dates.map { date in
             let key = Day.key(date)
-            let target = Domain.resolveTarget(targets, key)
+            let (target, expiredUntil) = Domain.targetResolution(targets, key)
             let row = totalsByDay[key] ?? [:]
             let kcal = row.number("kcal") ?? 0
             let completeness: DayCompleteness
@@ -237,7 +242,7 @@ private struct DashboardSnapshot {
                 completeness = kcal >= Domain.completeRatio * kcalTarget ? .complete : .partial
             } else { completeness = .unknown }
             let offset = calendar.dateComponents([.day], from: periodStart ?? date, to: date).day ?? 0
-            return DashboardDay(date: date, offset: offset, total: row, target: target, completeness: completeness)
+            return DashboardDay(date: date, offset: offset, total: row, target: target, expiredReference: expiredUntil != nil, completeness: completeness)
         }
         let intersected = phases.filter { phase in period.windows.contains { $0.overlaps(phase.range) } }
         phaseCount = intersected.count
@@ -473,7 +478,7 @@ private func dashboardSummary(_ variable: DashboardVariable, mode: DashboardCalc
         let current = currentTotal / Double(max(1, registered.count))
         if coverage == .complete && prior > 0 { delta = 100 * (current - prior) / prior }
     }
-    if coverage == .complete, let value, mode == .average || mode == .sum || mode == .median {
+    if !data.mixesExpiredReference, coverage == .complete, let value, mode == .average || mode == .sum || mode == .median {
         if let objective, objective > 0 { ratio = 100 * value / objective }
         var reference: Record = [:]
         if let goal = data.days.last?.target?["goal"] { reference["goal"] = goal }
@@ -1055,6 +1060,7 @@ struct DashboardView: View {
     }
 
     private func kpiStatus(_ key: String, data: DashboardSnapshot) -> Domain.Adherence? {
+        guard !data.mixesExpiredReference else { return nil }
         let consumed = data.days.compactMap { nutritionValue($0.total, key) }.reduce(0, +)
         let defined = data.days.compactMap(\.target)
         let objective = defined.compactMap { nutritionValue($0, key) }.reduce(0, +)
@@ -1296,13 +1302,14 @@ struct DashboardView: View {
             return objective > 0 ? (store.tr(variable.label), objective, variable) : nil
         }
         let points = dataWithTargets.compactMap { row -> (String, Double)? in
-            guard !data.logged.isEmpty, data.logged.allSatisfy({ $0.coverage(row.variable.id) == .complete }) else { return nil }
+            guard !data.mixesExpiredReference, !data.logged.isEmpty,
+                  data.logged.allSatisfy({ $0.coverage(row.variable.id) == .complete }) else { return nil }
             let actual = data.days.compactMap { nutritionValue($0.total, row.variable.id) }.reduce(0, +)
             return (row.label, min(150, 100 * actual / row.objective))
         }
         return dashboardCard("Huella nutricional (micros vs. objetivo)", hint: "Cada punta es un micronutriente. Cuanto más lejos del centro, más cerca (o por encima) llegaste de tu objetivo ese periodo — el borde del gráfico es 150%.") {
             if points.isEmpty {
-                let status = data.logged.isEmpty ? "Sin registros en el rango" :
+                let status = data.mixesExpiredReference ? "Fase vencida" : data.logged.isEmpty ? "Sin registros en el rango" :
                     dataWithTargets.isEmpty ? "Registra objetivos de micros en Metas" : "Sin micros con cobertura completa en este periodo."
                 emptyChart(status)
             } else {
@@ -3036,6 +3043,22 @@ func checkDashboardCoverage(today: Date) throws {
         throw FeatureError("Module check failed · declared zero and sodium floor")
     }
 
+    let expiring: [Record] = (0...6).map { dow in
+        ["valid_from": .string(dates[0]), "dow": .number(Double(dow)), "kcal": .number(2000),
+         "rules": .object(["valid_until": .string(dates[1])])]
+    }
+    let phases = DashboardPhase.list(expiring, end: dates[2])
+    let mixed = DashboardSnapshot(period: window, entries: [], totals: totals, prior: [],
+                                  weights: [], history: [], targets: expiring, phases: phases)
+    let energy = DashboardVariable(id: "kcal", label: "Energía", unit: "kcal", source: .macro)
+    let mixedAverage = dashboardSummary(energy, mode: .average, data: mixed, bands: [:])
+    let mixedBayes = dashboardSummary(energy, mode: .bayes, data: mixed, bands: [:])
+    guard phases.last?.range.upperBound == dates[1], mixed.mixesExpiredReference,
+          mixedAverage.value == 2000, mixedAverage.status == nil, mixedAverage.ratio == nil,
+          mixedBayes.bayesCount == 2 else {
+        throw FeatureError("Module check failed · expired phase cannot grade a period total")
+    }
+
     let yesterday = dates[2]
     let todayKey = Day.key(today)
     guard closedDashboardWindow(start: todayKey, end: todayKey, closed: yesterday) == nil,
@@ -3347,9 +3370,11 @@ private struct DashboardProteinPlot: View {
         let ordered = groups.keys.sorted()
         let points: [(key: String, label: String, protein: Double?, floor: Double?, bound: Record)] = ordered.enumerated().map { index, key in
             let week = groups[key] ?? []
+            let mixesExpiredReference = week.contains { $0.registered && $0.expiredReference }
             return (key, (store.lang == "en" ? "W" : "S") + String(index + 1),
                     mean(week.filter(\.registered).map { $0.total.number("protein_g") ?? 0 }),
-                    mean(week.compactMap { $0.target?.number("protein_g") }), periodBounds(week, key: "protein_g"))
+                    mixesExpiredReference ? nil : mean(week.compactMap { $0.target?.number("protein_g") }),
+                    mixesExpiredReference ? [:] : periodBounds(week, key: "protein_g"))
         }
         let labels = points.map(\.key)
         Chart {

@@ -44,6 +44,7 @@ import {
   addDaysISO,
   weekdayOf,
   resolveTarget,
+  targetResolution,
   nutrientKind,
   classifyNutrient,
   hasBound,
@@ -563,7 +564,7 @@ function computeStats(dates, dailyTotals, targets) {
   const periodStart = Date.parse(dates[0]);
   const chartData = dates.map((day) => {
     const row = byDay.get(day);
-    const target = resolveTarget(targets, day);
+    const { target, expiredUntil } = targetResolution(targets, day);
     const kcal = Number(row?.kcal || 0);
     const registrado = kcal > 0;
     if (registrado) daysLogged++;
@@ -603,6 +604,7 @@ function computeStats(dates, dailyTotals, targets) {
       targetMicros: target?.micros ?? null,
       bounds: target?.bounds ?? null, // explicit mín/máx per nutrient (wins over the archetype)
       hasTarget: !!target,
+      expiredReference: !!expiredUntil,
       goal: target?.goal ?? null, // day's regimen: biases the kcal band (diana)
       protein: registrado ? protein_g : null,
       proteinFloor: target?.protein_g ?? null,
@@ -658,12 +660,14 @@ function buildWeeks(start, end) {
 function weeklyProteinData(weeks, dateSet, dayInfo) {
   return weeks.map((week, i) => {
     let sum = 0, count = 0, floorSum = 0, floorCount = 0;
+    let mixesExpiredReference = false;
     for (const d of week) {
       if (!dateSet.has(d)) continue;
       const info = dayInfo.get(d);
       if (info?.registrado) {
         sum += info.protein;
         count++;
+        if (info.expiredReference) mixesExpiredReference = true;
       }
       if (info?.proteinFloor != null) {
         floorSum += info.proteinFloor;
@@ -673,8 +677,8 @@ function weeklyProteinData(weeks, dateSet, dayInfo) {
     return {
       week: `${getLang() === 'en' ? 'W' : 'S'}${i + 1}`,
       protein: count ? sum / count : null,
-      floor: floorCount ? floorSum / floorCount : null,
-      bound: periodBound(week.filter((d) => dateSet.has(d)).map((d) => dayInfo.get(d)).filter(Boolean), 'protein_g'),
+      floor: floorCount && !mixesExpiredReference ? floorSum / floorCount : null,
+      bound: mixesExpiredReference ? null : periodBound(week.filter((d) => dateSet.has(d)).map((d) => dayInfo.get(d)).filter(Boolean), 'protein_g'),
     };
   });
 }
@@ -1140,6 +1144,7 @@ export default function Dashboard({ userId }) {
       const ms = computeMetricStats(registeredDays, advancedDays, key);
       const b = calcMode === 'bayes' ? bayesForMetric(completeDaysFull, key) : null;
       const cells = summaryCells(calcMode, ms, objStats, b);
+      if (mixesExpiredReference) cells[3] = '';
       const micro = !['kcal', 'protein_g', 'carbs_g', 'fat_g'].includes(key);
       const coverage = micro ? coverageInfo(registeredDays, key) : null;
       if (coverage?.warn || (micro && !ms.n)) {
@@ -1239,6 +1244,7 @@ export default function Dashboard({ userId }) {
   const activePhaseDays = crossesPhases && !phaseMode ? new Set(realPhases[realPhases.length - 1].days) : null;
 
   const registeredDays = chartData.filter((d) => d.registrado);
+  const mixesExpiredReference = registeredDays.some((d) => d.expiredReference);
   const completeDaysFull = registeredDays.filter((d) => d.completeness !== 'parcial');
   const advancedDays = completeDaysFull.filter((d) => !activePhaseDays || activePhaseDays.has(d.day));
   const partialDaysFull = registeredDays.length - completeDaysFull.length;
@@ -1303,7 +1309,7 @@ export default function Dashboard({ userId }) {
   // daily bound × days with target; the sodium ceiling is the only relaxable medical side.
   const nTargetDays = chartData.filter((d) => d.hasTarget).length;
   const kpiBound = (key) => scaleBound(periodBound(chartData, key), nTargetDays);
-  const sodiumBounds = periodBound(chartData, 'sodio_mg');
+  const sodiumBounds = mixesExpiredReference ? null : periodBound(chartData, 'sodio_mg');
   const sodCeil = sodiumBounds?.max ?? SODIUM_CEILING_MG;
   const weeks = dates.length ? buildWeeks(start, end).filter((w) => w.some((d) => dateSet.has(d))) : [];
   const proteinWeekly = weeklyProteinData(weeks, dateSet, dayInfo);
@@ -1348,7 +1354,7 @@ export default function Dashboard({ userId }) {
   // "Huella nutricional" radar: MICROS_DEFAULT micros with objective > 0,
   // % of the objective per the range's Suma-vs-objective (fixed, does not change with the selector).
   const radarData = MICROS.slice(0, MICROS_DEFAULT)
-    .filter((m) => registeredDays.length > 0 && m.key !== 'agua_ml' && stats.microsTarget[m.key] > 0 && !coverageInfo(registeredDays, m.key).warn)
+    .filter((m) => !mixesExpiredReference && registeredDays.length > 0 && m.key !== 'agua_ml' && stats.microsTarget[m.key] > 0 && !coverageInfo(registeredDays, m.key).warn)
     .map((m) => ({
       label: m.label,
       value: Math.min(150, ((stats.microsConsumed[m.key] || 0) / stats.microsTarget[m.key]) * 100),
@@ -1383,7 +1389,7 @@ export default function Dashboard({ userId }) {
         </td>
         <td className="py-1 text-right font-mono tabular-nums text-text-2">{det}</td>
         <td className="py-1 text-right font-mono tabular-nums text-text-2">{obj === '' ? '—' : `${obj} ${m.unit}`}</td>
-        <td className="py-1 text-right font-mono tabular-nums text-text-2">{coverage.warn || pct === '' ? '—' : pct}</td>
+        <td className="py-1 text-right font-mono tabular-nums text-text-2">{coverage.warn || mixesExpiredReference || pct === '' ? '—' : pct}</td>
       </tr>
     );
   }
@@ -1820,7 +1826,7 @@ export default function Dashboard({ userId }) {
             label={t("Kcal")}
             display={metricDisplay(calcMode, msKcal, bKcal, '', 1)}
             delta={showDelta ? pctDelta(stats.avgTotals.kcal, prevStats.avgTotals.kcal) : null}
-            status={classifyNutrient('kcal', stats.consumedTotals.kcal, stats.targetTotals.kcal, { goal: periodGoal, bounds: kpiBound('kcal') })}
+            status={mixesExpiredReference ? null : classifyNutrient('kcal', stats.consumedTotals.kcal, stats.targetTotals.kcal, { goal: periodGoal, bounds: kpiBound('kcal') })}
             sparkline={chartData.map((d) => d.kcal)}
             sparkColor="var(--d-kcal)"
           />
@@ -1828,7 +1834,7 @@ export default function Dashboard({ userId }) {
             label={t("Proteína")}
             display={metricDisplay(calcMode, msProtein, bProtein, ' g', 1)}
             delta={showDelta ? pctDelta(stats.avgTotals.protein_g, prevStats.avgTotals.protein_g) : null}
-            status={classifyNutrient('protein_g', stats.consumedTotals.protein_g, stats.targetTotals.protein_g, { bounds: kpiBound('protein_g') })}
+            status={mixesExpiredReference ? null : classifyNutrient('protein_g', stats.consumedTotals.protein_g, stats.targetTotals.protein_g, { bounds: kpiBound('protein_g') })}
             sparkline={chartData.map((d) => d.protein)}
             sparkColor="var(--d-prot)"
           />
@@ -1836,7 +1842,7 @@ export default function Dashboard({ userId }) {
             label={t("Carbs")}
             display={metricDisplay(calcMode, msCarbs, bCarbs, ' g', 1)}
             delta={showDelta ? pctDelta(stats.avgTotals.carbs_g, prevStats.avgTotals.carbs_g) : null}
-            status={classifyNutrient('carbs_g', stats.consumedTotals.carbs_g, stats.targetTotals.carbs_g, { bounds: kpiBound('carbs_g') })}
+            status={mixesExpiredReference ? null : classifyNutrient('carbs_g', stats.consumedTotals.carbs_g, stats.targetTotals.carbs_g, { bounds: kpiBound('carbs_g') })}
             sparkline={chartData.map((d) => (d.values ? d.values.carbs_g : null))}
             sparkColor="var(--d-carb)"
           />
@@ -1844,7 +1850,7 @@ export default function Dashboard({ userId }) {
             label={t("Grasa")}
             display={metricDisplay(calcMode, msFat, bFat, ' g', 1)}
             delta={showDelta ? pctDelta(stats.avgTotals.fat_g, prevStats.avgTotals.fat_g) : null}
-            status={classifyNutrient('fat_g', stats.consumedTotals.fat_g, stats.targetTotals.fat_g, { bounds: kpiBound('fat_g') })}
+            status={mixesExpiredReference ? null : classifyNutrient('fat_g', stats.consumedTotals.fat_g, stats.targetTotals.fat_g, { bounds: kpiBound('fat_g') })}
             sparkline={chartData.map((d) => (d.values ? d.values.fat_g : null))}
             sparkColor="var(--d-fat)"
           />
@@ -1977,7 +1983,7 @@ export default function Dashboard({ userId }) {
             </Hint>
           </p>
           {radarData.length === 0 ? (
-            <p className="text-sm text-text-2 py-8 text-center">{!registeredDays.length ? t('Sin registros en el rango')
+            <p className="text-sm text-text-2 py-8 text-center">{mixesExpiredReference ? t('Fase vencida') : !registeredDays.length ? t('Sin registros en el rango')
               : MICROS.slice(0, MICROS_DEFAULT).some((m) => stats.microsTarget[m.key] > 0)
                 ? t('Sin micros con cobertura completa en este periodo.') : t('Registra objetivos de micros en Metas')}</p>
           ) : (
@@ -2536,6 +2542,7 @@ function MicrosTable({
   calcMode,
   phaseHintText,
 }) {
+  const mixesExpiredReference = registeredDays.some((d) => d.expiredReference);
   const visible = MICROS.filter((m, i) => (i < MICROS_DEFAULT || favs.includes(m.key)) && m.key !== 'agua_ml');
   const hidden = MICROS.filter(
     (m, i) =>
@@ -2561,7 +2568,7 @@ function MicrosTable({
     const kind = nutrientKind(m.key);
     const cmpPair = { suma: [ms.sum, objStats.sum], promedio: [ms.avg, objStats.avg], mediana: [ms.median, objStats.median] }[calcMode];
     let rowStatus = null;
-    if (!degraded && !sodiumDanger && cmpPair && m.key !== 'sodio_mg') {
+    if (!mixesExpiredReference && !degraded && !sodiumDanger && cmpPair && m.key !== 'sodio_mg') {
       const [val, tgt] = cmpPair;
       if (pBound && val != null) rowStatus = classifyNutrient(m.key, val, tgt, { bounds: calcMode === 'suma' ? scaleBound(pBound, objStats.n || chartData.filter((d) => d.hasTarget).length) : pBound });
       else if (objStats.n && (kind === 'techo' || kind === 'piso') && val != null && tgt > 0) rowStatus = classifyNutrient(m.key, val, tgt);
@@ -2574,7 +2581,7 @@ function MicrosTable({
           <MetricCellText display={consumedDisplay} />
         </td>
         <td className="py-2 text-right font-mono tabular-nums text-text-2">{targetCell(calcMode, objStats, m.unit)}</td>
-        <td className="py-2 text-right font-mono tabular-nums text-text-2">{coverage.warn ? '–' : pctCell(calcMode, ms, objStats)}</td>
+        <td className="py-2 text-right font-mono tabular-nums text-text-2">{coverage.warn || mixesExpiredReference ? '–' : pctCell(calcMode, ms, objStats)}</td>
       </tr>
     );
   };

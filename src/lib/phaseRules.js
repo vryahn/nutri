@@ -5,6 +5,6 @@ export function hasConfiguredRules(rules) {
 export function storedPhaseRules(week) {
   return week?.find((row) => {
     const rules = row?.rules;
-    return hasConfiguredRules(rules) || rules?.transition?.kind === 'coupled_band' || rules?.review?.kind === 'energy_reference';
+    return hasConfiguredRules(rules) || rules?.valid_until || rules?.transition?.kind === 'coupled_band' || rules?.review?.kind === 'energy_reference';
   })?.rules;
 }

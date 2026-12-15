@@ -61,6 +61,28 @@ describe('nutrition tools over MCP', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('returns an expired reference only during the gap without a usable date override', async () => {
+    const end = '2026-12-31';
+    const following = '2027-01-01';
+    const phase = { valid_from: '2026-12-12', kcal: 2078, rules: { valid_until: end } };
+    const rows = [{ ...phase, dow: 4 }, { ...phase, dow: 5 }];
+    const successor = { valid_from: following, dow: 5, kcal: 2300 };
+    const override = { day: following, kcal: 2350 };
+    const query = async (data, day) => {
+      let result;
+      await from.withImplementation(() => ({ select: async () => ({ data }) }), async () => {
+        result = await client.callTool({ name: 'get_targets', arguments: { day } });
+      });
+      return result.structuredContent;
+    };
+    expect(await query(rows, end)).toEqual({ day: end, resolved: rows[0] });
+    expect(await query(rows, following)).toMatchObject({ day: following, resolved: null, expired_until: end });
+    expect(await query([...rows, successor], following)).toEqual({ day: following, resolved: successor });
+    expect(await query([...rows, override], following)).toEqual({ day: following, resolved: override });
+    const noLimit = { ...rows[1], rules: {} };
+    expect(await query([noLimit], following)).toEqual({ day: following, resolved: noLimit });
+  });
+
   it('passes a named local time zone to atomic writes and rejects unknown zones', async () => {
     rpc.mockResolvedValue({ data: { day: target.day, metrics: { peso_kg: 70 } } });
     const input = { metrics: { peso_kg: 70 }, time_zone: 'America/Cancun' };
@@ -80,7 +102,7 @@ describe('nutrition tools over MCP', () => {
     const portion = { day, grams: 50, food_id: 'cereal', meal_label_id: 'lunch', kcal: 75 };
     rows[0] = { ...portion, id: 'a', created_at: day + 'T12:00:00Z' };
     rows.push({ ...portion, id: 'b', created_at: day + 'T12:22:00Z' });
-    const totals = { day, micros: { agua_ml: 775.25 }, micros_complete: {} };
+    const totals = { day, micros: { agua_ml: 775.25, sodio_mg: 100, potasio_mg: 0 }, micros_complete: { potasio_mg: true } };
     const range = vi.fn(async (start, end) => ({ data: rows.slice(start, end + 1) }));
     const query = { order: () => query, range };
     await from.withImplementation((table) => {
@@ -91,6 +113,9 @@ describe('nutrition tools over MCP', () => {
     }, async () => {
       const result = await client.callTool({ name: 'get_day', arguments: { day } });
       expect(result.isError).not.toBe(true);
+      expect(result.structuredContent.micro_coverage).toMatchObject({
+        sodio_mg: 'partial', potasio_mg: 'complete', magnesio_mg: 'unknown',
+      });
       expect(result.structuredContent).toMatchObject({ day, logged: true, totals, possible_duplicate_ids: ['a', 'b'], water: { plain_ml: 600.25, total_ml: 775.25, total_coverage: 'partial' } });
     });
     expect(range.mock.calls).toEqual([[0, 999], [1000, 1999]]);

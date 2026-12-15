@@ -236,6 +236,40 @@ struct NutriChecks {
         let candidates = [recurring, override, future]
         try require(Domain.resolveTarget(candidates, "2026-11-16") == override &&
                     Domain.activePhase(candidates, day: "2026-11-16") == [recurring], "Daily override leaves active review phase intact")
+        let end = "2026-12-31"
+        let following = "2027-01-01"
+        let expiring: [Record] = (0...6).map { dow in
+            ["valid_from": .string("2026-12-12"), "dow": .number(Double(dow)), "kcal": .number(2078),
+             "rules": .object(["valid_until": .string(end)])]
+        }
+        let unbounded: Record = ["valid_from": .string("2026-12-01"), "dow": .number(5), "kcal": .number(1700)]
+        let rows = [unbounded] + expiring
+        let successor: Record = ["valid_from": .string(following), "dow": .number(5), "kcal": .number(2300)]
+        let exception: Record = ["day": .string(following), "kcal": .number(2350)]
+        try require(Domain.resolveTarget(rows, end) == expiring[4] &&
+                    Domain.targetResolution(rows, following).expiredUntil == end &&
+                    Domain.resolveTarget(rows, following) == nil &&
+                    Domain.activePhase(rows, day: following).isEmpty, "Phase end includes Dec 31; Jan 1 does not revive the previous phase")
+        try require(Domain.resolveTarget(rows + [successor], end) == expiring[4] &&
+                    Domain.resolveTarget(rows + [successor], following) == successor &&
+                    Domain.resolveTarget(rows + [exception], following) == exception &&
+                    Domain.resolveTarget(rows + [successor, exception], following) == exception &&
+                    Domain.resolveTarget([unbounded], following) == unbounded, "Successor, exact override and open-ended account resolve across the new year")
+        try require(normalizedRules(expiring[0].object("rules")).text("valid_until") == end &&
+                    Domain.phaseValidUntil(["valid_until": .string("2026-02-29")]) == nil, "Rule normalization keeps only a valid phase end")
+        if let validDay = isoDate(end), let expiredDay = isoDate(following) {
+            let body: [Record] = (0...27).map { offset in
+                ["day": .string(Day.key(addingDays(-offset, to: validDay))), "metrics": .object(["peso_kg": .number(80)])]
+            }
+            let totals = body.map { ["day": .string($0.text("day")), "kcal": JSONValue.number(1800)] }
+            let rules: Record = ["items": .array([.object(["id": .string("test"), "kind": .string("techo_peso"), "value": .number(75)])])]
+            let open = expiring.map { row in row.merging(["rules": .object(rules)]) { _, value in value } }
+            let limited = expiring.map { row in row.merging(["rules": .object(rules.merging(row.object("rules")) { _, value in value })]) { _, value in value } }
+            try require(NutriCore.phaseProposal(targets: open, phase: open, body: body, totals: totals, today: validDay) != nil &&
+                        NutriCore.phaseProposal(targets: limited, phase: limited, body: body, totals: totals, today: validDay) == nil &&
+                        NutriCore.phaseProposal(targets: limited, phase: limited, body: body, totals: totals, today: expiredDay) == nil,
+                        "Rule proposal cannot start after the approved phase ends")
+        }
         let grams = Domain.grams(28.35 / Domain.gramsPerOunce, unit: "oz")
         try require(Domain.grams(1, unit: "oz") == 28.3495 && Domain.grams(1, unit: "fl oz", density: 1) == 29.5735, "US amount conversion matches web i18n constants")
         try require(grams.map { abs($0 - 28.35) < 0.000001 } == true, "US mass round-trip")

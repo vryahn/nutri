@@ -21,6 +21,7 @@ public func isoDate(_ key: String) -> Date? {
 
 public func normalizedRules(_ raw: Record) -> Record {
     var result: Record = [:]
+    if let end = Domain.phaseValidUntil(raw) { result["valid_until"] = .string(end) }
     func iso(_ value: JSONValue?) -> JSONValue? {
         guard let text = value?.string, text.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { return nil }
         return value
@@ -76,6 +77,8 @@ public func phaseProposal(targets: [Record], phase: [Record], body: [Record], to
     guard let first = phaseRows.first, let from = isoDate(first.text("valid_from")) else { return nil }
     let todayKey = Day.key(today)
     let config = normalizedRules(first.object("rules"))
+    let end = Domain.phaseValidUntil(config)
+    if let end, end < todayKey { return nil }
     guard config.text("paused_until") < todayKey else { return nil }
     let transition = config.object("transition").text("kind") == "coupled_band"
     let weights = Dictionary(body.compactMap { row in row.object("metrics").number("peso_kg").map { (row.text("day"), $0) } }, uniquingKeysWith: { _, last in last })
@@ -126,6 +129,7 @@ public func phaseProposal(targets: [Record], phase: [Record], body: [Record], to
     func proposal(_ reason: String, id: String, delta: Double? = nil, maintenance: Double? = nil, scope: [JSONValue]? = nil) -> PhaseProposal? {
         var changed = false
         let tomorrow = Day.key(addingDays(1, to: today))
+        if let end, end < tomorrow { return nil }
         let rows = phaseRows.map { source -> Record in
             var row = source
             row["valid_from"] = .string(tomorrow)

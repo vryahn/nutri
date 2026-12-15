@@ -92,6 +92,7 @@ private struct PhaseDraft: Identifiable {
         }
         return Day.key(date) != Day.key(baseline.date) || label != baseline.label || description != baseline.description
             || goal != baseline.goal || fields(weekdays) != fields(baseline.weekdays)
+            || rules["valid_until"] != baseline.rules["valid_until"]
     }
 }
 
@@ -433,7 +434,9 @@ struct TargetsView: View {
         let description = rows.first { !$0.text("description").isEmpty }?.text("description") ?? ""
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
-                TargetKicker(kind: kind)
+                if kind == .current, let end = phaseEnd(date), end < today {
+                    Text(store.tr("Fase vencida")).font(.nutriSans(12)).foregroundStyle(palette.text2)
+                } else { TargetKicker(kind: kind) }
                 Spacer()
                 if kind == .current {
                     accentAction(store.tr("Editar reglas"), size: 12.5) { rulesDraft = PhaseDraft(kind: .current, date: date, rows: rows) }
@@ -473,9 +476,8 @@ struct TargetsView: View {
     }
 
     private func phaseMeta(_ date: String, kind: PhaseDraft.Kind) -> some View {
-        let next = nextStart(date)
-        let count = next.map { elapsed(date, $0) }
-        let index = elapsed(date, today) + 1
+        let count = phaseEnd(date).map { elapsed(date, $0) + 1 }
+        let index = min(elapsed(date, today) + 1, count ?? Int.max)
         let progress = kind == .history ? 1 : count.map { min(1, max(0, Double(index) / Double(max(1, $0)))) } ?? 0
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -639,8 +641,13 @@ struct TargetsView: View {
 
     private func goalLabel(_ goal: String) -> String { store.tr(phaseGoals.first { $0.0 == goal }?.1 ?? "Sin tipo") }
     private func nextStart(_ date: String) -> String? { phases.reversed().first { $0 > date } }
+    private func phaseEnd(_ date: String) -> String? {
+        let declared = phaseRows.first { $0.text("valid_from") == date }.flatMap { Domain.phaseValidUntil($0.object("rules")) }
+        let lastBeforeNext = nextStart(date).flatMap(isoDate).map { Day.key(addingDays(-1, to: $0)) }
+        return [declared, lastBeforeNext].compactMap { $0 }.min()
+    }
     private func dateSpan(_ date: String) -> String {
-        shortDate(date) + " → " + (nextStart(date).flatMap(isoDate).map { shortDate(Day.key(addingDays(-1, to: $0))) } ?? store.tr("sin fin"))
+        shortDate(date) + " → " + (phaseEnd(date).map { shortDate($0) } ?? store.tr("sin fin"))
     }
     private func shortDate(_ key: String, weekday: Bool = false) -> String { targetDateLabel(key, lang: store.lang, weekday: weekday) }
     private func relative(_ text: String, _ n: Int, singular: String = "día", plural: String = "días") -> String {
@@ -1083,7 +1090,13 @@ private struct TargetDecisionSheet: View {
                 defer { busy = false }
                 do {
                     var outgoing = input
-                    if version { outgoing.date = Date(); outgoing.rules = [:] }
+                    if version {
+                        outgoing.date = Date()
+                        let previousEnd = input.baseline.first { $0.object("rules")["valid_until"] != nil }?.object("rules")["valid_until"]
+                        let editedEnd = input.rules["valid_until"]
+                        outgoing.rules = [:]
+                        if editedEnd != previousEnd { outgoing.rules["valid_until"] = editedEnd }
+                    }
                     try await onSave(outgoing, version)
                 } catch { self.error = store.tr(error.localizedDescription) }
             }
@@ -1175,6 +1188,18 @@ private struct PhaseEditor: View {
                 targetInput(store.tr("Descripción"), text: $draft.description, placeholder: store.tr("Objetivo de la fase"))
                 TargetGoalPicker(goal: $draft.goal)
                 if draft.kind != .current { targetDateField(store.tr("Aplica desde"), selection: $draft.date) }
+                if Domain.phaseValidUntil(draft.rules) != nil {
+                    targetDateField(store.tr("Último día de vigencia (opcional)"), selection: Binding(
+                        get: { isoDate(draft.rules.text("valid_until")) ?? draft.date },
+                        set: { draft.rules["valid_until"] = .string(Day.key($0)) }
+                    ))
+                    Button(store.tr("Quitar fecha final")) { draft.rules["valid_until"] = nil }
+                        .buttonStyle(NutriButtonStyle(.quiet))
+                } else {
+                    Button(store.tr("Último día de vigencia (opcional)")) {
+                        draft.rules["valid_until"] = .string(Day.key(max(draft.date, Date())))
+                    }.buttonStyle(NutriButtonStyle(.secondary))
+                }
                 Divider().overlay(palette.border)
                 HStack {
                     Text(store.tr("Semana de la fase")).font(.nutriSans(12, weight: .medium)).foregroundStyle(palette.text2)
@@ -1628,6 +1653,9 @@ private struct PhaseRulesEditor: View {
 
 private func phasePayload(_ input: PhaseDraft, owner: String, validFrom: String) throws -> [Record] {
     let rules = normalizedRules(input.rules)
+    if let end = Domain.phaseValidUntil(rules), end < validFrom {
+        throw NutriError("La fecha final debe ser igual o posterior a la fecha de inicio.")
+    }
     return try input.weekdays.enumerated().map { dow, values in
         var row = try values.encoded()
         row["dow"] = .number(Double(dow))
