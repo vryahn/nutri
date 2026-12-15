@@ -268,7 +268,11 @@ final class Store: ObservableObject {
         } catch { report(error) }
         do { outbox = try EntryOutbox(directory: root, owner: auth.user.id) }
         catch { queueUnavailable = true; report(error, as: "No se pudo abrir la cola de cambios de esta cuenta.") }
-        do { recordOutbox = try RecordOutbox(directory: root, owner: auth.user.id) }
+        do {
+            var queue = try RecordOutbox(directory: root, owner: auth.user.id)
+            try recoverSearchIndexConflicts(&queue)
+            recordOutbox = queue
+        }
         catch { queueUnavailable = true; report(error, as: "No se pudo abrir la cola de cambios de esta cuenta.") }
         changedRecords()
         prefs = cached("prefs", ["select": "data"])?.first?.object("data") ?? [:]
@@ -278,6 +282,30 @@ final class Store: ObservableObject {
                 bodyPhotoOperations = bodyPhotoOutbox?.operations ?? []
             } catch { report(error, as: "No se pudieron abrir las fotos pendientes.") }
         }
+    }
+
+    // Older clients compared an omitted search vector to SQL NULL. Only that
+    // derived update can be dropped. Preserve the diary operation and its UUID.
+    private func recoverSearchIndexConflicts(_ queue: inout RecordOutbox) throws {
+        let stale = queue.operations.filter {
+            $0.resource == "foods" && $0.kind == .update && $0.attempted
+                && $0.failure == "Records changed after review or are unavailable"
+                && $0.body?.object?.keys.sorted() == ["embedding"] && $0.expected == ["embedding": .null]
+                && $0.filter["id"]?.hasPrefix("eq.") == true
+        }
+        guard !stale.isEmpty else { return }
+        let ids = Set(stale.map(\.id))
+        let foods = Set(stale.compactMap { $0.filter["id"] })
+        var kept = queue.operations.filter { !ids.contains($0.id) }
+        for i in kept.indices {
+            let entry = kept[i]
+            guard entry.resource == "entries", entry.kind == .insert, !entry.attempted,
+                  entry.failure == "Primero revisa el alimento, la receta o la etiqueta de este registro.",
+                  let food = entry.body?.object?["food_id"]?.string, foods.contains("eq." + food),
+                  !kept.contains(where: { $0.failure != nil && depends(entry, on: $0) }) else { continue }
+            kept[i].failure = nil
+        }
+        try queue.replace(kept)
     }
 
     private func reset() {
@@ -680,6 +708,17 @@ final class Store: ObservableObject {
     @discardableResult
     func update(_ table: String, _ query: [String: String], _ body: Record) async throws -> [Record] {
         guard !query.isEmpty else { throw NutriError("Falta el filtro de edición.") }
+        // Like the web client, refresh the derived search index outside the
+        // diary queue. The name and brand filters guard against a later rename.
+        if table == "foods", body.keys.sorted() == ["embedding"],
+           query["id"]?.hasPrefix("eq.") == true, query["name"] != nil, query["brand"] != nil {
+            guard let owner, let api, !signingOut, networkAvailable, !offline, !demoActive else { return [] }
+            var filter = query
+            filter["owner"] = "eq." + owner
+            filter["select"] = "id"
+            return try await api.rows("PATCH", table, query: filter, body: .object(body),
+                                      prefer: "return=representation", owner: owner)
+        }
         return try await mutate("PATCH", table, query: query, body: .object(body))
     }
 

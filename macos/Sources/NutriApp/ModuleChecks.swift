@@ -310,6 +310,55 @@ private func checkRejectedCatalogDependencies() async throws {
           try RecordOutbox(directory: root, owner: UUID().uuidString).operations.isEmpty else {
         throw FeatureError("Resolution must persist per account and preserve the original operation ID and payload on retry.")
     }
+
+    try checkRejectedFoodEmbedding(auth, owner: owner, root: root.appendingPathComponent("food-embedding"))
+}
+
+@MainActor
+private func checkRejectedFoodEmbedding(_ auth: AuthSession, owner: String, root: URL) throws {
+    let foodID = UUID().uuidString.lowercased()
+    let food: Record = ["id": .string(foodID), "name": .string("Fixture soda"), "brand": .string("Fixture brand")]
+    let embedding: JSONValue = .array([.number(0.5)])
+    let conflict = "Records changed after review or are unavailable"
+    let dependencyFailure = "Primero revisa el alimento, la receta o la etiqueta de este registro."
+    var index = RecordMutation(owner: owner, kind: .update, resource: "foods", body: .object(["embedding": embedding]),
+                               filter: ["id": "eq." + foodID, "name": "eq." + food.text("name"), "brand": "eq." + food.text("brand")],
+                               expected: ["embedding": .null], changes: [RecordChange("foods", before: food, after: food)])
+    index.attempted = true
+    index.failure = conflict
+
+    func ingestion(_ foodID: String) -> RecordMutation {
+        let row: Record = ["id": .string(UUID().uuidString.lowercased()), "food_id": .string(foodID),
+                           "day": .string("2026-12-07"), "grams": .number(355)]
+        return RecordMutation(owner: owner, kind: .insert, resource: "entries", body: .object(row))
+    }
+    var blocked = ingestion(foodID)
+    blocked.failure = dependencyFailure
+    let unrelatedFood: Record = ["id": .string(UUID().uuidString.lowercased()), "name": .string("Rejected food")]
+    var rejected = RecordMutation(owner: owner, kind: .insert, resource: "foods", body: .object(unrelatedFood),
+                                  changes: [RecordChange("foods", after: unrelatedFood)])
+    rejected.attempted = true
+    rejected.failure = conflict
+    var unrelated = ingestion(unrelatedFood.text("id"))
+    unrelated.failure = dependencyFailure
+    var outbox = try RecordOutbox(directory: root, owner: owner)
+    for operation in [index, blocked, rejected, unrelated] { try outbox.save(operation) }
+
+    for _ in 0..<2 {
+        let store = Store(offlineFixture: auth, root: root)
+        let persisted = try RecordOutbox(directory: root, owner: owner).operations
+        guard !persisted.contains(where: { $0.id == index.id }),
+              let recovered = persisted.first(where: { $0.id == blocked.id }),
+              recovered.failure == nil, !recovered.attempted, recovered.request == blocked.request else {
+            throw FeatureError("A rejected food embedding must be retired and its blocked 355 g entry restored intact on startup.")
+        }
+        guard persisted.count == 3, Set(store.syncProblems.map(\.id)) == [rejected.id, unrelated.id],
+              [rejected, unrelated].allSatisfy({ original in
+                  persisted.contains { $0.request == original.request && $0.failure == original.failure && $0.attempted == original.attempted }
+              }) else {
+            throw FeatureError("Repairing a rejected food embedding must preserve actual rejections and their blocked entries.")
+        }
+    }
 }
 
 @MainActor
