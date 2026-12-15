@@ -1061,8 +1061,14 @@ final class NutriUITests: XCTestCase {
         let waistID = "body.metric.cintura_cm"
         let errorTitle = "Error de Nutri"
 
-        func openWaist(in app: XCUIApplication) -> XCUIElement {
+        func openWaist(in app: XCUIApplication, verifyPriorWeight: Bool = false) -> XCUIElement {
             openProgress("Medidas", in: app)
+            // Check the first lazy grid before scrolling it out of the accessibility tree.
+            if verifyPriorWeight {
+                let priorWeight = NSPredicate(format: "value == %@", "72")
+                let weight = app.textFields["body.metric.peso_kg"]
+                XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: priorWeight, object: weight)], timeout: 15), .completed, app.debugDescription)
+            }
             let waist = app.textFields[waistID]
             if !waist.exists {
                 let more = app.buttons["Más medidas ▾"]
@@ -1093,10 +1099,7 @@ final class NutriUITests: XCTestCase {
         reopened.terminate()
 
         let connected = launch(demo: true, arguments: fixture)
-        let connectedWaist = openWaist(in: connected)
-        let priorWeight = NSPredicate(format: "value == %@", "72")
-        let weight = connected.textFields["body.metric.peso_kg"]
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: priorWeight, object: weight)], timeout: 15), .completed)
+        let connectedWaist = openWaist(in: connected, verifyPriorWeight: true)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: captured, object: connectedWaist)], timeout: 10), .completed)
         let sync = connected.buttons.matching(NSPredicate(format: "label CONTAINS %@", "pendientes")).firstMatch
         XCTAssertTrue(sync.waitForNonExistence(timeout: 15), connected.debugDescription)
@@ -1104,9 +1107,8 @@ final class NutriUITests: XCTestCase {
         connected.terminate()
 
         let readback = launch(demo: true, arguments: fixture + ["--ios-ui-catalog-order-readback"])
-        let syncedWaist = openWaist(in: readback)
+        let syncedWaist = openWaist(in: readback, verifyPriorWeight: true)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: captured, object: syncedWaist)], timeout: 10), .completed)
-        XCTAssertEqual(readback.textFields["body.metric.peso_kg"].value as? String, "72")
     }
 
     @MainActor
