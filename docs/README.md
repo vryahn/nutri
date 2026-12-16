@@ -1,6 +1,6 @@
 # Manual de Nutri
 
-Nutri tiene cuatro clientes. La web instalable, la app de macOS y las betas para iPhone y [Android](../android/README.md) consultan la misma cuenta de Supabase. La web dibuja sus pantallas con React. macOS y iPhone comparten vistas SwiftUI y un núcleo Swift. El identificador de la cuenta, las unidades almacenadas y las reglas de acceso conectan los tres clientes. Cada instalación conserva su propia sesión y sus operaciones pendientes.
+Nutri tiene cuatro clientes. La web instalable, la app de macOS y las betas para iPhone y [Android](../android/README.md) consultan la misma cuenta de Supabase. La web dibuja sus pantallas con React. macOS y iPhone comparten vistas SwiftUI y un núcleo Swift. Android usa Compose y empaqueta las definiciones de nutrientes, fuentes y traducciones compartidas. El identificador de la cuenta, las unidades almacenadas y las reglas de acceso conectan los cuatro clientes. Cada instalación conserva su propia sesión y sus operaciones pendientes.
 
 ## Elige tu punto de entrada
 

@@ -10,6 +10,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -20,6 +23,7 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class TodayTest {
+    @org.junit.Before fun spanish() { nutriLanguage = "es" }
     @get:Rule
     val compose = createComposeRule()
 
@@ -110,4 +114,63 @@ class TodayTest {
         compose.onNodeWithTag("today_next_day").performClick()
         compose.runOnIdle { assertEquals("2026-12-15", snapshot.value.day) }
     }
+    @Test
+    fun compactSummaryOpensEachLayoutAndCustomization() {
+        val day = initial.day
+        val targets = listOf(JSONObject("""{"day":"$day","kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70}"""))
+        val entry = project(journalObject("id" to "entry", "food_id" to "tuna", "day" to day, "meal_label_id" to "lunch", "grams" to 150), initial)
+        val populated = initial.copy(entries = listOf(entry), targets = targets)
+        compose.setContent { NutriTheme(true) { Today(populated, {}, {}, {}) } }
+        compose.onNodeWithTag("today_summary").assertIsDisplayed()
+        compose.onRoot().saveScreenshot("hoy-compacto")
+        compose.onNodeWithTag("today_summary").performClick()
+        compose.onNodeWithText("ESTADO ACTUAL").assertIsDisplayed()
+        compose.onNodeWithTag("today_summary_cycle").performClick()
+        compose.onNodeWithText("OBJETIVOS").assertIsDisplayed()
+        compose.onRoot().saveScreenshot("hoy-objetivos")
+        compose.onNodeWithTag("today_summary_cycle").performClick()
+        compose.onNodeWithText("MINI").assertIsDisplayed()
+        compose.onNodeWithTag("today_summary_customize").performClick()
+        compose.onNodeWithText("Personalizar resumen").assertIsDisplayed()
+        compose.onNodeWithTag("today_sheet_close").performClick()
+        compose.onNodeWithText("MINI").assertIsDisplayed()
+    }
+
+    @Test
+    fun liveDraftReplacesOneRowAndKeepsPartialSodiumAsObservedAmount() {
+        val water = JSONObject("""{"id":"water","food_id":"water","grams":350,"kcal":0,"micros":{"agua_ml":350},"micros_complete":{"agua_ml":true}}""")
+        val current = JSONObject("""{"id":"existing","food_id":"tuna","grams":150,"kcal":300,"micros":{"sodio_mg":85.9},"micros_complete":{"sodio_mg":true}}""")
+        val target = JSONObject("""{"kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70}""")
+        val amount = mutableStateOf(85.9)
+        compose.setContent { NutriTheme(true) {
+            androidx.compose.foundation.layout.Column {
+                val intake = JSONObject(current.toString()).put("micros", JSONObject().put("sodio_mg", amount.value))
+                JournalLiveSummary(listOf(intake), listOf(water), target, JSONObject())
+            }
+        } }
+        compose.onNodeWithText("86 mg").assertIsDisplayed()
+        compose.onNodeWithText("Parcial").assertIsDisplayed()
+        compose.runOnIdle { amount.value = 88.9 }
+        compose.onNodeWithText("89 mg").assertIsDisplayed()
+        compose.onRoot().saveScreenshot("hoy-diferencia-parcial")
+    }
+
+    @Test
+    fun swipeDeletesTheIntakeAndUndoRestoresIt() {
+        val row = journalObject("id" to "entry", "food_id" to "tuna", "meal_label_id" to "lunch", "grams" to 150, "day" to initial.day)
+        val projected = project(row, initial)
+        val snapshot = mutableStateOf(initial.copy(entries = listOf(projected)))
+        compose.setContent { NutriTheme(true) {
+            Today(snapshot.value, {}, { saved -> snapshot.value = snapshot.value.copy(entries = listOf(project(saved, initial))) },
+                { snapshot.value = snapshot.value.copy(entries = emptyList()) })
+        } }
+        val intake = "today_entry_entry"
+        compose.onNodeWithTag("today_list").performScrollToNode(hasTestTag(intake))
+        compose.onNodeWithTag(intake).performTouchInput { swipeLeft() }
+        compose.onNodeWithTag(intake).assertDoesNotExist()
+        compose.onNodeWithTag("today_undo").performClick()
+        compose.onNodeWithTag("today_list").performScrollToNode(hasTestTag(intake))
+        compose.onNodeWithTag(intake).assertIsDisplayed()
+    }
+
 }

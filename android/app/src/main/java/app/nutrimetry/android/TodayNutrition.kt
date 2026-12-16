@@ -63,8 +63,8 @@ internal fun isDiaryWaterSentinel(row: JSONObject): Boolean {
     val grams = row.diaryNumber("grams") ?: 100.0
     return row.diaryNumber("kcal") == 0.0 && grams > 0 &&
         micros.diaryNumber("agua_ml")?.let { abs(it - grams) < 0.01 } == true &&
-        diaryMacros.drop(1).all { (row.diaryNumber(it.key) ?: 0.0) == 0.0 } &&
-        micros.keys().asSequence().all { it == "agua_ml" || (micros.diaryNumber(it) ?: 0.0) == 0.0 }
+        diaryMacros.drop(1).all { row.isNull(it.key) || row.diaryNumber(it.key) == 0.0 } &&
+        micros.keys().asSequence().all { it == "agua_ml" || micros.isNull(it) || micros.diaryNumber(it) == 0.0 }
 }
 
 internal fun isDiaryWater(row: JSONObject, waterId: String?): Boolean =
@@ -143,3 +143,77 @@ internal fun diaryDanger(key: String, measure: DiaryMeasure, range: DiaryRange, 
     if (!measure.complete) return range.maximum?.let { value > it } == true
     return key == "sodio_mg" && range.deviation(value) != 0.0
 }
+
+internal enum class JournalStatus { GOOD, WARN, DANGER }
+
+internal fun diaryExplicitRange(target: JSONObject?, key: String): DiaryRange {
+    val raw = target?.optJSONObject("bounds")?.optJSONObject(key)
+    return DiaryRange(raw?.diaryNumber("min"), raw?.diaryNumber("max"))
+}
+
+internal fun diaryCoupled(target: JSONObject?, key: String): Boolean =
+    key in listOf("carbs_g", "fat_g") && target?.optJSONObject("rules")?.optJSONObject("transition")
+        ?.optString("kind") == "coupled_band"
+
+internal fun diaryBandMacros(target: JSONObject?, energy: Double): List<Double>? {
+    if (!diaryCoupled(target, "carbs_g")) return null
+    val protein = diaryGoal(target, "protein_g") ?: return null
+    val kcal = diaryExplicitRange(target, "kcal")
+    val carbs = diaryExplicitRange(target, "carbs_g")
+    val fat = diaryExplicitRange(target, "fat_g")
+    val lo = kcal.minimum ?: return null
+    val hi = kcal.maximum ?: return null
+    val c1 = carbs.minimum ?: return null
+    val c2 = carbs.maximum ?: return null
+    val f1 = fat.minimum ?: return null
+    val f2 = fat.maximum ?: return null
+    if (hi <= lo || c2 < c1 || f2 < f1 || energy !in lo..hi ||
+        abs(4 * protein + 4 * c1 + 9 * f1 - lo) > 0.01 || abs(4 * protein + 4 * c2 + 9 * f2 - hi) > 0.01) return null
+    val position = (energy - lo) / (hi - lo)
+    return listOf(protein, c1 + position * (c2 - c1), f1 + position * (f2 - f1))
+}
+
+internal fun diaryStatus(
+    key: String, measure: DiaryMeasure, target: JSONObject?, prefs: JSONObject, hasFood: Boolean,
+): JournalStatus? {
+    val value = measure.value ?: return null
+    if (diaryCoupled(target, key) || key == "sodio_mg" && !hasFood) return null
+    val range = diaryRange(target, prefs, key)
+    if (!measure.complete) return JournalStatus.DANGER.takeIf { hasFood && diaryDanger(key, measure, range, hasFood) }
+    if (key == "sodio_mg" && value < SODIUM_FLOOR_MG) return JournalStatus.DANGER
+    val bands = prefs.optJSONObject("adherence_bands")
+    val slack = bands?.optJSONObject("techo")?.diaryNumber("warn") ?: 0.10
+    val explicit = diaryExplicitRange(target, key)
+    if (explicit.minimum != null || explicit.maximum != null) {
+        return when {
+            range.minimum?.let { value < it * (1 - slack) } == true || range.maximum?.let { value > it * (1 + slack) } == true -> JournalStatus.DANGER
+            range.deviation(value) != 0.0 -> JournalStatus.WARN
+            else -> JournalStatus.GOOD
+        }
+    }
+    if (key == "sodio_mg") return if (value > SODIUM_CEILING_MG) JournalStatus.DANGER else JournalStatus.GOOD
+    val goal = diaryGoal(target, key) ?: return null
+    if (range.deviation(value) == 0.0) return JournalStatus.GOOD
+    val difference = (value - goal) / goal
+    val warn = when (key) {
+        "kcal" -> {
+            val mode = target?.diaryText("goal") ?: "default"
+            val custom = bands?.optJSONObject("diana")?.optJSONObject(mode)
+            val (under, over) = when (mode) {
+                "deficit" -> 0.25 to 0.18
+                "volumen" -> 0.18 to 0.25
+                "mantenimiento", "recomposicion" -> 0.20 to 0.20
+                else -> 0.15 to 0.15
+            }
+            difference >= -(custom?.diaryNumber("warnUnder") ?: under) && difference <= (custom?.diaryNumber("warnOver") ?: over)
+        }
+        "carbs_g", "fat_g" -> abs(difference) <= (bands?.optJSONObject("rango")?.diaryNumber("warn") ?: 0.30)
+        "protein_g" -> false
+        in ceilingNutrients -> difference <= slack
+        else -> true
+    }
+    return if (warn) JournalStatus.WARN else JournalStatus.DANGER
+}
+
+internal fun diaryLiveDelta(key: String, measure: DiaryMeasure, target: JSONObject?, prefs: JSONObject): Double? =
+    measure.value?.takeIf { measure.complete && !diaryCoupled(target, key) }?.let { diaryRange(target, prefs, key).deviation(it) }

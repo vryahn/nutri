@@ -19,20 +19,43 @@ Desde la raíz del checkout habitual de Nutri, pide a Claude Code que siga esta 
 - **Sin conexión.** Tras cargar el catálogo, activa modo avión con permiso. Registra una entrada, cierra y abre Nutri, revisa el pendiente y reconecta. Verifica en web cantidad e identidad sin duplicados. Si persiste un pendiente, conserva la cola y revisa el recibo antes de reintentar. No borres datos ni cierres sesión para forzar la sincronización.
 - **Otros módulos.** Revisa una excepción de Objetivos y el historial del mismo día. Prueba altas manuales y medidas solo con autorización para esos datos. Evita modificar los objetivos del plan. No marques casos sin ejecutar como aprobados.
 
-## Recorrido disponible
+## Recorrido de la versión 1.1
 
-- **Hoy.** Fecha local, resumen, agua, búsqueda de alimentos y recetas, secciones, gramos, porciones y volumen con densidad explícita. La cola registra altas, ediciones y borrados. Deshacer conserva el identificador. La sincronización se intenta al guardar, al volver, al recuperar red con la app abierta y al pulsar Actualizar.
-- **Catálogo.** Alterna Alimentos y Recetas. Busca por nombre o marca y pulsa una ficha para ver nutrientes por 100 g. Permite alta manual de alimentos en gramos con macros y cuatro micros opcionales, y recetas con ingredientes y peso cocido opcional. Requiere conexión para guardar.
-- **Objetivos.** Consulta por fecha con prioridad de excepción, vigencia de fase y límites. La planificación continúa en los clientes existentes.
-- **Resumen.** Totales diarios sincronizados de energía y macros en ventanas de 7, 30 y 90 días. Sin imputar días ausentes.
-- **Medidas.** Peso, grasa corporal, cintura y nota por día. Pulsa Guardar medidas con conexión. Se preservan otros campos y se comprueba la versión antes de actualizar.
+La barra inferior conserva los cinco destinos del iPhone. El botón **+** cambia según la pantalla. El menú del avatar reúne perfil, contraseña, idioma, unidades, tema, configuración, asistente de metas, estado de sincronización y cierre de sesión. La demo utiliza datos temporales y las funciones de IA con cuenta requieren acceso autorizado.
 
-La beta está en español y sigue el tema del sistema. Quedan fuera de esta primera versión la paridad completa con iPhone, la captura por IA y fotos, importación y exportación, edición avanzada del catálogo, plantillas, reordenación, configuración de cuenta, edición de fases y gráficos avanzados. Usa la web para esas funciones. No hay cambios de esquema ni de reglas del plan.
+| Destino | Operaciones y verificaciones |
+| --- | --- |
+| [Hoy](JOURNAL.md) | Fecha local, agua, objetivos y límites, cobertura, diferencia en vivo, búsqueda, recientes y frecuentes. Probar captura, edición, deshacer, arrastre, etiquetas, plantillas, copiar, pegar, CSV y borrado del día. |
+| [Alimentos](CATALOG.md) | Alternar filtros, revisar alertas y porciones, densidad y base en g o ml, favoritos, datos por texto o foto, código de barras, fuentes y CSV. Comparar la etiqueta con el resultado antes de guardar. |
+| [Recetas](CATALOG.md) | Buscar, pegar o preparar ingredientes con IA. Verificar unidades, peso cocido, aportes por 100 g y cobertura de micros antes de guardar, editar y deshacer. |
+| Objetivos | Fases, semana agrupada, separar días, fecha final, excepciones, reglas y asistente. Para las pruebas de escritura usar exclusivamente la demo o una cuenta de pruebas autorizada. |
+| [Progreso](PROGRESS.md) | En Dashboard, revisar periodos, fases, estadísticas, radar, gráficas, consulta de la bitácora y exportación CSV y PDF. En Medidas, probar fecha, favoritos, derivados, notas, importación, borradores, fotos y recuperación. |
+
+### Objetivos
+
+**Nueva fase** permite copiar la semana vigente. Los días con los mismos valores se editan juntos. Selecciona uno y toca **Separar un día** para cambiarlo de manera independiente. Una versión desde hoy conserva el historial anterior. En una fase pasada solo se puede cambiar la meta. Una fecha específica con valores tiene prioridad sobre la semana. Al vencer una referencia se conserva la ingesta sin proyectar un objetivo caducado.
+
+El asistente reúne inicio, configuración, tipos de día, macros, electrolitos, techos, reglas, excepciones y resumen. El resumen identifica los reemplazos que requieren confirmación. El envío es atómico y compara las revisiones originales. La protección de déficit se evalúa antes de las reglas configurables. Las propuestas quedan sujetas al plan maestro. La aplicación nunca cambia el plan automáticamente.
+
+### Pruebas para Claude Code
+
+Conserva la [batería de regresión](../docs/REVISION-INTEGRAL.md#uso-de-la-batería) y sus 68 identificadores. En Android usa el emulador para datos sintéticos y el dispositivo de Alberto para permisos, teclado, TalkBack, ajustes del sistema, cámara, almacenamiento, red y relanzamiento. Para A-07 comprueba la actualización firmada sobre la instalación anterior. La renovación de firma de siete días corresponde a iOS. Para cada caso guarda el entorno, datos sintéticos, pasos, resultado y evidencia sin datos personales. Identifica los casos sin ejecutar. La auditoría previa de Apple sigue con su corte original.
+
+| Identificadores | Evidencia automatizada y controles a completar |
+| --- | --- |
+| X-01 a X-04, AX-01 a AX-03 | Comparar cierre externo, gestos, confirmaciones, teclado y escalado con las escenas del iPhone. Repetir en dispositivo con lector de pantalla y texto grande. |
+| T-01 a T-13, Q-01 a Q-07 | TodayTest, JournalDataTest, JournalStoreTest, SessionTest y pruebas de proyección. Además comprobar interrupción de red real, concurrencia entre clientes y reconciliación por cuenta. |
+| F-01 a F-08, R-01 a R-06 | CatalogParityTest y CatalogFlowsTest. Completar foto, archivo, servidor, cuota y reapertura en otra sesión. |
+| O-01 a O-05 | GoalsTest, ScreensTest y AppFlowTest. Probar dos ediciones concurrentes en una fase de prueba y comprobar que la obsoleta queda identificada. |
+| D-01 a D-05, M-01 a M-06 | ProgressDataTest y ProgressScreensTest. Ver las verificaciones por caso de [Progreso](PROGRESS.md). |
+| A-01 a A-07, S-01 a S-04 | LoginTest, SessionTest y AppFlowTest. Verificar permisos, contraseña, avatar, cuentas, sesión caducada, huella de contrato, actualización y controles de seguridad en los entornos autorizados. |
+
+Las capturas de AppFlowTest usan anchos lógicos de 375, 768 y 1280 dp en un mismo emulador. Las tipografías y los datos de referencia provienen de los recursos de Apple. Los selectores de fechas y documentos, el teclado, los permisos, la navegación atrás y TalkBack dependen de Android. Para comparar, usa los mismos datos, fecha, idioma, tema y tamaño de texto. Compara también el resultado de cada operación tras cerrar y reabrir.
 
 ## Datos y compilación
 
-`Store.kt` usa Auth y PostgREST con el esquema nutri, los permisos del usuario y las vistas SQL existentes. La sesión se cifra con Android Keystore. Caché y cola residen en el almacenamiento privado sin copias de seguridad, separados por dueño. Cerrar sesión retira la sesión local y conserva los pendientes solo para esa cuenta. El catálogo se reemplaza por lotes completos. Los cambios de Hoy se guardan localmente antes de llamar a `offline_mutation`. Las altas del catálogo y Medidas esperan confirmación en línea. No hay sincronización permanente con la app cerrada.
+`Store.kt` usa Auth y PostgREST con el esquema nutri, los permisos del usuario y las vistas SQL existentes. La sesión se cifra con Android Keystore. Caché y cola residen en el almacenamiento privado sin copias de seguridad, separados por dueño. Cerrar sesión retira la sesión local y conserva los pendientes solo para esa cuenta. El catálogo se reemplaza por lotes completos. Los cambios de Hoy se guardan localmente antes de llamar a `offline_mutation`. Las mutaciones de catálogo, metas, preferencias y medidas usan recibos y controles de versión. Las fotos de progreso tienen su propia cola. Ante un conflicto, abre Sincronización y conserva el cambio hasta comparar con la otra sesión. No hay sincronización permanente con la app cerrada.
 
-[El workflow](../.github/workflows/android.yml) se ejecuta en cambios de Android sobre main o manualmente. Usa JDK 17, Gradle 8.11.1 y SDK 35. Primero ejecuta pruebas JVM, lint y pruebas instrumentadas en emulador Android 35 con configuración sintética. El trabajo de release usa exclusivamente la URL y clave pública del cliente y firma el APK después de las pruebas. Las credenciales de firma se suministran por los secretos de Actions `ANDROID_KEYSTORE_BASE64` y `ANDROID_KEYSTORE_PASSWORD`. No copies el almacén de claves al repositorio. El certificado SHA-256 esperado está fijado en el workflow y el instalador. El número de ejecución es el versionCode. El artefacto `nutri-android` conserva APK y checksum durante 90 días.
+[El workflow](../.github/workflows/android.yml) se ejecuta en cambios de Android sobre main o manualmente. Usa Node para calcular la huella del contrato, JDK 17, Gradle 8.11.1 y SDK 35. Primero ejecuta pruebas JVM, lint y pruebas instrumentadas en emulador Android 35 con configuración sintética. El trabajo de release usa exclusivamente la URL y clave pública del cliente y firma el APK después de las pruebas. Las credenciales de firma se suministran por los secretos de Actions `ANDROID_KEYSTORE_BASE64` y `ANDROID_KEYSTORE_PASSWORD`. No copies el almacén de claves al repositorio. El certificado SHA-256 esperado está fijado en el workflow y el instalador. El número de ejecución es el versionCode. El artefacto `nutri-android` conserva APK y checksum durante 90 días.
 
 El emulador cubre una configuración de prueba. Solo la ejecución de la lista física anterior puede acreditar el funcionamiento en un teléfono concreto.

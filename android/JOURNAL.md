@@ -1,0 +1,25 @@
+# Hoy en Android
+
+El registro Android usa Compose y conserva el recorrido de [TodayView.swift](../macos/Sources/NutriApp/TodayView.swift). El encabezado cambia la fecha. El resumen compacto abre **Estado actual**, **Objetivos** y **Mini**. **Agua** abre los vasos y sus ajustes. El **+** del dock inicia una ingesta y el **+** de una comida preselecciona su etiqueta.
+
+El catálogo de búsqueda local conserva las coincidencias visibles mientras llegan otras. **Buscar más opciones** amplía la lista por nombre, marca y búsqueda semántica cuando están disponibles. Los frecuentes usan 30 días, decaimiento semanal, sección y cantidad modal editable. **Guardar y registrar** desde Alimentos regresa a la fecha y etiqueta de origen. La vista previa sustituye la fila que se edita y conserva la cobertura por nutriente. Cambiar de unidad exige densidad explícita para volúmenes. Guardar un tamaño de vaso imperial sin editar conserva el valor original en ml.
+
+Mantén pulsada una tarjeta y arrástrala al encabezado de la comida o a otra tarjeta. Durante el arrastre aparece **Sin etiqueta**. El gesto y las acciones de accesibilidad envían los cambios de etiqueta y orden en una sola operación `reorder_entries`. Los cambios pendientes se superponen a la copia local, incluso al reabrir la app. Deslizar a la izquierda borra y **Deshacer** devuelve el mismo identificador. **Borrar día** pide confirmación y conserva el agua. Al archivar una etiqueta, los registros aparecen en **Sin etiqueta** hasta restaurarla.
+
+**Ayer**, **Copiar** y **Pegar** reutilizan alimentos y recetas de otra fecha. **Plantillas** conserva sus alimentos, cantidades y etiquetas. **Importar** lee CSV o texto tabulado, muestra coincidencias y excluye filas inválidas. Copia, plantillas e importación necesitan confirmación del servidor. Un reintento conserva el lote y su ID mientras el recibo sea incierto. Las altas, correcciones, movimientos y borrados individuales conservan la cola al estar sin conexión.
+
+## Evidencia y verificación
+
+| Casos | Referencia iPhone | Comprobación Android |
+| --- | --- | --- |
+| T-01 y T-02. Búsqueda, porciones, receta, cantidades y densidad | `testLocalDemoJournalSearchRegistersRecipeFromCatalog`, `testLocalDemoEntrySheetKeepsRegisterAndSaveAboveKeyboard` | `TodayTest.localCatalogRecordsPortionAndPreservesIdentityOnUndo`, `JournalDataTest.coupledGuideAndQuantityPreserveMassAndUnits` |
+| T-03. Frecuentes y sección | `journalFrequent` y comprobaciones de Swift | `JournalDataTest.frequentUsesDatedSectionModeAndDeprioritizesAlreadyLogged` |
+| T-04 y T-05. Swipe, Deshacer, arrastre y cola | `testLocalDemoIntakeSwipeDeleteAndUndo`, `testOfflineDragMovesPendingAndConfirmedIntakesAcrossMeals` | `TodayTest.swipeDeletesTheIntakeAndUndoRestoresIt`, `JournalStoreTest.rearrangementAndClearSurviveRestartAndKeepWater`, `JournalDataTest.offlineMoveKeepsIdentityAndClearRemovesOnlyCapturedIntakes` |
+| T-06. Agua y tamaño del vaso | `testLocalDemoNavigationAndWaterSettings`, `testWaterRemovesChronologicalLastTakeAfterReload`, `testUnchangedImperialWaterRoundTrip` | `TodayTest.dayControlsAndConfiguredWaterGlassUseSelectedDate` y captura de ajustes pendiente de emulador |
+| T-07 y T-08. Copia, borrado por lote e importación | `testLocalDemoCopiesFoodWithoutCopyingWater`, `testClearingDayPreservesWaterAfterReload`, `EntryImportView` | `JournalStoreTest.lostBatchReceiptReusesOperationAndOriginalPayloadAfterStoreReopen`, `JournalDataTest.csvUsesUniqueMatchingCsvQuotesAndRealDates` |
+| T-09. Resumen, rangos y diferencia en vivo | `testLocalDemoPopulatedTodayShowsJournalAndOpensDetails`, `testLocalDemoLiveDifferenceShowsPartialSodiumAsGramsChange` | `TodayTest.compactSummaryOpensEachLayoutAndCustomization`, `TodayTest.liveDraftReplacesOneRowAndKeepsPartialSodiumAsObservedAmount`, `JournalDataTest.liveDifferenceUsesNearestBoundButPartialShowsOnlyObservedSodium` |
+| T-10, T-11, T-12 y T-13. Alta desde Hoy, medianoche, etiquetas y propuesta | `testLocalDemoEntryCanCreateFoodAndReturnToJournal`, `rollToday`, `MealLabelsView`, `proposalCard` | Rutas implementadas y compilables. Pruebas de recorrido completas pendientes de emulador. |
+
+Para contrastar la disposición se revisaron las capturas **Hoy con primer registro visible**, **Registrar sobre el teclado** y **Ajustes de agua** de `NutriUITests` en iPhone SE de tercera generación. Android usa su calendario y selector de documentos. Cambiar el día local espera a que cierre un editor abierto para conservar la fecha del borrador. Las pruebas Android agregan capturas del resumen compacto, Objetivos y la diferencia en vivo al artefacto de CI cuando se ejecutan con directorio de evidencia.
+
+El compilador Kotlin 2.1.21 con el plugin Compose verificó el código principal y de instrumentación con las bibliotecas Android 35. La suite JVM pasó 35 pruebas en ese corte. La ejecución de instrumentación, la comparación visual de las nuevas capturas y la prueba en teléfono continúan en el workflow de Android y la instalación física. [Batería de Nutri](../docs/REVISION-INTEGRAL.md#uso-de-la-batería) · [Prueba Android](README.md#prueba-física)

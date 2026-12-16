@@ -9,7 +9,20 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -47,9 +60,20 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            NutriTheme {
+            val dark = when (model.mode) {
+                "light" -> false
+                "dark" -> true
+                else -> isSystemInDarkTheme()
+            }
+            SideEffect {
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
+            NutriTheme(dark) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    if (!model.active) Login(model.busy, model.error, model::login)
+                    if (!model.active) Login(model)
                     else Home(model)
                 }
             }
@@ -60,16 +84,24 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(connection)
         model.refresh()
+        periodic = model.viewModelScope.launch {
+            while (isActive) {
+                delay(30_000)
+                if (!model.refreshing && (model.page == 1 || (model.snapshot?.pending ?: 0) > 0)) model.refresh()
+            }
+        }
     }
 
+    private var periodic: Job? = null
+
     override fun onStop() {
+        periodic?.cancel()
         getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(connection)
         super.onStop()
     }
 }
 
-class NutriModel(app: Application) : AndroidViewModel(app) {
-    val store = Store(app)
+class NutriModel @JvmOverloads constructor(app: Application, val store: Store = Store(app)) : AndroidViewModel(app) {
     var active by mutableStateOf(store.signedIn)
         private set
     var snapshot by mutableStateOf<Snapshot?>(null)
@@ -87,6 +119,35 @@ class NutriModel(app: Application) : AndroidViewModel(app) {
     private val writes = Mutex()
     private var refreshJob: Job? = null
 
+    var outdated by mutableStateOf(false)
+        private set
+
+    init {
+        if (store.signedIn && BuildConfig.SUPABASE_URL != "https://nutri-test.invalid") checkVersion()
+    }
+
+    private fun checkVersion() {
+        if (BuildConfig.SUPABASE_URL == "https://nutri-test.invalid") return
+        viewModelScope.launch {
+            val version = withContext(Dispatchers.IO) {
+                runCatching {
+                    val expected = getApplication<Application>().assets.open("native-contract.txt").bufferedReader().use { it.readText().trim() }
+                    val link = java.net.URI("https://nutri.vryahn.com/native-contract.json").toURL().openConnection() as java.net.HttpURLConnection
+                    try {
+                        link.readTimeout = 10000
+                        link.connectTimeout = 10000
+                        link.useCaches = false
+                        link.instanceFollowRedirects = false
+                        val raw = link.inputStream.bufferedReader().use { it.readText() }
+                        val current = JSONObject(raw).getString("contract")
+                        current.matches(Regex("[a-f0-9]{16}")) && current != expected
+                    } finally { link.disconnect() }
+                }.getOrNull()
+            }
+            if (version != null) outdated = version
+        }
+    }
+
     private fun failure(e: Exception) {
         if (e is CancellationException) throw e
         error = e.message ?: "No se completó la operación. Vuelve a intentarlo."
@@ -100,6 +161,7 @@ class NutriModel(app: Application) : AndroidViewModel(app) {
             try {
                 store.login(email.trim(), password)
                 active = true
+                checkVersion()
                 day = LocalDate.now().toString()
                 refresh()
             } catch (e: Exception) { failure(e) }
@@ -115,6 +177,15 @@ class NutriModel(app: Application) : AndroidViewModel(app) {
                 refreshJob?.cancelAndJoin()
                 writes.withLock { store.logout() }
                 active = false
+                newFoodQuery = null
+                logDate = null
+                logSection = null
+                logItem = null
+                page = 0
+                measures = false
+                pendingPhotos = 0
+                mode = local.getString("theme", "system") ?: "system"
+                nutriLanguage = local.getString("language", null) ?: if (java.util.Locale.getDefault().language == "en") "en" else "es"
                 snapshot = null
                 error = null
             } catch (e: Exception) { failure(e) }
@@ -141,14 +212,15 @@ class NutriModel(app: Application) : AndroidViewModel(app) {
         refreshJob = viewModelScope.launch {
             try {
                 reads.withLock {
-                    if (snapshot == null) {
+                    if (active) {
                         val cached = store.cached(date)
                         ensureActive()
-                        if (cached.foods.isNotEmpty() || cached.entries.isNotEmpty()) snapshot = cached
+                        if (cached.foods.isNotEmpty() || cached.entries.isNotEmpty() || cached.pending > 0) snapshot = cached.copy(offline = snapshot?.offline ?: true)
                     }
                     val latest = store.load(date)
                     ensureActive()
                     snapshot = latest
+                    latest.prefs.diaryText("lang")?.let { language(it) }
                     generation++
                 }
             } catch (e: Exception) { failure(e) }
@@ -156,125 +228,277 @@ class NutriModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    suspend fun updateJournal(entry: JSONObject?, deleteId: String? = null, date: String = day) {
+        writes.withLock {
+            if (entry != null) store.saveEntry(date, entry)
+            else store.deleteEntry(date, requireNotNull(deleteId))
+            publishJournal(date)
+        }
+    }
+
+    suspend fun publishJournal(date: String = day) {
+        val local = store.cached(date)
+        if (day == date && active) snapshot = local
+        refresh()
+    }
+
     fun mutate(date: String, entry: JSONObject?, deleteId: String? = null) {
         viewModelScope.launch {
-            try {
-                writes.withLock {
-                    if (entry != null) store.saveEntry(date, entry)
-                    else store.deleteEntry(date, requireNotNull(deleteId))
-                    val local = store.cached(date)
-                    if (day == date && active) snapshot = local
-                    refresh()
-                }
-            } catch (e: Exception) { failure(e) }
+            try { updateJournal(entry, deleteId, date) } catch (e: Exception) { failure(e) }
         }
+    }
+
+    var page by mutableIntStateOf(0)
+    var pendingPhotos by mutableIntStateOf(0)
+    var measures by mutableStateOf(false)
+    var newFoodQuery by mutableStateOf<String?>(null)
+    private var logSection: String? = null
+    private var logDate: String? = null
+    var logItem by mutableStateOf<JSONObject?>(null)
+    val anonymous get() = store.anonymous
+    private val local = app.getSharedPreferences("nutri", Application.MODE_PRIVATE)
+    var mode by mutableStateOf(local.getString("theme", "system") ?: "system")
+        private set
+
+    fun setTheme(value: String) {
+        mode = value
+        if (!anonymous) local.edit().putString("theme", value).apply()
+    }
+
+    fun createFood(query: String, journalDay: String = day, journalLabel: String? = null) {
+        logDate = journalDay
+        logSection = journalLabel
+        newFoodQuery = query
+        page = 1
+    }
+
+    fun clearFoodOrigin() {
+        newFoodQuery = null
+        logSection = null
+        logDate = null
+    }
+
+    fun logFood(food: JSONObject) {
+        val date = logDate ?: day
+        logItem = JSONObject(food.toString()).put("day", date).put("meal_label_id", logSection ?: JSONObject.NULL)
+        logDate = null
+        logSection = null
+        selectDay(date)
+        page = 0
+    }
+
+    fun openDemo() {
+        if (busy) return
+        busy = true
+        error = null
+        viewModelScope.launch {
+            try {
+                store.demo(nutriLanguage)
+                active = true
+                checkVersion()
+                day = LocalDate.now().toString()
+                refresh()
+            } catch (e: Exception) { failure(e) }
+            finally { busy = false }
+        }
+    }
+
+    fun language(lang: String) {
+        nutriLanguage = lang
+        if (!anonymous) local.edit().putString("language", lang).apply()
     }
 }
 
 @Composable
-fun NutriTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val ink = Color(0xff071010)
-    val white = Color(0xffe9f7f6)
-    val muted = if (dark) Color(0xff9cb2b1) else Color(0xff415454)
-    val panel = if (dark) Color(0xff182525) else Color(0xffebf3f3)
-    val accent = if (dark) Color(0xff3cb8ae) else Color(0xff076f69)
-    val foreground = if (dark) white else ink
-    val background = if (dark) ink else Color(0xfff3f9f9)
-    val surface = if (dark) Color(0xff101a1a) else Color(0xfffcffff)
-    val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(
-        primary = accent, onPrimary = if (dark) ink else Color.White,
-        background = background, onBackground = foreground,
-        surface = surface, onSurface = foreground, surfaceTint = surface,
-        surfaceVariant = panel, onSurfaceVariant = muted, outline = muted,
-        surfaceContainer = surface, surfaceContainerLow = surface,
-        surfaceContainerHigh = panel, surfaceContainerHighest = panel,
-        primaryContainer = panel, onPrimaryContainer = accent,
-        secondary = accent, secondaryContainer = panel, onSecondaryContainer = accent,
-        error = if (dark) Color(0xffff8888) else Color(0xffa23138)
-    )
-    MaterialTheme(colorScheme = scheme, content = content)
-}
-
-@Composable
-private fun Login(busy: Boolean, error: String?, login: (String, String) -> Unit) {
+private fun Login(model: NutriModel) {
     var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    Box(Modifier.safeDrawingPadding().imePadding().fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(Modifier.widthIn(max = 440.dp).verticalScroll(rememberScrollState()).padding(28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Surface(shape = MaterialTheme.shapes.large, color = Color(0xff071010)) { Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.size(76.dp)) }
-            Text("nutri.", style = MaterialTheme.typography.displayMedium, fontWeight = FontWeight.Bold)
-            Text("Entra con tu cuenta de Nutrimetry.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth().testTag("email"),
-                label = { Text("Correo electrónico") }, singleLine = true,
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(12.dp)
+    Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), contentAlignment = Alignment.Center) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 24.dp)
+            .widthIn(max = 320.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Image(painterResource(R.drawable.ic_launcher_foreground), null,
+                Modifier.size(72.dp).background(Color(0xff101a1a), RoundedCornerShape(14.dp)))
+            Spacer(Modifier.height(12.dp))
+            Text(buildAnnotatedString {
+                append("nutri")
+                withStyle(SpanStyle(color = colors.primary)) { append(".") }
+            }, style = MaterialTheme.typography.headlineSmall)
+            Spacer(Modifier.height(32.dp))
+            val inputColors = OutlinedTextFieldDefaults.colors(
+                unfocusedContainerColor = colors.surfaceVariant, focusedContainerColor = colors.surfaceVariant,
+                unfocusedBorderColor = colors.outlineVariant)
+            Text("Email", Modifier.fillMaxWidth(), color = colors.onSurfaceVariant)
+            OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth().testTag("email").semantics { contentDescription = "Email" },
+                singleLine = true, shape = shape, colors = inputColors,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
-            OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth().testTag("password"),
-                label = { Text("Contraseña") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                visualTransformation = PasswordVisualTransformation())
-            if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
-            Button({ login(email, password) }, Modifier.fillMaxWidth().heightIn(min = 52.dp),
-                enabled = !busy && email.isNotBlank() && password.isNotEmpty()) {
-                Text(if (busy) "Conectando…" else "Iniciar sesión")
+            Spacer(Modifier.height(16.dp))
+            Text(tr("Contraseña"), Modifier.fillMaxWidth(), color = colors.onSurfaceVariant)
+            OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth().testTag("password")
+                .semantics { contentDescription = tr("Contraseña") }, singleLine = true, shape = shape, colors = inputColors,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+            model.error?.let { Text(tr(it), color = colors.error) }
+            Spacer(Modifier.height(16.dp))
+            Button({
+                if (!email.contains('@') || password.isEmpty()) model.error = "Email o contraseña incorrectos."
+                else model.login(email, password)
+            }, Modifier.fillMaxWidth().heightIn(min = 46.dp).testTag("login.submit"), enabled = !model.busy, shape = shape,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xff027b74), contentColor = Color.White)) {
+                Text(tr(if (model.busy) "Entrando…" else "Entrar"), fontSize = 16.sp)
+            }
+            Spacer(Modifier.height(16.dp))
+            OutlinedButton(model::openDemo, Modifier.fillMaxWidth().heightIn(min = 46.dp).testTag("login.demo"),
+                enabled = !model.busy, shape = shape, border = BorderStroke(1.dp, colors.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surfaceVariant, contentColor = colors.onSurfaceVariant)) {
+                Text(tr("Explorar la demo"), fontSize = 16.sp)
+            }
+            Spacer(Modifier.height(32.dp))
+            TextButton({ context.openNutri("/about/") }) { Text(tr("Conoce el proyecto") + " →", color = colors.onSurfaceVariant) }
+        }
+    }
+}
+
+private val tabs = listOf("Hoy", "Alimentos", "Recetas", "Objetivos", "Progreso")
+private val tabIcons = listOf(R.drawable.tab_today, R.drawable.tab_foods, R.drawable.tab_recipes, R.drawable.tab_targets, R.drawable.tab_progress)
+private val addLabels = listOf("Añadir registro", "Nuevo alimento", "Nueva receta", "Programar fase", "Nueva gráfica", "Registrar medida")
+
+@Composable
+private fun Dock(model: NutriModel, controls: ModuleControls) {
+    if (WindowInsets.ime.getBottom(LocalDensity.current) > 0) return
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center) {
+        Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().clip(CircleShape)
+            .background(colors.surfaceVariant.copy(alpha = 0.97f)).border(1.dp, colors.outlineVariant, CircleShape)
+            .padding(4.dp).testTag("context.dock"), verticalAlignment = Alignment.CenterVertically) {
+            tabs.forEachIndexed { i, label ->
+                val active = model.page == i
+                val tint = if (active) colors.primary else colors.onSurface
+                val highlight = if (active) Modifier.background(colors.background, CircleShape)
+                    .border(1.dp, colors.primary.copy(alpha = 0.5f), CircleShape) else Modifier
+                Column(Modifier.weight(1f).heightIn(min = 48.dp).then(highlight).clip(CircleShape)
+                    .testTag("tab_$i").selectableTab(active) { model.page = i },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center) {
+                    Icon(painterResource(tabIcons[i]), null, Modifier.size(21.dp), tint = tint)
+                    Text(tr(label), color = tint, style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        maxLines = if (LocalDensity.current.fontScale > 1.1f) 3 else 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            val action = if (model.page == 4 && model.measures) 5 else model.page
+            FilledIconButton({ controls.add?.invoke() }, Modifier.size(48.dp).testTag("context.add"),
+                enabled = controls.hasAction, colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = Color(0xff076a64), contentColor = Color.White)) {
+                Icon(Icons.Outlined.Add, tr(addLabels[action]), Modifier.size(28.dp))
             }
         }
     }
 }
 
+private fun Modifier.selectableTab(active: Boolean, click: () -> Unit) =
+    semantics { selected = active }.clickable(role = Role.Tab, onClick = click)
+
 @Composable
-private fun Home(model: NutriModel) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
-    var menu by remember { mutableStateOf(false) }
+internal fun Home(model: NutriModel) {
     val data = model.snapshot
-    val tabs = listOf("Hoy", "Catálogo", "Objetivos", "Resumen", "Medidas")
-    val icons = listOf(Icons.Outlined.Today, Icons.Outlined.RestaurantMenu, Icons.Outlined.Flag,
-        Icons.Outlined.BarChart, Icons.Outlined.MonitorWeight)
-    BackHandler(page != 0) { page = 0 }
+    var account by remember { mutableStateOf<String?>(null) }
+    var more by remember { mutableStateOf(false) }
+    val controls = remember(model.page, model.measures) { ModuleControls() }
+    val state = rememberSaveableStateHolder()
+    val colors = MaterialTheme.colorScheme
+    val profile = data?.prefs?.optJSONObject("profile")
+    val path = profile?.diaryText("avatar_path")
+    val avatar by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, path) {
+        value = null
+        if (path != null) try {
+            val bytes = model.store.storage("GET", "body-photos", path)
+            value = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        } catch (e: java.io.IOException) { model.error = "Foto no disponible" }
+    }
+    BackHandler(model.page != 0 && account == null) { model.page = 0 }
+    BodyPhotosSync(model)
     Scaffold(topBar = {
-        Column(Modifier.statusBarsPadding().padding(horizontal = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("nutri.", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
-                IconButton({ model.error = null; model.refresh() }) { Icon(Icons.Outlined.Refresh, "Actualizar") }
-                Box {
-                    IconButton({ menu = true }) { Icon(Icons.Outlined.AccountCircle, "Cuenta") }
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem(text = { Text("Cerrar sesión") }, enabled = !model.busy,
-                            onClick = { menu = false; model.logout() })
+        Column(Modifier.statusBarsPadding().fillMaxWidth()) {
+            Box(Modifier.heightIn(min = 46.dp).fillMaxWidth().padding(horizontal = 12.dp)) {
+                if (model.page != 0) Text(tr(tabs[model.page]), Modifier.align(Alignment.Center),
+                    style = MaterialTheme.typography.titleMedium)
+                Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically) {
+                    if (model.page == 0) Box(Modifier.weight(1f)) { controls.leading?.invoke() }
+                    if (model.pendingPhotos > 0 || data?.offline == true || (data?.pending ?: 0) > 0 || data?.syncError != null) {
+                        IconButton({ account = "sync" }, Modifier.testTag("sync")) {
+                            Icon(Icons.Outlined.CloudSync, tr("Cambios pendientes de revisión"), tint = colors.primary)
+                        }
+                    }
+                    if (controls.labels.isNotEmpty()) Box {
+                        IconButton({ more = true }, Modifier.testTag("module.more")) { Icon(Icons.Outlined.MoreHoriz, tr("Más opciones")) }
+                        DropdownMenu(more, { more = false }) {
+                            controls.labels.forEach { label ->
+                                DropdownMenuItem(text = { Text(tr(label)) }, onClick = { more = false; controls.actions[label]?.invoke() })
+                            }
+                        }
+                    }
+                    Box {
+                        IconButton({ account = "menu" }, Modifier.testTag("account.menu")) {
+                            Avatar(avatar, 28)
+                        }
+                        AccountMenu(account == "menu", profile, avatar, model) { account = it }
                     }
                 }
             }
-            val notice = listOfNotNull(model.error, data?.syncError,
-                if (data?.offline == true && !model.refreshing) "No se pudo actualizar todo · datos locales" else null,
-                if ((data?.pending ?: 0) > 0) "Por sincronizar · ${data?.pending}" else null)
-            if (model.refreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (notice.isNotEmpty()) Text(notice.distinct().joinToString("\n"),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        }
-    }, bottomBar = {
-        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-            tabs.forEachIndexed { i, title ->
-                NavigationBarItem(page == i, { page = i }, { Icon(icons[i], null) },
-                    modifier = Modifier.testTag("tab_$i"), label = { Text(title, maxLines = 1) },
-                    alwaysShowLabel = false)
+            if (model.anonymous) Row(Modifier.fillMaxWidth().background(colors.surfaceVariant).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("Demo con datos de ejemplo — los cambios se borran solos."), Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                TextButton({ account = "logout" }) { Text(tr("Salir")) }
+            }
+            if (model.outdated) Text(tr("Actualiza Nutri para Android. La versión web ha cambiado."),
+                Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            val notice = model.error ?: data?.syncError
+            if (notice != null) Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr(notice), Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodySmall)
+                TextButton({ model.error = null; if (data?.syncError != null) account = "sync" else model.refresh() }) {
+                    Text(tr(if (data?.syncError != null) "Revisar" else "Reintentar"))
+                }
             }
         }
-    }) { padding ->
+    }, bottomBar = { Dock(model, controls) }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).imePadding(), contentAlignment = Alignment.TopCenter) {
             if (data == null) {
                 if (model.error == null) CircularProgressIndicator()
-                else Button({ model.error = null; model.refresh() }) { Text("Reintentar") }
-            } else key(data.day) {
-                Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
-                    when (page) {
-                        0 -> Today(data, model::selectDay, { model.mutate(it.optString("day", data.day), it) },
-                            { model.mutate(data.day, null, it) })
-                        1 -> Catalog(data, model.store, model::refresh)
-                        2 -> Targets(data, model::selectDay)
-                        3 -> History(data, model.store, model.generation, model::selectDay)
-                        4 -> Measurements(data, model.store, model::selectDay)
+            } else CompositionLocalProvider(LocalModuleControls provides controls) {
+                Column(Modifier.widthIn(max = 900.dp).fillMaxSize()) {
+                    if (model.page == 4) Segment(listOf("Dashboard", "Medidas"), if (model.measures) 1 else 0,
+                        Modifier.padding(horizontal = 16.dp).testTag("progress.sections")) { model.measures = it == 1 }
+                    state.SaveableStateProvider(if (model.page == 4 && model.measures) 5 else model.page) {
+                        when (model.page) {
+                            0 -> Today(data, model::selectDay, { model.mutate(it.optString("day", data.day), it) },
+                                { model.mutate(data.day, null, it) }, model)
+                            1, 2 -> Catalog(data, model.store, model::refresh, model, model.page == 2)
+                            3 -> Targets(data, model) { model.selectDay(it) }
+                            4 -> if (model.measures) Body(data, model) else Dashboard(data, model)
+                        }
                     }
                 }
+            }
+        }
+    }
+    if (account != null && account != "menu") AccountSheet(account.orEmpty(), model, avatar) { account = it }
+}
+
+@Composable
+internal fun Segment(labels: List<String>, selectedIndex: Int, modifier: Modifier = Modifier, choose: (Int) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp)).background(scheme.surfaceVariant)
+        .padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        labels.forEachIndexed { i, label ->
+            Box(Modifier.weight(1f).heightIn(min = 40.dp).clip(RoundedCornerShape(8.dp))
+                .background(if (i == selectedIndex) scheme.outlineVariant else Color.Transparent)
+                .selectableTab(i == selectedIndex) { choose(i) }.padding(3.dp), contentAlignment = Alignment.Center) {
+                Text(tr(label), style = MaterialTheme.typography.labelMedium)
             }
         }
     }

@@ -13,7 +13,29 @@ fun configString(name: String): String =
         .replace("\n", "\\n")
         .replace("\r", "\\r") + "\""
 
+val contractVersion = providers.exec {
+    workingDir(rootProject.file(".."))
+    commandLine("node", "scripts/native-contract.mjs")
+}.standardOutput.asText.map { it.trim() }
+
+val sharedAssets = tasks.register<Sync>("sharedAssets") {
+    val swift = rootProject.file("../macos/Sources")
+    from(swift.resolve("NutriCore/Resources")) { include("Contracts.json") }
+    from(swift.resolve("NutriApp/Resources/Fonts"))
+    from(swift.resolve("NutriApp/Resources/Icons")) { include("LUCIDE-LICENSE.txt") }
+    from(swift.resolve("NutriApp")) {
+        include("NativeTranslations.swift")
+        rename { "NativeTranslations.txt" }
+        filter { line: String -> if (line.trim().startsWith("\"")) line else null }
+    }
+    inputs.property("contractVersion", contractVersion)
+    into(layout.buildDirectory.dir("sharedAssets"))
+    doLast { destinationDir.resolve("native-contract.txt").writeText(contractVersion.get()) }
+}
+
 android {
+    sourceSets["main"].assets.srcDir(sharedAssets)
+    sourceSets["test"].resources.srcDir(rootProject.file("../macos/Sources/NutriCore/Resources"))
     namespace = "app.nutrimetry.android"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
@@ -23,7 +45,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toInt() ?: 1
-        versionName = "1.0.0"
+        versionName = "1.1.0"
 
         buildConfigField("String", "SUPABASE_URL", configString("SUPABASE_URL"))
         buildConfigField("String", "SUPABASE_ANON_KEY", configString("ANON_KEY"))

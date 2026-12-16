@@ -11,7 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 
-private fun SemanticsNodeInteraction.saveScreenshot(name: String) {
+internal fun SemanticsNodeInteraction.saveScreenshot(name: String) {
     val output = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir") ?: return
     val bitmap = captureToImage().asAndroidBitmap()
     File(output).mkdirs()
@@ -22,15 +22,19 @@ class LoginTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
     @Test fun credentialsRequired() {
-        ui.onNodeWithText("Iniciar sesión").assertIsNotEnabled()
+        ui.runOnIdle { nutriLanguage = "es" }
+        ui.onNodeWithTag("login.submit").assertIsEnabled()
         ui.onRoot().saveScreenshot("login")
+        ui.onNodeWithTag("login.submit").performClick()
+        ui.onNodeWithText("Email o contraseña incorrectos.").assertExists()
         ui.onNodeWithTag("email").performTextInput("test@example.invalid")
         ui.onNodeWithTag("password").performTextInput("fixture")
-        ui.onNodeWithText("Iniciar sesión").assertIsEnabled()
+        ui.onNodeWithTag("login.submit").assertIsEnabled()
     }
 }
 
 class ScreensTest {
+    @org.junit.Before fun spanish() { nutriLanguage = "es" }
     @get:Rule val ui = createComposeRule()
     private val data = Snapshot("2026-12-15", emptyList(),
         listOf(JSONObject("""{"name":"Manzana","id":"apple","kcal":50,"brand":"Ejemplo"}""")),
@@ -39,7 +43,8 @@ class ScreensTest {
     @Test fun lightCatalogAndRecipeForm() {
         val store = Store(InstrumentationRegistry.getInstrumentation().targetContext) { _, _, _ -> error("Unexpected request") }
         ui.setContent { NutriTheme(false) { SurfaceForTest { Catalog(data, store) {} } } }
-        ui.onNodeWithText("Manzana · Ejemplo").assertIsDisplayed()
+        ui.onNodeWithText("Manzana").assertIsDisplayed()
+        ui.onNodeWithText("Ejemplo").assertIsDisplayed()
         ui.onRoot().saveScreenshot("catalogo")
         ui.onNodeWithText("Recetas").performClick()
         ui.onNodeWithTag("catalog_create").performClick()

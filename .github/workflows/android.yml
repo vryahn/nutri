@@ -5,6 +5,12 @@ on:
     branches: [main]
     paths:
       - 'android/**'
+      - 'api/ai.js'
+      - 'scripts/native-contract.mjs'
+      - 'supabase/migrations/*.sql'
+      - 'macos/Sources/NutriCore/Resources/Contracts.json'
+      - 'macos/Sources/NutriApp/Resources/Fonts/**'
+      - 'macos/Sources/NutriApp/NativeTranslations.swift'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 

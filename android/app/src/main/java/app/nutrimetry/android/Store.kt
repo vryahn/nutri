@@ -168,11 +168,286 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
         }
     }
 
-    suspend fun get(table: String, query: String): List<JSONObject> = withContext(Dispatchers.IO) {
+    val anonymous get() = session?.anonymous == true
+    val email get() = session?.email.orEmpty()
+
+    suspend fun demo(lang: String) = withContext(Dispatchers.IO) {
+        val active = Session.from(parseObject(request("POST", "auth/v1/signup", body = JSONObject())))
+        if (!active.anonymous) throw StoreError("No se pudo iniciar la demo.")
+        try {
+            request("POST", "rest/v1/rpc/seed_demo", body = json("lang" to lang, "demo_day" to LocalDate.now().toString()),
+                token = active.access, schema = true)
+            auth.withLock { persistSession(active) }
+        } catch (e: Exception) {
+            runCatching { request("POST", "auth/v1/logout", "scope=local", token = active.access) }
+            throw e
+        }
+    }
+
+    suspend fun changePassword(password: String) = withContext(Dispatchers.IO) {
         val active = requireSession()
-        val result = parseArray(rest(active, "GET", table, query)).objects()
+        if (active.anonymous || password.length < 6) throw StoreError("Contraseña inválida.")
+        request("PUT", "auth/v1/user", body = json("password" to password), token = token(active))
+        Unit
+    }
+
+    suspend fun ai(body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        if (active.anonymous) throw StoreError("La IA requiere una cuenta permanente.")
+        val answer = request("POST", "api/ai", body = body, token = token(active))
         requireSession(active.scope)
-        result
+        parseObject(answer)
+    }
+
+    suspend fun storage(method: String, bucket: String, path: String, bytes: ByteArray? = null): ByteArray =
+        withContext(Dispatchers.IO) {
+            accessStorage(requireSession(), method, bucket, path, bytes)
+        }
+
+    private suspend fun accessStorage(active: Session, method: String, bucket: String, path: String, bytes: ByteArray?): ByteArray {
+        require(bucket == "body-photos" && path.startsWith(active.owner + "/") &&
+            path.split('/').all { it.matches(Regex("[A-Za-z0-9._-]+")) && it != ".." && it != "." })
+        require(method in setOf("GET", "POST", "DELETE"))
+        val endpoint = when (method) {
+            "DELETE" -> "object/$bucket"
+            "GET" -> "object/authenticated/$bucket/$path"
+            else -> "object/$bucket/$path"
+        }
+        val payload = if (method == "DELETE") json("prefixes" to JSONArray().put(path)) else null
+        val result = exchange(method, "storage/v1/$endpoint", "", payload, token(active), false, bytes)
+        requireSession(active.scope)
+        return result
+    }
+
+    private fun cacheKey(value: String) = "query-" + UUID.nameUUIDFromBytes(value.toByteArray())
+    suspend fun get(table: String, query: String, allowCached: Boolean = true): List<JSONObject> = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        val file = accountFile(active.owner, cacheKey("$table?$query"))
+        val rows = try {
+            val result = if (query.split('&').any { it.startsWith("limit=") || it.startsWith("offset=") }) {
+                parseArray(rest(active, "GET", table, query)).nutriObjects()
+            } else pages(active, table, query, if ("order=" in query) "" else when (table) {
+                "daily_totals" -> "day"
+                "recipe_items" -> "recipe_id,food_id"
+                "prefs" -> "owner"
+                "recipe_per_100g" -> "recipe_id"
+                else -> "id"
+            })
+            disk.withLock {
+                requireSession(active.scope)
+                if (allowCached) writeFile(file, json("rows" to JSONArray(result)))
+            }
+            result
+        } catch (e: NetworkError) {
+            if (!allowCached) throw e
+            disk.withLock {
+                requireSession(active.scope)
+                readObject(file)?.optJSONArray("rows")?.nutriObjects() ?: run {
+                    if (table != "body_metrics" || !query.startsWith("day=eq.") || '&' in query) throw e
+                    val requests = queue(active.owner).getJSONArray("operations").nutriObjects().unblocked().map { it.getJSONObject("request") }
+                    val captures = requests.filter { it.optString("p_resource") == "offline_body_capture" }
+                    if (overlayMeasures(emptyList(), captures, query).isEmpty()) throw e
+                    listOf(JSONObject().put("day",query.removePrefix("day=eq.")).put("_uncached_capture",true))
+                }
+            }
+        }
+        requireSession(active.scope)
+        if (allowCached && table == "body_metrics") disk.withLock {
+            val pending = queue(active.owner).getJSONArray("operations").nutriObjects().unblocked().map { it.getJSONObject("request") }
+            overlayMeasures(rows, pending, query)
+        } else if (allowCached && table in setOf("daily_totals","entry_nutrients")) disk.withLock {
+            val queue = queue(requireSession(active.scope).owner)
+            val days = queue.getJSONArray("operations").nutriObjects().unblocked().filter {
+                it.getJSONObject("request").string("p_resource") in setOf("entries","edit_entry","reorder_entries")
+            }.mapNotNull { it.string("day") }.filter { date -> date.isNotBlank() && query.split('&').all { part ->
+                when {
+                    part.startsWith("day=gte.") -> date >= part.substringAfter('.')
+                    part.startsWith("day=lte.") -> date <= part.substringAfter('.')
+                    part.startsWith("day=eq.") -> date == part.substringAfter('.')
+                    part.startsWith("day=lt.") -> date < part.substringAfter('.')
+                    part.startsWith("day=gt.") -> date > part.substringAfter('.')
+                    else -> true
+                }
+            } }.distinct()
+            if (days.isEmpty()) return@withLock rows
+            val result = rows.filterNot { it.string("day") in days }.toMutableList()
+            for (day in days) {
+                val periodRows = if (table == "entry_nutrients") rows.filter { it.string("day") == day } else null
+                val projected = makeSnapshot(active,day,true,queue = queue, baseRows = periodRows)
+                if (periodRows != null) result.addAll(projected.entries)
+                else if (readObject(accountFile(active.owner,"day-$day")) != null) {
+                    journalTotal(day, projected.entries)?.let { result.add(it) }
+                } else result.addAll(rows.filter { it.string("day") == day })
+            }
+            if ("order=day.desc" in query) result.sortedByDescending { it.optString("day") }
+            else result.sortedBy { it.optString("day") }
+        } else rows
+    }
+
+    suspend fun rpc(name: String, body: JSONObject): String = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        val recipe = body.string("p_recipe_id")?.takeIf { name == "recipe_edit_snapshot" }
+        val snapshot = if (name == "recipe_edit_snapshot" || name == "target_edit_rows" || name == "targets_wizard_snapshot")
+            accountFile(active.owner, cacheKey(name + body.toString())) else null
+        val raw = try {
+            val response = rest(active, "POST", "rpc/$name", body = body)
+            requireSession(active.scope)
+            if (snapshot != null) disk.withLock {
+                requireSession(active.scope)
+                writeFile(snapshot, json("raw" to response))
+            }
+            response
+        } catch (e: NetworkError) {
+            if (snapshot == null) throw e
+            disk.withLock {
+                requireSession(active.scope)
+                readObject(snapshot)?.string("raw")
+            } ?: if (recipe != null) "null" else throw e
+        }
+        if (recipe == null) return@withContext raw
+        disk.withLock {
+            requireSession(active.scope)
+            val base = raw.takeUnless { it.isBlank() || it == "null" }?.let(::parseObject)
+            val catalog = readObject(accountFile(active.owner, "catalog")) ?: JSONObject()
+            val pending = queue(active.owner).getJSONArray("operations").nutriObjects().unblocked()
+                .filter { it.optBoolean("record") }.map { it.getJSONObject("request") }
+            for (request in pending) projectCatalog(catalog, request, active.owner, null)
+            projectRecipeSnapshot(base, pending, recipe, active.owner, catalog.optJSONArray("foods").nutriObjects())
+                ?.toString() ?: "null"
+        }
+    }
+
+    suspend fun journalHistory(start: String, end: String): List<JSONObject> =
+        get("entry_nutrients", "day=gte.$start&day=lte.$end&order=day.desc,id")
+
+    suspend fun writeEntries(rows: List<JSONObject>, operationId: String = UUID.randomUUID().toString()) = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        if (rows.isNotEmpty()) {
+            val batch = rows.map { JSONObject(it.toString()).put("owner", active.owner) }
+            val payload = checkedMutation(operationId, "entries", "insert", JSONObject()).put("p_body", JSONArray(batch))
+            val result = parseObject(rest(active, "POST", "rpc/offline_mutation", body = payload))
+            if (result.optJSONArray("value")?.length() != batch.size) throw StoreError("El servidor no confirmó el lote.")
+            requireSession(active.scope)
+        }
+        Unit
+    }
+
+    suspend fun queueMutations(requests: List<JSONObject>) = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        disk.withLock {
+            val queue = queue(requireSession(active.scope).owner)
+            for (request in requests) {
+                val id = uuid(request.getString("p_id"))
+                require(request.getString("p_resource") == "meal_labels")
+                append(queue, active, "", id, request, null)
+                val ops = queue.getJSONArray("operations")
+                ops.getJSONObject(ops.length() - 1).put("record", true)
+            }
+            writeFile(accountFile(active.owner, "queue"), queue)
+        }
+    }
+
+    suspend fun savePrefs(patch: JSONObject) = queueMutation(checkedMutation(UUID.randomUUID().toString(),
+        "merge_prefs", "rpc", json("patch" to patch)))
+
+    suspend fun saveProfile(profile: JSONObject, jpeg: ByteArray?, oldPath: String?) {
+        val active = requireSession()
+        val id = UUID.randomUUID().toString()
+        if (jpeg != null) profile.put("avatar_path", "${active.owner}/avatar/$id.jpg")
+        val request = checkedMutation(id, "merge_prefs", "rpc", json("patch" to json("profile" to profile)))
+        enqueue(active, request, jpeg, oldPath?.takeIf { it.startsWith("${active.owner}/avatar/") && it != profile.string("avatar_path") })
+    }
+
+    suspend fun queueMutation(request: JSONObject) = enqueue(requireSession(), request, null, null)
+
+    internal suspend fun submitMutation(request: JSONObject, awaitReceipt: Boolean): JSONObject? = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        val canDrain = awaitReceipt && refreshData.tryLock()
+        try {
+            enqueue(active, request, null, null)
+            if (!canDrain) return@withContext null
+            val id = request.getString("p_id")
+            val first = disk.withLock {
+                requireSession(active.scope)
+                queue(active.owner).getJSONArray("operations").optJSONObject(0)?.getJSONObject("request")?.string("p_id")
+            }
+            if (first != id) return@withContext null
+            try {
+                drain(active, id)
+            } catch (error: IOException) {
+                if ((error is HttpError && error.rejectsMutation) || error.message == SESSION_REQUIRED) throw error
+                // The durable request retains its ID for the next receipt attempt.
+                null
+            }
+        } finally {
+            if (canDrain) refreshData.unlock()
+        }
+    }
+
+    private suspend fun enqueue(active: Session, request: JSONObject, avatar: ByteArray?, previous: String?) =
+        withContext(Dispatchers.IO) {
+            val id = uuid(request.getString("p_id"))
+            val body = request.optJSONObject("p_body")
+            val date = body?.string("p_day") ?: body?.string("day")
+                ?: request.optJSONObject("p_filter")?.string("day")?.removePrefix("eq.") ?: ""
+            if (date.isNotBlank()) LocalDate.parse(date)
+            disk.withLock {
+                requireSession(active.scope)
+                val queue = queue(active.owner)
+                val ops = queue.getJSONArray("operations")
+                val existing = ops.nutriObjects().firstOrNull { it.optJSONObject("request")?.string("p_id") == id }
+                if (existing != null) {
+                    if (existing.getJSONObject("request").toString() != request.toString()) throw StoreError("El cambio ya está en la cola.")
+                    return@withLock
+                }
+                if (request.string("p_resource") == "merge_prefs" && !request.has("p_expected")) {
+                    val settings = readObject(accountFile(active.owner, "settings")) ?: JSONObject()
+                    ops.nutriObjects().unblocked().map { it.getJSONObject("request") }
+                        .filter { it.string("p_resource") == "merge_prefs" }.forEach { projectSettings(settings, it, null) }
+                    val prefs = settings.optJSONObject("prefs") ?: JSONObject()
+                    val keys = requireNotNull(body).getJSONObject("patch").keys().asSequence().toList()
+                    request.put("p_expected", prefs.pick(*keys.toTypedArray()))
+                }
+                val record = request.optJSONObject("p_filter")?.string("id")?.removePrefix("eq.")
+                    ?: body?.string("id") ?: body?.string("p_recipe_id") ?: body?.string("p_creation_id")
+                    ?: body?.string("p_snapshot")?.let { snapshot ->
+                        runCatching { JSONObject(snapshot).optJSONObject("recipe")?.string("id") }.getOrNull()
+                    }
+                append(queue, active, date, record ?: id, request, null)
+                val operation = ops.getJSONObject(ops.length() - 1)
+                operation.put("record", true)
+                if (avatar != null) operation.put("avatar", encode(avatar))
+                if (previous != null) operation.put("previous", previous)
+                writeFile(accountFile(active.owner, "queue"), queue)
+            }
+        }
+
+    suspend fun problems(): List<JSONObject> = withContext(Dispatchers.IO) {
+        disk.withLock {
+            val ops = queue(requireSession().owner).optJSONArray("operations").nutriObjects()
+            ops.filter { it.has("failed") }.map { op ->
+                val chain = conflictChain(ops, op.getJSONObject("request").getString("p_id"))
+                op.mergedWith(null).put("affectedIds", JSONArray(chain.map { it.getJSONObject("request").getString("p_id") }))
+                    .put("affectedLabels", JSONArray(chain.map { it.getJSONObject("request").getString("p_resource") + " " + it.optString("day") }))
+            }
+        }
+    }
+
+    suspend fun resolveProblem(id: String, discard: Boolean, reviewed: List<String> = listOf(id)) = withContext(Dispatchers.IO) {
+        val active = requireSession()
+        disk.withLock {
+            val queue = queue(requireSession(active.scope).owner)
+            val ops = queue.getJSONArray("operations").nutriObjects()
+            val chain = conflictChain(ops,id)
+            if (chain.isEmpty()) throw StoreError("El cambio ya no está pendiente.")
+            if (discard) {
+                if (chain.map { it.getJSONObject("request").getString("p_id") } != reviewed)
+                    throw StoreError("La cola cambió. Vuelve a abrir Sincronización para revisar los cambios.")
+                queue.put("operations", JSONArray(ops.filterNot { it in chain }))
+            } else chain.first().remove("failed")
+            if (queue.getJSONArray("operations").nutriObjects().none { it.has("failed") }) queue.remove("error")
+            writeFile(accountFile(active.owner, "queue"), queue)
+        }
     }
 
     suspend fun write(table: String, method: String, query: String, body: JSONObject): Unit = withContext(Dispatchers.IO) {
@@ -182,54 +457,146 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
         requireSession(active.scope)
     }
 
-    private suspend fun drain(active: Session) {
+    private suspend fun drain(active: Session, awaitedId: String? = null): JSONObject? {
         while (true) {
             val operation = disk.withLock {
                 requireSession(active.scope)
-                queue(active.owner).getJSONArray("operations").optJSONObject(0)
-            } ?: return
+                val ops = queue(active.owner).getJSONArray("operations").nutriObjects()
+                val blocked = blockedChanges(ops)
+                ops.firstOrNull { it !in blocked }
+            } ?: return null
             check(operation.getString("owner") == active.owner)
             val payload = operation.getJSONObject("request")
-            var rejection: HttpError? = null
+            val operationId = payload.getString("p_id")
+            val body = payload.optJSONObject("p_body")
+            var rejected: HttpError? = null
             val receipt = try {
-                parseObject(rest(active, "POST", "rpc/offline_mutation", body = payload)).also {
+                operation.string("avatar")?.let { encoded ->
+                    val path = requireNotNull(body).getJSONObject("patch").getJSONObject("profile").getString("avatar_path")
+                    val bytes = decode(encoded)
+                    try { accessStorage(active, "POST", "body-photos", path, bytes) }
+                    catch (e: HttpError) {
+                        if (e.status !in listOf(400, 409) || !accessStorage(active, "GET", "body-photos", path, null).contentEquals(bytes)) throw e
+                    }
+                }
+                val capture = payload.string("p_resource") == "offline_body_capture"
+                val result = if (capture) rest(active, "POST", "rpc/offline_body_capture",
+                    body = JSONObject(requireNotNull(body).toString()).put("p_id", payload.getString("p_id")))
+                else rest(active, "POST", "rpc/offline_mutation", body = payload)
+                parseObject(result).also {
                     if (!it.has("value")) throw StoreError("El servidor no confirmó el cambio.")
+                    operation.string("previous")?.let { path ->
+                        try { accessStorage(active, "DELETE", "body-photos", path, null) }
+                        catch (e: HttpError) { if (e.status != 404) throw e }
+                    }
                 }
             } catch (error: HttpError) {
                 if (!error.rejectsMutation) throw error
-                rejection = error
+                rejected = error
                 null
             }
             disk.withLock {
                 requireSession(active.scope)
                 val queue = queue(active.owner)
                 val operations = queue.getJSONArray("operations")
-                check(operations.getJSONObject(0).getJSONObject("request").getString("p_id") == payload.getString("p_id"))
-                if (receipt != null) applyReceipt(active, operation, receipt)
-                val remaining = operations.objects().drop(1).filterNot {
-                    // A rejected sentinel cannot support any of the waiting water entries.
-                    rejection != null && payload.string("p_resource") == "foods" &&
-                        it.optJSONObject("row")?.string("food_id") == operation.string("id")
-                }
-                queue.put("operations", JSONArray(remaining))
-                rejection?.let {
-                    queue.put("error", if (it.code == "PT409")
-                        "Un registro cambió en otro dispositivo. Revisa la bitácora antes de repetir el cambio."
-                    else "El servidor rechazó un cambio pendiente. Revisa el registro y sus datos.")
+                val index = operations.nutriObjects().indexOfFirst { it.getJSONObject("request").getString("p_id") == operationId }
+                check(index >= 0)
+                if (receipt != null) {
+                    applyReceipt(active, operation, receipt)
+                    operations.remove(index)
+                    applyRecipeReceipt(active, payload, receipt, operations)
+                    reconcileMeasures(payload, receipt, operations)
+                    reconcileTargets(payload, receipt, operations)
+                } else {
+                    val reason = if (rejected?.code == "PT409") "El registro cambió en otra sesión."
+                        else "El servidor rechazó un cambio pendiente."
+                    operations.getJSONObject(index).put("failed", reason)
+                    queue.put("error", "$reason Revisa los cambios guardados en el dispositivo.")
                 }
                 writeFile(accountFile(active.owner, "queue"), queue)
+            }
+            if (operationId == awaitedId) {
+                rejected?.let { throw it }
+                return receipt
+            }
+        }
+    }
+
+    private fun applyRecipeReceipt(active: Session, request: JSONObject, receipt: JSONObject, remaining: JSONArray) {
+        val resource = request.string("p_resource")
+        if (resource !in setOf("save_recipe_checked", "restore_recipe", "delete_recipe_with_snapshot")) return
+        val snapshot = receipt.optJSONObject("snapshots")?.optJSONObject("recipe")
+        val deleted = receipt.optJSONObject("value")?.takeIf { resource == "delete_recipe_with_snapshot" }
+        val id = (snapshot ?: deleted)?.optJSONObject("recipe")?.string("id") ?: return
+        val key = cacheKey("recipe_edit_snapshot" + json("p_recipe_id" to id).toString())
+        writeFile(accountFile(active.owner, key), json("raw" to (snapshot?.toString() ?: "null")))
+        val localRevision = localRecipeRevision(request)
+        val revision = snapshot?.string("revision")
+        var undo = deleted?.string("undo")
+        for (item in remaining.nutriObjects()) {
+            val queued = item.getJSONObject("request")
+            val kind = queued.string("p_resource")
+            val body = queued.optJSONObject("p_body") ?: continue
+            if (revision != null && body.string("p_recipe_id") == id) {
+                if (kind == "save_recipe_checked" && body.string("p_expected") == localRevision) body.put("p_expected", revision)
+                val expected = queued.optJSONObject("p_expected")
+                if (kind == "delete_recipe_with_snapshot" && expected?.string("revision") == localRevision) expected.put("revision", revision)
+            }
+            if (undo != null && kind == "delete_recipe_with_snapshot" && body.string("p_recipe_id") == id) undo = null
+            if (undo != null && kind == "restore_recipe") {
+                val original = body.string("p_snapshot")?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (original?.optJSONObject("recipe")?.string("id") == id) {
+                    body.put("p_snapshot", undo)
+                    undo = null
+                }
+            }
+        }
+    }
+
+    private fun recordReceipt(active: Session, operation: JSONObject, request: JSONObject, receipt: JSONObject) {
+        val resource = request.getString("p_resource")
+        val day = operation.getString("day")
+        when (resource) {
+            "merge_prefs", "meal_labels", "targets", "save_target_phase_checked", "save_target_override_checked",
+            "save_targets_wizard", "delete_target_override", "restore_target_override" -> {
+                val file = accountFile(active.owner, "settings")
+                val settings = readObject(file) ?: JSONObject()
+                projectSettings(settings, request, receipt)
+                writeFile(file, settings)
+            }
+            "foods", "recipes", "save_recipe_checked", "restore_recipe", "delete_recipe_with_snapshot" -> {
+                val file = accountFile(active.owner, "catalog")
+                val catalog = readObject(file) ?: JSONObject()
+                projectCatalog(catalog, request, active.owner, receipt)
+                writeFile(file, catalog)
+            }
+            "body_metrics", "offline_body_capture" -> {
+                val rows = receipt.optJSONArray("value").nutriObjects()
+                val date = rows.firstOrNull()?.diaryText("day") ?: day
+                if (date.isNotBlank()) {
+                    val file = accountFile(active.owner, cacheKey("body_metrics?day=eq.$date"))
+                    val remaining = if (request.optString("p_kind") == "delete") emptyList() else rows
+                    writeFile(file, json("rows" to JSONArray(remaining)))
+                }
+            }
+            "reorder_entries", "entries" -> {
+                val file = accountFile(active.owner, "day-$day")
+                val source = readObject(file) ?: return
+                val updated = applyJournalChanges(source.optJSONArray("entries").nutriObjects(), request, false)
+                writeFile(file, source.put("entries", JSONArray(updated)))
             }
         }
     }
 
     private fun applyReceipt(active: Session, operation: JSONObject, receipt: JSONObject) {
         val payload = operation.getJSONObject("request")
+        if (operation.optBoolean("record")) return recordReceipt(active, operation, payload, receipt)
         val id = operation.getString("id")
         if (payload.string("p_resource") == "foods") {
             val food = receipt.getJSONArray("value").getJSONObject(0)
             val file = accountFile(active.owner, "catalog")
             val catalog = readObject(file) ?: JSONObject()
-            val foods = catalog.optJSONArray("foods").objects().associateBy { it.getString("id") }.toMutableMap()
+            val foods = catalog.optJSONArray("foods").nutriObjects().associateBy { it.getString("id") }.toMutableMap()
             foods[id] = food
             writeFile(file, catalog.put("foods", JSONArray(foods.values)))
             return
@@ -237,7 +604,7 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
         val day = operation.getString("day")
         val file = accountFile(active.owner, "day-$day")
         val stored = readObject(file) ?: JSONObject()
-        val rows = stored.optJSONArray("entries").objects().associateBy { it.getString("id") }.toMutableMap()
+        val rows = stored.optJSONArray("entries").nutriObjects().associateBy { it.getString("id") }.toMutableMap()
         when (payload.getString("p_kind")) {
             "delete" -> rows.remove(id)
             "rpc" -> rows[id] = receipt.getJSONObject("value")
@@ -259,7 +626,7 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
     }
 
     private suspend fun refreshCatalog(active: Session) = supervisorScope {
-        val foods = async { pages(active, "foods", "select=id,owner,name,brand,kcal,protein_g,carbs_g,fat_g,micros,portions,density_g_ml,source,reviewed_at", "id") }
+        val foods = async { pages(active, "foods", "select=id,owner,name,brand,kcal,protein_g,carbs_g,fat_g,micros,portions,density_g_ml,source,reviewed_at,created_at", "id") }
         val recipes = async { pages(active, "recipes", "", "id") }
         val nutrients = async { pages(active, "recipe_per_100g", "", "recipe_id") }
         val allFoods = foods.await()
@@ -273,8 +640,8 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
     }
 
     private suspend fun refreshSettings(active: Session) = supervisorScope {
-        val labels = async { pages(active, "meal_labels", "archived_at=is.null", "sort_order,id") }
-        val targets = async { pages(active, "targets", "", "id") }
+        val labels = async { pages(active, "meal_labels", "", "sort_order,id") }
+        val targets = async { parseArray(rest(active, "POST", "rpc/target_edit_rows", body = JSONObject())).nutriObjects() }
         val prefs = async { pages(active, "prefs", "select=data", "owner").firstOrNull()?.optJSONObject("data") ?: JSONObject() }
         val update = json("labels" to JSONArray(labels.await()), "targets" to JSONArray(targets.await()), "prefs" to prefs.await())
         disk.withLock {
@@ -286,32 +653,45 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
     private suspend fun pages(active: Session, table: String, query: String, order: String): List<JSONObject> {
         val all = mutableListOf<JSONObject>()
         while (true) {
-            val pageQuery = listOf(query, "order=$order", "limit=$PAGE_SIZE", "offset=${all.size}").filter { it.isNotEmpty() }.joinToString("&")
-            val page = parseArray(rest(active, "GET", table, pageQuery)).objects()
+            val pageQuery = listOf(query, if (order.isBlank()) "" else "order=$order", "limit=$PAGE_SIZE", "offset=${all.size}").filter { it.isNotEmpty() }.joinToString("&")
+            val page = parseArray(rest(active, "GET", table, pageQuery)).nutriObjects()
             all.addAll(page)
             if (page.size < PAGE_SIZE) return all
         }
     }
 
     private fun makeSnapshot(active: Session, day: String, offline: Boolean, error: String? = null,
-        queue: JSONObject = queue(active.owner)): Snapshot {
-        val catalog = readObject(accountFile(active.owner, "catalog"))
-        val settings = readObject(accountFile(active.owner, "settings"))
-        val operations = queue.getJSONArray("operations").objects().filter { it.string("owner") == active.owner }
-        val foods = catalog?.optJSONArray("foods").objects().associateBy { it.getString("id") }.toMutableMap()
+        queue: JSONObject = queue(active.owner), baseRows: List<JSONObject>? = null): Snapshot {
+        val catalog = readObject(accountFile(active.owner, "catalog")) ?: JSONObject()
+        val settings = readObject(accountFile(active.owner, "settings")) ?: JSONObject()
+        val all = queue.getJSONArray("operations").nutriObjects().filter { it.string("owner") == active.owner }
+        val operations = all.unblocked()
+        for (operation in operations.filter { it.optBoolean("record") }) {
+            val request = operation.getJSONObject("request")
+            projectCatalog(catalog, request, active.owner, null)
+            projectSettings(settings, request, null)
+        }
+        val foods = catalog.optJSONArray("foods").nutriObjects().associateBy { it.getString("id") }.toMutableMap()
         for (operation in operations) {
-            if (operation.getJSONObject("request").string("p_resource") == "foods") {
+            if (!operation.optBoolean("record") && operation.getJSONObject("request").string("p_resource") == "foods") {
                 foods[operation.getString("id")] = operation.getJSONObject("row")
             }
         }
-        val snapshot = Snapshot(day, emptyList(), foods.values.toList(), catalog?.optJSONArray("recipes").objects(),
-            settings?.optJSONArray("labels").objects(), settings?.optJSONArray("targets").objects(),
-            settings?.optJSONObject("prefs") ?: JSONObject(), operations.size, offline, error ?: queue.string("error"))
-        val rows = readObject(accountFile(active.owner, "day-$day"))?.optJSONArray("entries").objects()
+        val snapshot = Snapshot(day, emptyList(), foods.values.toList(), catalog?.optJSONArray("recipes").nutriObjects(),
+            settings?.optJSONArray("labels").nutriObjects().filter { it.isNull("archived_at") }, settings?.optJSONArray("targets").nutriObjects(),
+            settings?.optJSONObject("prefs") ?: JSONObject(), all.size, offline, error ?: queue.string("error"))
+        val rows = (baseRows ?: readObject(accountFile(active.owner, "day-$day"))?.optJSONArray("entries").nutriObjects())
             .associateBy { it.getString("id") }.toMutableMap()
         for (operation in operations.filter { it.string("day") == day }) {
             val id = operation.getString("id")
-            if (operation.optJSONObject("row") == null) rows.remove(id)
+            if (operation.optBoolean("record")) {
+                val request = operation.getJSONObject("request")
+                if (request.string("p_resource") in setOf("entries", "reorder_entries")) {
+                    val next = applyJournalChanges(rows.values.toList(), request, true)
+                    rows.clear()
+                    next.associateByTo(rows) { it.getString("id") }
+                }
+            } else if (operation.optJSONObject("row") == null) rows.remove(id)
             else rows[id] = project(operation.getJSONObject("row"), snapshot).put("pending", true)
         }
         return snapshot.copy(entries = rows.values.sortedWith(compareBy({ it.optInt("sort_order", Int.MAX_VALUE) },
@@ -320,25 +700,33 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
 
     private fun waterFood(active: Session, snapshot: Snapshot, queue: JSONObject): String {
         val preferred = snapshot.prefs.string("water_food_id")
-        val owned = snapshot.foods.filter { it.string("owner") == active.owner }
-        val existing = owned.firstOrNull { it.string("id") == preferred } ?: owned.firstOrNull { food ->
-            food.string("name").equals("Agua", ignoreCase = true) && food.optJSONObject("micros")?.optDouble("agua_ml") == 100.0 &&
-                macroFields.all { food.optDouble(it) == 0.0 }
+        val owned = snapshot.foods.filter { it.string("owner") == active.owner && isDiaryWaterSentinel(it) }
+        fun rememberFood(id: String): String {
+            if (preferred != id) {
+                val op = UUID.randomUUID().toString()
+                val req = mutation(op, "rpc", "merge_prefs", json("patch" to json("water_food_id" to id)))
+                    .put("p_expected", json("water_food_id" to preferred))
+                append(queue, active, "", op, req, null)
+                val ops = queue.getJSONArray("operations")
+                ops.getJSONObject(ops.length() - 1).put("record", true)
+            }
+            return id
         }
-        if (existing != null) return existing.getString("id")
+        val existing = owned.firstOrNull { it.string("id") == preferred } ?: owned.firstOrNull()
+        if (existing != null) return rememberFood(existing.getString("id"))
         if (readObject(accountFile(active.owner, "catalog")) == null) {
             throw StoreError("Conéctate para descargar el catálogo antes de registrar agua por primera vez.")
         }
-        val id = UUID.nameUUIDFromBytes("nutri-water:${active.owner}".toByteArray()).toString()
+        val id = UUID.randomUUID().toString()
         val food = json("id" to id, "name" to "Agua", "kcal" to 0, "protein_g" to 0, "carbs_g" to 0,
             "fat_g" to 0, "micros" to json("agua_ml" to 100), "source" to "manual")
         val request = mutation(UUID.randomUUID().toString(), "insert", "foods", food)
         append(queue, active, "", id, request, JSONObject(food.toString()).put("owner", active.owner))
-        return id
+        return rememberFood(id)
     }
 
     private fun append(queue: JSONObject, active: Session, day: String, id: String, request: JSONObject, row: JSONObject?) {
-        queue.remove("error")
+        if (queue.getJSONArray("operations").nutriObjects().none { it.has("failed") }) queue.remove("error")
         queue.getJSONArray("operations").put(json("owner" to active.owner, "day" to day, "id" to id, "request" to request, "row" to row))
     }
 
@@ -378,10 +766,16 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
         return current
     }
 
-    private fun request(method: String, path: String, query: String = "", body: JSONObject? = null,
+    private fun request(method: String, path: String, query: String = "", body: Any? = null,
         token: String? = null, schema: Boolean = false): String {
-        transport?.let { return it(path, query, body) }
-        val base = BuildConfig.SUPABASE_URL.trimEnd('/')
+        transport?.let { return it(path, query, body as? JSONObject) }
+        return exchange(method, path, query, body, token, schema, null).toString(Charsets.UTF_8)
+    }
+
+    private fun exchange(method: String, path: String, query: String, body: Any?, token: String?,
+                         schema: Boolean, binary: ByteArray?): ByteArray {
+        val proxy = path == "api/ai"
+        val base = if (proxy) "https://nutri.vryahn.com" else BuildConfig.SUPABASE_URL.trimEnd('/')
         if (!base.startsWith("https://") || BuildConfig.SUPABASE_ANON_KEY.isBlank()) {
             throw StoreError("Falta configurar la conexión de Nutri.")
         }
@@ -392,28 +786,29 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
             try {
                 connection.requestMethod = method
                 connection.connectTimeout = 8_000
-                connection.readTimeout = 10_000
+                connection.readTimeout = if (proxy) 65_000 else 20_000
                 connection.instanceFollowRedirects = false
                 connection.useCaches = false
-                connection.setRequestProperty("apikey", BuildConfig.SUPABASE_ANON_KEY)
+                if (!proxy) connection.setRequestProperty("apikey", BuildConfig.SUPABASE_ANON_KEY)
                 if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
                 connection.setRequestProperty("Accept", "application/json")
                 if (schema) {
                     connection.setRequestProperty("Accept-Profile", "nutri")
                     connection.setRequestProperty("Content-Profile", "nutri")
                 }
-                if (body != null) {
+                if (body != null || binary != null) {
                     connection.doOutput = true
-                    connection.setRequestProperty("Content-Type", "application/json")
-                    val bytes = body.toString().toByteArray(Charsets.UTF_8)
+                    connection.setRequestProperty("Content-Type", if (binary == null) "application/json" else "image/jpeg")
+                    val bytes = binary ?: body.toString().toByteArray(Charsets.UTF_8)
                     connection.setFixedLengthStreamingMode(bytes.size)
                     connection.outputStream.use { it.write(bytes) }
                 }
                 val status = connection.responseCode
-                if (status in 200..299) return connection.inputStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                val code = connection.errorStream?.bufferedReader()?.use { it.readText() }
-                    ?.let { runCatching { JSONObject(it).string("code") }.getOrNull() }
-                throw HttpError(status, code)
+                if (status in 200..299) return connection.inputStream.use { it.readBytes() }
+                val detail = connection.errorStream?.bufferedReader()?.use { it.readText() }
+                    ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                val missing = path.startsWith("storage/") && detail?.optInt("statusCode") == 404
+                throw HttpError(if (missing) 404 else status, detail?.string("code") ?: detail?.string("error_code"))
             } finally {
                 connection.disconnect()
             }
@@ -440,7 +835,7 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, sessionKey())
             val encrypted = cipher.doFinal(json("access_token" to value.access, "refresh_token" to value.refresh,
-                "expires_at" to value.expiry, "user" to json("id" to value.owner)).toString().toByteArray(Charsets.UTF_8))
+                "expires_at" to value.expiry, "user" to json("id" to value.owner, "email" to value.email, "is_anonymous" to value.anonymous)).toString().toByteArray(Charsets.UTF_8))
             writeFile(sessionFile, json("iv" to encode(cipher.iv), "ciphertext" to encode(encrypted)))
             session = value
         } catch (_: Exception) {
@@ -460,11 +855,11 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
         }.generateKey()
     }
 
-    private data class Session(val owner: String, val access: String, val refresh: String, val expiry: Long, val scope: String) {
+    private data class Session(val owner: String, val access: String, val refresh: String, val expiry: Long, val scope: String, val email: String, val anonymous: Boolean) {
         companion object {
             fun from(data: JSONObject, scope: String = UUID.randomUUID().toString()) = Session(
                 uuid(data.getJSONObject("user").getString("id")), data.getString("access_token"), data.getString("refresh_token"),
-                data.optLong("expires_at", now() + data.optLong("expires_in")), scope,
+                data.optLong("expires_at", now() + data.optLong("expires_in")), scope, data.getJSONObject("user").optString("email"), data.getJSONObject("user").optBoolean("is_anonymous"),
             )
         }
     }
@@ -474,14 +869,14 @@ private const val SESSION_REQUIRED = "Vuelve a iniciar sesión para sincronizar.
 private const val PAGE_SIZE = 250
 private class StoreError(message: String) : IOException(message)
 private class NetworkError : IOException("Sin conexión con Nutri. Tus cambios siguen en el dispositivo.")
-private class HttpError(val status: Int, val code: String?) : IOException(when (status) {
+class HttpError(val status: Int, val code: String?) : IOException(when (status) {
     401, 403 -> SESSION_REQUIRED
     409 -> "Los datos cambiaron en otro dispositivo. Vuelve a cargar e inténtalo de nuevo."
     429 -> "Demasiadas solicitudes. Inténtalo de nuevo en un momento."
     else -> "Nutri no pudo completar la solicitud (HTTP $status)."
 }) {
     val rejectsMutation: Boolean get() = status in 400..499 && code != null &&
-        (code == "PT409" || code.startsWith("22") || code.startsWith("23"))
+        (code == "PT409" || code == "PT422" || code.startsWith("22") || code.startsWith("23"))
 }
 
 private suspend fun fetchError(fetch: suspend () -> Unit): IOException? = try {
@@ -508,7 +903,7 @@ private fun JSONObject.copyFrom(source: JSONObject): JSONObject = JSONObject(toS
     source.keys().forEach { put(it, source.get(it)) }
 }
 private fun JSONObject.pick(vararg keys: String): JSONObject = json(*keys.map { it to opt(it) }.toTypedArray())
-private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else List(length()) { getJSONObject(it) }
+internal fun JSONArray?.nutriObjects(): List<JSONObject> = if (this == null) emptyList() else List(length()) { getJSONObject(it) }
 private fun parseObject(raw: String): JSONObject = try {
     JSONObject(raw)
 } catch (_: org.json.JSONException) {
