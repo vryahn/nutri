@@ -209,7 +209,7 @@ internal fun JournalFullSummary(foods: List<JSONObject>, water: List<JSONObject>
         busy = true
         scope.launch {
             try {
-                model?.store?.savePrefs(value)
+                model?.store?.savePrefs(value, configuration)
                 configuration = configuration.journalPatch(value)
                 model?.publishJournal()
                 after()

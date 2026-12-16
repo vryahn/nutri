@@ -18,6 +18,7 @@ val contractVersion = providers.exec {
     commandLine("node", "scripts/native-contract.mjs")
 }.standardOutput.asText.map { it.trim() }
 
+val sharedDir = layout.buildDirectory.dir("sharedAssets")
 val sharedAssets = tasks.register<Sync>("sharedAssets") {
     val swift = rootProject.file("../macos/Sources")
     from(swift.resolve("NutriCore/Resources")) { include("Contracts.json") }
@@ -29,12 +30,17 @@ val sharedAssets = tasks.register<Sync>("sharedAssets") {
         filter { line: String -> if (line.trim().startsWith("\"")) line else null }
     }
     inputs.property("contractVersion", contractVersion)
-    into(layout.buildDirectory.dir("sharedAssets"))
-    doLast { destinationDir.resolve("native-contract.txt").writeText(contractVersion.get()) }
+    into(sharedDir)
+    doLast {
+        destinationDir.resolve("native-contract.txt").writeText(contractVersion.get())
+        listOf("Contracts.json", "NativeTranslations.txt", "SpaceGrotesk.ttf", "Inter.ttf", "JetBrainsMono.ttf").forEach {
+            check(destinationDir.resolve(it).length() > 0) { "Missing Android asset $it" }
+        }
+    }
 }
 
 android {
-    sourceSets["main"].assets.srcDir(sharedAssets)
+    sourceSets["main"].assets.srcDir(sharedDir)
     sourceSets["test"].resources.srcDir(rootProject.file("../macos/Sources/NutriCore/Resources"))
     namespace = "app.nutrimetry.android"
     compileSdk = 35
@@ -62,6 +68,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+tasks.named("preBuild") { dependsOn(sharedAssets) }
 
 kotlin {
     compilerOptions {

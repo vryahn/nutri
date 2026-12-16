@@ -159,7 +159,8 @@ internal fun JournalTemplates(model: NutriModel, snapshot: Snapshot, entries: Li
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val templates = (model.snapshot?.prefs ?: snapshot.prefs).optJSONArray("meal_templates").journalRows()
+    val reviewedPrefs = model.snapshot?.prefs ?: snapshot.prefs
+    val templates = reviewedPrefs.optJSONArray("meal_templates").journalRows()
     fun run(action: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -171,7 +172,7 @@ internal fun JournalTemplates(model: NutriModel, snapshot: Snapshot, entries: Li
         }
     }
     suspend fun persist(next: List<JSONObject>) {
-        model.store.savePrefs(journalObject("meal_templates" to JSONArray(next)))
+        model.store.savePrefs(journalObject("meal_templates" to JSONArray(next)), reviewedPrefs)
         model.publishJournal(snapshot.day)
     }
     fun save() = run {

@@ -70,7 +70,11 @@ jobs:
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
       - name: Build and run local tests and lint
-        run: gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
+        run: |
+          gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
+          for asset in Contracts.json NativeTranslations.txt Inter.ttf SpaceGrotesk.ttf JetBrainsMono.ttf native-contract.txt; do
+            unzip -tq app/build/outputs/apk/debug/app-debug.apk "assets/$asset"
+          done
       - name: Run instrumentation on Android 35
         run: gradle :app:connectedDebugAndroidTest
       - name: Collect synthetic emulator evidence
@@ -139,6 +143,9 @@ jobs:
                   raise SystemExit("ANON_KEY must be a Supabase publishable or legacy anon key.")
           PY
           gradle --no-daemon :app:assembleRelease
+          for asset in Contracts.json NativeTranslations.txt Inter.ttf SpaceGrotesk.ttf JetBrainsMono.ttf native-contract.txt; do
+            unzip -tq app/build/outputs/apk/release/app-release-unsigned.apk "assets/$asset"
+          done
       - name: Sign and verify APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

@@ -85,11 +85,30 @@ class AppFlowTest {
         ui.runOnIdle { nutriLanguage = "en" }
         ui.onNodeWithText("Today").assertExists()
     }
+    @Test fun foodRoutingClearsOnCancelAndPreservesCompletedHistoricalOrigin() {
+        val monday = day.minusDays(1).toString()
+        val row = org.json.JSONObject().put("id","apple").put("name","Manzana")
+        ui.runOnIdle { model.createFood("Avena",monday,"breakfast") }
+        ui.waitForIdle()
+        ui.runOnIdle { model.page = 0 }
+        ui.waitForIdle()
+        ui.runOnIdle {
+            model.logFood(row)
+            assertEquals(day.toString(),model.logItem!!.getString("day"))
+            assertTrue(model.logItem!!.isNull("meal_label_id"))
+            model.logItem = null
+            model.createFood("Papaya",monday,"breakfast")
+            model.logFood(row)
+            assertEquals(monday,model.logItem!!.getString("day"))
+            assertEquals("breakfast",model.logItem!!.getString("meal_label_id"))
+        }
+    }
     @Test fun openWizardAndSetDayTypes() {
         ui.onNodeWithTag("account.menu").performClick()
         ui.onNodeWithTag("account.wizard").performScrollTo().performClick()
         repeat(2) { ui.onNodeWithText("Siguiente").performScrollTo().performClick() }
         ui.onNodeWithText("LUN").performClick()
+        ui.onNodeWithText("LUN").assert(hasStateDescription("Entreno largo"))
         ui.onNodeWithText("Tipos de día").assertExists()
         ui.onNodeWithText("Siguiente").performScrollTo().performClick()
         ui.onNodeWithText("Entreno largo").assertExists()

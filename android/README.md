@@ -37,6 +37,18 @@ La barra inferior conserva los cinco destinos del iPhone. El botón **+** cambia
 
 El asistente reúne inicio, configuración, tipos de día, macros, electrolitos, techos, reglas, excepciones y resumen. El resumen identifica los reemplazos que requieren confirmación. El envío es atómico y compara las revisiones originales. La protección de déficit se evalúa antes de las reglas configurables. Las propuestas quedan sujetas al plan maestro. La aplicación nunca cambia el plan automáticamente.
 
+### Conflictos y continuidad entre clientes
+
+En **Sincronización** revisa el cambio local antes de reintentar. Las escrituras rechazadas y sus dependencias quedan separadas de los valores que muestra el diario. Los cambios independientes pueden seguir avanzando. Descartar requiere confirmar el conjunto revisado. Si la cola cambió, vuelve a abrirla. Evita copiar datos del detalle en informes públicos.
+
+Para repetir los casos detectados en la revisión adversarial, usa dos sesiones de prueba y fechas desechables. Conserva la cola y los recibos originales.
+
+1. Modifica dos veces una misma entrada sin conexión, añade otra y cambia la primera en otra sesión. Tras reconectar, verifica gramos confirmados en Hoy, la segunda entrada en el servidor y las correcciones pendientes en Sincronización. Comprueba que una plantilla añadida desde otra sesión sobrevive al conflicto.
+2. Registra 250 ml con una bebida mineral llamada Agua en el catálogo. Deben aparecer 250 ml de agua simple sin añadir sodio de la bebida. Prueba también cancelar un alta desde una sección de ayer y abrir una nueva desde Alimentos hoy.
+3. Con una fecha sin descargar, captura una medida sin red, corrígela y reinicia. Comprueba que al reconectar se conserva el identificador de la fila previa y sus demás medidas. Si otro cliente escribió en el mismo campo, comprueba que siga disponible para revisión. Repite con una foto como único cambio pendiente al salir.
+4. Crea y corrige una fecha específica antes de reconectar. Verifica la última cantidad. Prueba también una fase de siete días, la separación de un día, una pausa de reglas y el historial de una fase cerrada.
+5. Compara 90 días con solo tres mediciones aisladas y una referencia puntual. Para fibra con tres observaciones de 5 g parciales, 10 g y 30 g, comprueba una mediana observada de 10 g con cobertura parcial y sin adherencia concluyente.
+
 ### Pruebas para Claude Code
 
 Conserva la [batería de regresión](../docs/REVISION-INTEGRAL.md#uso-de-la-batería) y sus 68 identificadores. En Android usa el emulador para datos sintéticos y el dispositivo de Alberto para permisos, teclado, TalkBack, ajustes del sistema, cámara, almacenamiento, red y relanzamiento. Para A-07 comprueba la actualización firmada sobre la instalación anterior. La renovación de firma de siete días corresponde a iOS. Para cada caso guarda el entorno, datos sintéticos, pasos, resultado y evidencia sin datos personales. Identifica los casos sin ejecutar. La auditoría previa de Apple sigue con su corte original.
@@ -44,11 +56,11 @@ Conserva la [batería de regresión](../docs/REVISION-INTEGRAL.md#uso-de-la-bate
 | Identificadores | Evidencia automatizada y controles a completar |
 | --- | --- |
 | X-01 a X-04, AX-01 a AX-03 | Comparar cierre externo, gestos, confirmaciones, teclado y escalado con las escenas del iPhone. Repetir en dispositivo con lector de pantalla y texto grande. |
-| T-01 a T-13, Q-01 a Q-07 | TodayTest, JournalDataTest, JournalStoreTest, SessionTest y pruebas de proyección. Además comprobar interrupción de red real, concurrencia entre clientes y reconciliación por cuenta. |
+| T-01 a T-13, Q-01 a Q-07 | TodayTest, JournalDataTest, JournalStoreTest, SessionTest, ConflictRecoveryTest, SyncConflictsTest y pruebas de proyección. Además comprobar interrupción de red real, concurrencia entre clientes y reconciliación por cuenta. |
 | F-01 a F-08, R-01 a R-06 | CatalogParityTest y CatalogFlowsTest. Completar foto, archivo, servidor, cuota y reapertura en otra sesión. |
 | O-01 a O-05 | GoalsTest, ScreensTest y AppFlowTest. Probar dos ediciones concurrentes en una fase de prueba y comprobar que la obsoleta queda identificada. |
 | D-01 a D-05, M-01 a M-06 | ProgressDataTest y ProgressScreensTest. Ver las verificaciones por caso de [Progreso](PROGRESS.md). |
-| A-01 a A-07, S-01 a S-04 | LoginTest, SessionTest y AppFlowTest. Verificar permisos, contraseña, avatar, cuentas, sesión caducada, huella de contrato, actualización y controles de seguridad en los entornos autorizados. |
+| A-01 a A-07, S-01 a S-04 | LoginTest, SessionTest, AndroidStringsTest y AppFlowTest. Verificar permisos, contraseña, avatar, cuentas, sesión caducada, huella de contrato, actualización y controles de seguridad en los entornos autorizados. |
 
 Las capturas de AppFlowTest usan anchos lógicos de 375, 768 y 1280 dp en un mismo emulador. Las tipografías y los datos de referencia provienen de los recursos de Apple. Los selectores de fechas y documentos, el teclado, los permisos, la navegación atrás y TalkBack dependen de Android. Para comparar, usa los mismos datos, fecha, idioma, tema y tamaño de texto. Compara también el resultado de cada operación tras cerrar y reabrir.
 

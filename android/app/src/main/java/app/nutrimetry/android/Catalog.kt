@@ -191,7 +191,7 @@ private fun CatalogPage(
     }
     val routed = model?.newFoodQuery
     LaunchedEffect(routed) {
-        if (!recipes && routed != null && model != null) {
+        if (!recipes && routed != null) {
             food = FoodDraft(name = routed)
             model.newFoodQuery = null
         }
@@ -430,7 +430,7 @@ private fun CatalogCard(row: JSONObject, recipe: Boolean, shape: RoundedCornerSh
     val scheme = MaterialTheme.colorScheme
     var offset by remember { mutableFloatStateOf(0f) }
     val latestDelete by rememberUpdatedState(delete)
-    val interaction = if (delete == null) Modifier else Modifier.pointerInput(row.optString("id"), delete != null) {
+    val interaction = if (delete == null) Modifier else Modifier.pointerInput(row.optString("id"), delete) {
         val threshold = 66.dp.toPx()
         val limit = 112.dp.toPx()
         detectHorizontalDragGestures(onDragEnd = {

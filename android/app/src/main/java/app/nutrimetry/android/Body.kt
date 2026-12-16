@@ -205,7 +205,7 @@ fun Body(data: Snapshot, model: NutriModel) {
             }
             file.progressWrite(current)
             draft = current
-            if (removing && previous != null) undo = previous
+            if (removing) undo = previous
             saved = true
             saveError = null
             model.refresh()

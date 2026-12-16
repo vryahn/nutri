@@ -347,14 +347,18 @@ class Store(context: Context, private val transport: ((String, String, JSONObjec
         }
     }
 
-    suspend fun savePrefs(patch: JSONObject) = queueMutation(checkedMutation(UUID.randomUUID().toString(),
-        "merge_prefs", "rpc", json("patch" to patch)))
+    suspend fun savePrefs(patch: JSONObject, reviewed: JSONObject? = null) {
+        val request = checkedMutation(UUID.randomUUID().toString(),"merge_prefs","rpc",json("patch" to patch))
+        if (reviewed != null) request.put("p_expected",reviewed.pick(*patch.keys().asSequence().toList().toTypedArray()))
+        queueMutation(request)
+    }
 
-    suspend fun saveProfile(profile: JSONObject, jpeg: ByteArray?, oldPath: String?) {
+    suspend fun saveProfile(profile: JSONObject, jpeg: ByteArray?, oldPath: String?, reviewed: JSONObject) {
         val active = requireSession()
         val id = UUID.randomUUID().toString()
         if (jpeg != null) profile.put("avatar_path", "${active.owner}/avatar/$id.jpg")
         val request = checkedMutation(id, "merge_prefs", "rpc", json("patch" to json("profile" to profile)))
+        request.put("p_expected",reviewed.pick("profile"))
         enqueue(active, request, jpeg, oldPath?.takeIf { it.startsWith("${active.owner}/avatar/") && it != profile.string("avatar_path") })
     }
 

@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -139,7 +140,7 @@ internal fun AccountMenu(expanded: Boolean, profile: JSONObject?, avatar: ImageB
             Triple("config", "Configuración", Icons.Outlined.Tune),
             Triple("wizard", "Asistente de metas", Icons.Outlined.AutoFixHigh),
             Triple("sync", "Sincronización", Icons.Outlined.CloudSync),
-            Triple("logout", "Cerrar sesión", Icons.Outlined.Logout)
+            Triple("logout", "Cerrar sesión", Icons.AutoMirrored.Outlined.Logout)
         )) {
             if (name == "logout") HorizontalDivider()
             DropdownMenuItem(text = { Text(tr(title), color = if (name == "logout") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface) },
@@ -200,13 +201,14 @@ internal fun AccountSheet(sheet: String, model: NutriModel, avatar: ImageBitmap?
         "sync" -> SyncSheet(model, ::close)
         "profile", "config", "region" -> {
             val prefs = snapshot?.prefs ?: JSONObject()
+            val reviewed = remember(sheet) { prefs.mergedWith(null) }
             val context = LocalContext.current
             NutriSheet(when (sheet) { "config" -> "Configuración"; "region" -> "Idioma y unidades"; else -> "Perfil" }, ::close) {
                 when (sheet) {
                     "profile" -> ProfileForm(prefs.optJSONObject("profile") ?: JSONObject(), avatar, model.anonymous,
-                        { open("password") }) { profile, image, previous -> run { model.store.saveProfile(profile, image, previous) } }
+                        { open("password") }) { profile, image, previous -> run { model.store.saveProfile(profile, image, previous, reviewed) } }
                     "config" -> ConfigForm(prefs, { open("labels") }, { context.openNutri("/agentes") }) {
-                        run { model.store.savePrefs(it) }
+                        run { model.store.savePrefs(it,reviewed) }
                     }
                     "region" -> {
                         var units by remember { mutableStateOf(prefs.diaryText("units") ?: "metric") }
