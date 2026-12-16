@@ -1,5 +1,7 @@
 # Mantenimiento de Nutri para macOS y iPhone
 
+La [beta Android en Kotlin y Compose](../android/README.md) reúne Alimentos y Recetas en Catálogo. Su guía delimita las funciones de Hoy, Objetivos, Resumen y Medidas, la cola local y las pruebas pendientes en teléfono. Los recorridos de SwiftUI corresponden a iPhone y macOS.
+
 [Manual de Nutri](README.md)
 
 Para instalar o renovar la beta, sigue la guía de tu plataforma. Esta página reúne las rutas de código, las pruebas y el diagnóstico comunes. [Instalación en macOS](../macos/README.md) · [Instalación en iPhone](../ios/README.md)
@@ -14,7 +16,7 @@ Para instalar o renovar la beta, sigue la guía de tu plataforma. Esta página r
 | Adaptadores | `Platform.swift` resuelve imágenes AppKit/UIKit, tamaños táctiles y teclados. `SharedViews.swift` y `FeatureHelpers.swift` adaptan importación, exportación y selección de fotos. `Camera.swift` pide permiso y captura en iOS. [Plataforma](../macos/Sources/NutriApp/Platform.swift) · [Vistas compartidas](../macos/Sources/NutriApp/SharedViews.swift) · [Archivos y fotos](../macos/Sources/NutriApp/FeatureHelpers.swift) · [Cámara](../macos/Sources/NutriApp/Camera.swift) |
 | `NutriCore` | `Domain.swift` y `Rules.swift` calculan nutrición y reglas de fase. `CSV.swift` y `JSONValue.swift` decodifican entradas. `Supabase.swift` implementa sesión, REST/RPC del esquema `nutri`, Storage y el proxy de IA. `Outbox.swift` persiste la caché y las operaciones de bitácora. [Núcleo Swift](../macos/Sources/NutriCore) |
 
-Los tres clientes comparten Supabase y sus políticas de acceso. La nutrición de catálogo se expresa por 100 g y las cantidades persistidas, en gramos. Conserva cero y desconocido como valores distintos, exige densidad explícita para normalizar ml y consulta las vistas SQL para los registros sincronizados. Objetivos refleja el plan maestro aprobado de Anthropometry y las reglas de fase generan propuestas para revisión. [Reglas del repositorio](../AGENTS.md) · [Dominio Swift](../macos/Sources/NutriCore/Domain.swift) · [Matriz de paridad](../macos/PARITY.md)
+Los cuatro clientes comparten Supabase y sus políticas de acceso. La nutrición de catálogo se expresa por 100 g y las cantidades persistidas, en gramos. Conserva cero y desconocido como valores distintos, exige densidad explícita para normalizar ml y consulta las vistas SQL para los registros sincronizados. Objetivos refleja el plan maestro aprobado de Anthropometry y las reglas de fase generan propuestas para revisión. [Reglas del repositorio](../AGENTS.md) · [Dominio Swift](../macos/Sources/NutriCore/Domain.swift) · [Matriz de paridad](../macos/PARITY.md)
 
 El diseño compacto de Hoy, la sección Progreso y la hoja de registro a altura grande aprovechan la navegación, las áreas seguras y el teclado de iPhone. En web/PWA, React ofrece navegación y hojas responsivas. En macOS, SwiftUI presenta la barra lateral y los editores en línea según el ancho de la ventana. Las tres interfaces permiten registrar y corregir comidas, consultar e ingresar agua y buscar o filtrar el catálogo. [Recorridos por módulo](MODULOS.md)
 

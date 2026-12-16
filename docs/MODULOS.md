@@ -1,5 +1,7 @@
 # Módulos de Nutri
 
+La [beta Android en Kotlin y Compose](../android/README.md) reúne Alimentos y Recetas en Catálogo. Su guía delimita las funciones de Hoy, Objetivos, Resumen y Medidas, la cola local y las pruebas pendientes en teléfono. Los recorridos de SwiftUI corresponden a iPhone y macOS.
+
 [Manual de Nutri](README.md)
 
 [Hoy](#hoy) · [Alimentos](#alimentos) · [Recetas](#recetas) · [Objetivos](#objetivos) · [Dashboard](#dashboard) · [Medidas](#medidas) · [Cuenta](#cuenta)

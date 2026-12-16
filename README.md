@@ -1,6 +1,6 @@
 # nutri. (Nutrimetry)
 
-Nutri tracks nutrition through a React PWA and native SwiftUI apps for macOS and iPhone. All three clients read and write the same Supabase data under the signed-in user's permissions. The web app is deployed at [nutri.vryahn.com](https://nutri.vryahn.com).
+Nutri tracks nutrition through a React PWA and native SwiftUI apps for macOS and iPhone. The [Android beta](android/README.md) uses Kotlin and Jetpack Compose. All four clients read and write the same Supabase data under the signed-in user's permissions. The web app is deployed at [nutri.vryahn.com](https://nutri.vryahn.com).
 
 **Para trabajar en este repositorio, empieza por el [manual de Nutri](docs/README.md).** Incluye el [recorrido por cada módulo](docs/MODULOS.md), la [arquitectura web](docs/WEB.md), el [desarrollo nativo](docs/NATIVO.md) y los [contratos de datos e integraciones](docs/DATOS-E-INTEGRACIONES.md). Las reglas para agentes viven en [AGENTS.md](AGENTS.md).
 
