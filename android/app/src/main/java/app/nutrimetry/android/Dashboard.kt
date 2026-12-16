@@ -463,7 +463,7 @@ internal fun DashDateField(label: String, value: LocalDate, modifier: Modifier, 
     var visible by remember { mutableStateOf(false) }
     if (showDate) ProgressPill(progressTr(label) + "  $value", modifier = modifier) { visible = true }
     else TextButton({ visible = true }, modifier.semantics { contentDescription = progressTr("Elegir fecha") }) {
-        Text(label, style = MaterialTheme.typography.titleMedium)
+        Text(label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
     }
     if (visible) {
         val state = rememberDatePickerState(initialSelectedDateMillis = value.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli())

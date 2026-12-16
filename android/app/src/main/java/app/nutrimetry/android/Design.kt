@@ -169,7 +169,8 @@ fun NutriTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () ->
         surfaceContainer = surface, surfaceContainerLow = surface,
         surfaceContainerHigh = panel, surfaceContainerHighest = panel,
         primaryContainer = panel, onPrimaryContainer = accent,
-        secondary = accent, secondaryContainer = panel, onSecondaryContainer = accent,
+        secondary = if (dark) Color(0xff069c92) else Color(0xff047972), onSecondary = if (dark) ink else Color.White,
+        secondaryContainer = if (dark) Color(0xff5c6064) else Color.White, onSecondaryContainer = foreground,
         tertiary = if (dark) Color(0xff6389e2) else Color(0xff4669bf),
         error = if (dark) Color(0xffe47777) else Color(0xffa23138)
     )

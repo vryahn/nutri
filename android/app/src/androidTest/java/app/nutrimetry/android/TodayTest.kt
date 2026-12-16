@@ -2,9 +2,11 @@ package app.nutrimetry.android
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.hasTestTag
-import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -72,8 +74,10 @@ class TodayTest {
         compose.onNodeWithTag("today_item_tuna").performClick()
         compose.onNodeWithTag("today_label").performClick()
         compose.onNodeWithTag("today_label_lunch").performClick()
-        compose.onNodeWithText("+ Porción · 150 g").performClick()
-        compose.onNodeWithTag("today_save").performClick()
+        compose.onNodeWithText("+ Porción · 150 g").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithTag("today_amount").assertTextContains("150")
+        compose.onNodeWithTag("today_save").assertIsEnabled().assertIsDisplayed().performClick()
+        compose.waitUntil(5_000) { snapshot.value.entries.size == 1 }
         compose.runOnIdle {
             assertEquals(150.0, lastSave!!.getDouble("grams"), 0.0)
             assertEquals("lunch", lastSave!!.getString("meal_label_id"))
@@ -84,13 +88,17 @@ class TodayTest {
         compose.onNodeWithTag("today_entry_entry").performClick()
         compose.onNodeWithTag("today_amount").performTextClearance()
         compose.onNodeWithTag("today_amount").performTextInput("75")
-        compose.onNodeWithTag("today_save").performClick()
+        compose.onNodeWithTag("today_amount").assertTextContains("75").performImeAction()
+        compose.onNodeWithTag("today_save").assertIsEnabled().assertIsDisplayed().performClick()
+        compose.waitUntil(5_000) { snapshot.value.entries.singleOrNull()?.optDouble("grams") == 75.0 }
         compose.runOnIdle { assertEquals(75.0, snapshot.value.entries.single().getDouble("grams"), 0.0) }
 
         compose.onNodeWithTag("today_entry_entry").performClick()
-        compose.onNodeWithTag("today_delete").performClick()
+        compose.onNodeWithTag("today_delete").performScrollTo().assertIsDisplayed().performClick()
+        compose.waitUntil(3_000) { snapshot.value.entries.isEmpty() }
         compose.onNodeWithTag("today_entry_entry").assertDoesNotExist()
         compose.onNodeWithTag("today_undo").performClick()
+        compose.waitUntil(5_000) { snapshot.value.entries.size == 1 }
         compose.runOnIdle {
             assertTrue(lastSave!!.getBoolean("restore_deleted"))
             assertEquals("entry", snapshot.value.entries.single().getString("id"))
@@ -109,6 +117,7 @@ class TodayTest {
         }
         compose.onNodeWithTag("today_previous_day").performClick()
         compose.onNodeWithTag("today_water_add").assertIsDisplayed().performClick()
+        compose.waitUntil(5_000) { compose.runOnUiThread { lastSave != null } }
         compose.runOnIdle {
             assertEquals("2026-12-14", lastSave!!.getString("day"))
             assertEquals(250.0, lastSave!!.getDouble("water_ml"), 0.0)
@@ -122,14 +131,15 @@ class TodayTest {
         val targets = listOf(JSONObject("""{"day":"$day","kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70}"""))
         val entry = project(journalObject("id" to "entry", "food_id" to "tuna", "day" to day, "meal_label_id" to "lunch", "grams" to 150), initial)
         val populated = initial.copy(entries = listOf(entry), targets = targets)
-        compose.setContent { NutriTheme(true) { Today(populated, {}, {}, {}) } }
+        compose.setContent { NutriTheme(true) { SurfaceForTest { Today(populated, {}, {}, {}) } } }
         compose.onNodeWithTag("today_summary").assertIsDisplayed()
         compose.onRoot().saveScreenshot("hoy-compacto")
         compose.onNodeWithTag("today_summary").performClick()
         compose.onNodeWithText("ESTADO ACTUAL").assertIsDisplayed()
         compose.onNodeWithTag("today_summary_cycle").performClick()
         compose.onNodeWithText("OBJETIVOS").assertIsDisplayed()
-        compose.onNode(isRoot() and hasAnyDescendant(hasTestTag("today_summary_cycle"))).saveScreenshot("hoy-objetivos")
+        compose.waitForIdle()
+        saveSheetScreenshot("hoy-objetivos")
         compose.onNodeWithTag("today_summary_cycle").performClick()
         compose.onNodeWithText("MINI").assertIsDisplayed()
         compose.onNodeWithTag("today_summary_customize").performClick()
@@ -145,10 +155,10 @@ class TodayTest {
         val target = JSONObject("""{"kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70}""")
         val amount = mutableStateOf(85.9)
         compose.setContent { NutriTheme(true) {
-            androidx.compose.foundation.layout.Column {
+            SurfaceForTest { androidx.compose.foundation.layout.Column {
                 val intake = JSONObject(current.toString()).put("micros", JSONObject().put("sodio_mg", amount.value))
                 JournalLiveSummary(listOf(intake), listOf(water), target, JSONObject())
-            }
+            } }
         } }
         compose.onNodeWithText("86 mg").assertIsDisplayed()
         compose.onNodeWithText("Parcial").assertIsDisplayed()
@@ -169,8 +179,10 @@ class TodayTest {
         val intake = "today_entry_entry"
         compose.onNodeWithTag("today_list").performScrollToNode(hasTestTag(intake))
         compose.onNodeWithTag(intake).performTouchInput { swipeLeft() }
+        compose.waitUntil(3_000) { snapshot.value.entries.isEmpty() }
         compose.onNodeWithTag(intake).assertDoesNotExist()
         compose.onNodeWithTag("today_undo").performClick()
+        compose.waitUntil(5_000) { snapshot.value.entries.size == 1 }
         compose.onNodeWithTag("today_list").performScrollToNode(hasTestTag(intake))
         compose.onNodeWithTag(intake).assertIsDisplayed()
     }

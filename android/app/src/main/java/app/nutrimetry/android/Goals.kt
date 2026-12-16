@@ -585,7 +585,7 @@ fun Targets(data: Snapshot, model: NutriModel? = null, change: (String) -> Unit)
         Surface(modifier = Modifier.goalSwipe(kind == "scheduled",date) { removing = rows }, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
             Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (kind == "current") Box(Modifier.padding(end = 5.dp).size(7.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+                    if (kind == "current") Box(Modifier.padding(end = 5.dp).size(7.dp).background(journalColor("good"), CircleShape))
                     Text(if (kind == "current") tr("Fase vigente").uppercase() else date,
                         Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (kind == "current") TextButton({ open("rules",date,rows) }) { Text(tr("Editar reglas"), fontSize = 12.sp) }

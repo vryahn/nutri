@@ -18,6 +18,8 @@ import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.*
 import org.junit.Assert.*
 
@@ -32,19 +34,46 @@ class AppFlowTest {
     private var width by mutableIntStateOf(375)
     private var dark by mutableStateOf(true)
     init {
-        val store = Store(context) { path, _, _ ->
+        // Same menu, portions and closed week as the iPhone fixture in DemoData.swift.
+        val foods = JSONArray("""[
+            {"id":"oats","name":"Avena integral","kcal":389,"protein_g":16.9,"carbs_g":66.3,"fat_g":6.9,"micros":{"fibra_g":10.6,"sodio_mg":2,"potasio_mg":429,"magnesio_mg":177}},
+            {"id":"yogurt","owner":"$owner","name":"Yogur natural","kcal":70,"protein_g":6,"carbs_g":7,"fat_g":2,"micros":{"sodio_mg":53,"calcio_mg":122,"fibra_g":0}},
+            {"id":"berries","name":"Frambuesas","kcal":52,"protein_g":1.2,"carbs_g":11.9,"fat_g":0.7,"micros":{"fibra_g":6.5,"sodio_mg":0,"potasio_mg":151,"magnesio_mg":22}},
+            {"id":"water","owner":"$owner","name":"Agua","kcal":0,"protein_g":0,"carbs_g":0,"fat_g":0,"micros":{"agua_ml":100,"fibra_g":0}}
+        ]""").journalRows()
+        val labels = JSONArray("""[{"id":"breakfast","name":"Desayuno","sort_order":0},{"id":"dinner","name":"Cena","sort_order":1}]""").journalRows()
+        val recipe = checkNotNull(recipePreview(listOf(RecipeIngredient(foods[0], "55"), RecipeIngredient(foods[1], "160")), 215.0))
+            .put("id","recipe").put("recipe_id","recipe").put("owner",owner).put("name","Avena con yogur").put("cooked_weight_g",215)
+        val prefs = JSONObject("""{"water_food_id":"water","water_glass_ml":350,"profile":{"height_cm":175}}""")
+        val data = Snapshot("$day", emptyList(), foods, listOf(recipe), labels, emptyList(), prefs)
+        val days = (0..7).associate { age ->
+            val date = day.minusDays(age.toLong()).toString()
+            fun row(id: String, grams: Int, meal: String? = null) = project(journalObject(
+                "day" to date, "id" to "$date-$id", "grams" to grams, "meal_label_id" to meal,
+                (if (id == "recipe") "recipe_id" else "food_id") to id), data)
+            date to listOf(row("recipe", 215, "breakfast"), row("berries", 140 - age * 3, "dinner"), row("water", 350))
+        }
+        val store = Store(context) { path, query, _ ->
+            fun inRange(date: String) = query.split('&').all {
+                when {
+                    it.startsWith("day=eq.") -> date == it.substringAfter('.')
+                    it.startsWith("day=gte.") -> date >= it.substringAfter('.')
+                    it.startsWith("day=lte.") -> date <= it.substringAfter('.')
+                    else -> true
+                }
+            }
             when (path.substringAfterLast('/')) {
                 "token" -> """{"user":{"id":"$owner","is_anonymous":true},"access_token":"fixture","refresh_token":"fixture","expires_in":3600}"""
-                "foods" -> """[{"id":"apple","name":"Manzana","kcal":52,"protein_g":0.3,"carbs_g":14,"fat_g":0.2,"micros":{"sodio_mg":1}}]"""
-                "recipes" -> """[{"id":"recipe","owner":"$owner","name":"Ensalada","cooked_weight_g":250}]"""
-                "recipe_per_100g" -> """[{"recipe_id":"recipe","kcal":80,"protein_g":3,"fat_g":4,"carbs_g":8}]"""
-                "meal_labels" -> """[{"id":"breakfast","name":"Desayuno","sort_order":0}]"""
-                "entry_nutrients" -> """[{"id":"item","food_id":"apple","item":"Manzana","day":"$day","meal_label_id":"breakfast","grams":100,"kcal":52,"protein_g":0.3,"carbs_g":14,"fat_g":0.2,"micros":{"sodio_mg":1}}]"""
-                "daily_totals" -> """[{"day":"$day","kcal":52,"protein_g":0.3,"carbs_g":14,"fat_g":0.2,"micros":{"sodio_mg":1}}]"""
+                "foods" -> JSONArray(foods).toString()
+                "recipes", "recipe_per_100g" -> JSONArray(listOf(recipe)).toString()
+                "meal_labels" -> JSONArray(labels).toString()
+                "prefs" -> """[{"data":$prefs}]"""
+                "entry_nutrients" -> JSONArray(days.filterKeys(::inRange).values.flatten()).toString()
+                "daily_totals" -> JSONArray(days.filterKeys(::inRange).map { (date, rows) -> journalTotal(date, rows) }).toString()
                 "target_edit_rows" -> (0..6).joinToString(",", "[", "]") {
-                    """{"id":"t$it","dow":$it,"valid_from":"${day.minusDays(40)}","label":"Fase de demostración","goal":"mantenimiento","kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70,"micros":{"agua_ml":3000}}"""
+                    """{"id":"t$it","dow":$it,"valid_from":"${day.minusDays(40)}","label":"Fase de demostración","goal":"mantenimiento","kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70,"micros":{"agua_ml":2100,"fibra_g":30}}"""
                 }
-                "body_metrics" -> """[{"id":"m","day":"$day","metrics":{"peso_kg":75.5}}]"""
+                "body_metrics" -> """[{"id":"m","day":"$day","metrics":{"peso_kg":72,"grasa_pct":20.5}}]"""
                 else -> "[]"
             }
         }
@@ -69,6 +98,13 @@ class AppFlowTest {
         nutriLanguage = "es"
     }
     @Test fun navigationAndEvidence() {
+        ui.runOnIdle {
+            val snapshot = requireNotNull(model.snapshot)
+            val total = requireNotNull(journalTotal("$day",snapshot.entries))
+            assertEquals(398.7, total.getDouble("kcal"), 0.01)
+            assertEquals(350.0, total.getJSONObject("micros").getDouble("agua_ml"), 0.01)
+            assertEquals(151.6, snapshot.recipes.single().getDouble("kcal"), 0.01)
+        }
         for (size in listOf(375,768,1280)) {
             ui.runOnIdle { width = size; dark = size != 768; model.measures = false }
             for (tab in 0..4) {
@@ -76,6 +112,7 @@ class AppFlowTest {
                 ui.runOnIdle { assertEquals(tab,model.page) }
                 ui.onNodeWithTag("context.add").assertIsDisplayed()
                 if (tab == 3) ui.onNodeWithText("Fase de demostración").assertExists()
+                if (tab == 4) ui.waitUntil(8_000) { ui.onAllNodesWithText("2450 ml").fetchSemanticsNodes().isNotEmpty() }
                 ui.onRoot().saveScreenshot("home-$size-$tab")
             }
             ui.onNodeWithText("Medidas").performClick()

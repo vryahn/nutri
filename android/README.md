@@ -62,7 +62,7 @@ Conserva la [batería de regresión](../docs/REVISION-INTEGRAL.md#uso-de-la-bate
 | D-01 a D-05, M-01 a M-06 | ProgressDataTest y ProgressScreensTest. Ver las verificaciones por caso de [Progreso](PROGRESS.md). |
 | A-01 a A-07, S-01 a S-04 | LoginTest, SessionTest, AndroidStringsTest y AppFlowTest. Verificar permisos, contraseña, avatar, cuentas, sesión caducada, huella de contrato, actualización y controles de seguridad en los entornos autorizados. |
 
-Las capturas de AppFlowTest usan anchos lógicos de 375, 768 y 1280 dp en un mismo emulador. Las tipografías y los datos de referencia provienen de los recursos de Apple. Los selectores de fechas y documentos, el teclado, los permisos, la navegación atrás y TalkBack dependen de Android. Para comparar, usa los mismos datos, fecha, idioma, tema y tamaño de texto. Compara también el resultado de cada operación tras cerrar y reabrir.
+Las capturas de AppFlowTest usan anchos lógicos de 375, 768 y 1280 dp en un mismo emulador. Las tipografías y el contrato se comparten con el cliente Apple. El escenario de navegación reproduce el menú de DemoData.swift de iPhone para hoy y los siete días cerrados anteriores. Comprueba 151.6 kcal por 100 g de avena con yogur, 398.7 kcal del día antes de redondear la tarjeta, 350 ml de agua de hoy y 2450 ml en la semana. El calendario del emulador determina las fechas. El acceso local de depuración de iPhone no forma parte del APK de distribución. Los selectores de fechas y documentos, el teclado, los permisos, la navegación atrás y TalkBack dependen de Android. Para comparar, usa los mismos datos, fecha, idioma, tema y tamaño de texto. Compara también el resultado de cada operación tras cerrar y reabrir.
 
 ## Datos y compilación
 

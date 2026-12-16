@@ -18,6 +18,15 @@ internal fun SemanticsNodeInteraction.saveScreenshot(name: String) {
     File(output, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
 }
 
+// ModalBottomSheet owns another window. The activity bitmap alone omits it.
+internal fun saveSheetScreenshot(name: String) {
+    if (BuildConfig.SUPABASE_URL != "https://nutri-test.invalid") return
+    val output = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir") ?: return
+    val bitmap = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+    File(output).mkdirs()
+    File(output, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+}
+
 class LoginTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
@@ -60,6 +69,6 @@ class ScreensTest {
 }
 
 @androidx.compose.runtime.Composable
-private fun SurfaceForTest(content: @androidx.compose.runtime.Composable () -> Unit) {
+internal fun SurfaceForTest(content: @androidx.compose.runtime.Composable () -> Unit) {
     androidx.compose.material3.Surface(content = content)
 }

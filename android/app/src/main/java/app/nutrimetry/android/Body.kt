@@ -412,6 +412,7 @@ private fun BodyFieldGrid(
                                 }, enabled = ready, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("body.metric.sueno_corto"),
                                     shape = RoundedCornerShape(12.dp),
                                     color = if (recorded == null) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
                                     border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))) {
                                     Box(Modifier.padding(horizontal = 9.dp, vertical = 6.dp), contentAlignment = Alignment.CenterStart) {
                                         Text("☾  " + progressTr("Dormí menos de %n h").replace("%n", (recorded ?: threshold).displayValue()),
@@ -431,6 +432,10 @@ private fun BodyFieldGrid(
                                     enabled = ready, placeholder = { Text("–") }, suffix = {
                                         Text(progressTr(metric.unit), style = MaterialTheme.typography.bodySmall)
                                     }, singleLine = true, shape = RoundedCornerShape(12.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
                                     keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
                                     isError = text.isNotBlank() && number == null)
@@ -458,7 +463,8 @@ private fun BodyDerivedGrid(values: JSONObject, inherited: Double?, height: Doub
                         ProgressHint(formulas[bodyDerived.indexOf(metric)])
                     }
                     Surface(Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("body.derived.${metric.key}"),
-                        shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                        shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant) {
                         Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text(values.diaryNumber(metric.key)?.displayValue() ?: "–", style = progressMono())

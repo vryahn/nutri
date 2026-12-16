@@ -496,9 +496,9 @@ internal fun Segment(labels: List<String>, selectedIndex: Int, modifier: Modifie
         .padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
         labels.forEachIndexed { i, label ->
             Box(Modifier.weight(1f).heightIn(min = 40.dp).clip(RoundedCornerShape(8.dp))
-                .background(if (i == selectedIndex) scheme.outlineVariant else Color.Transparent)
+                .background(if (i == selectedIndex) scheme.secondaryContainer else Color.Transparent)
                 .selectableTab(i == selectedIndex) { choose(i) }.padding(3.dp), contentAlignment = Alignment.Center) {
-                Text(tr(label), style = MaterialTheme.typography.labelMedium)
+                Text(tr(label), color = if (i == selectedIndex) scheme.onSecondaryContainer else scheme.onSurface, style = MaterialTheme.typography.labelMedium)
             }
         }
     }

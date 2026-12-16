@@ -72,9 +72,9 @@ internal fun ProgressPill(
     val scheme = MaterialTheme.colorScheme
     val selection = if (selected == null) Modifier else Modifier.semantics { this.selected = selected }
     Surface(onClick = action, modifier = modifier.heightIn(min = 44.dp).then(selection), enabled = enabled,
-        shape = RoundedCornerShape(radius.dp), color = if (selected == true) scheme.primary else scheme.surfaceVariant,
-        contentColor = if (selected == true) scheme.onPrimary else scheme.onSurfaceVariant,
-        border = BorderStroke(1.dp, if (selected == true) scheme.primary else scheme.outlineVariant)) {
+        shape = RoundedCornerShape(radius.dp), color = if (selected == true) scheme.secondary else scheme.surfaceVariant,
+        contentColor = if (selected == true) scheme.onSecondary else scheme.onSurfaceVariant,
+        border = BorderStroke(1.dp, if (selected == true) scheme.secondary else scheme.outlineVariant)) {
         Box(Modifier.padding(horizontal = 11.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
             Text(progressTr(label), style = MaterialTheme.typography.bodyMedium,
                 color = androidx.compose.material3.LocalContentColor.current.copy(alpha = if (enabled) 1f else 0.55f))
