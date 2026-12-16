@@ -35,9 +35,11 @@ jobs:
           gradle-version: '8.11.1'
       - name: Install Android SDK and emulator
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          "$tools/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
           sudo chmod a+rw /dev/kvm
-          echo no | avdmanager create avd --force --name nutri-ci --package 'system-images;android-35;google_apis;x86_64' --device pixel_2
+          echo no | "$tools/avdmanager" create avd --force --name nutri-ci --package 'system-images;android-35;google_apis;x86_64' --device pixel_2
       - name: Build and run local tests and lint
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Run instrumentation on Android 35
@@ -94,7 +96,8 @@ jobs:
           gradle-version: '8.11.1'
           cache-disabled: true
       - name: Install Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
       - name: Build release APK with public client configuration
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
