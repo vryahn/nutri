@@ -111,7 +111,7 @@ class CatalogFlowsTest {
         ui.onNodeWithText("Avena con yogur").performClick()
         ui.onNodeWithTag("recipes.preview.micros").performScrollTo().performClick()
         ui.onNodeWithText("Potasio").performScrollTo().assertExists()
-        ui.onNodeWithText("(parcial)", substring = true).assertExists()
+        ui.onAllNodesWithText("(parcial)", substring = true).assertCountEquals(2)
         ui.onAllNodesWithText("Sin dato").assertCountEquals(5)
     }
 

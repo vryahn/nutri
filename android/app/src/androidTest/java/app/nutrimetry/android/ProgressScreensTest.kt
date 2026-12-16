@@ -66,7 +66,7 @@ class ProgressScreensTest {
 
     @Test fun chartReopensWithProteinAndDashboardRadarShowsObservedPercent() {
         val model = fixture()
-        ui.setContent { NutriTheme(true) { Dashboard(snapshot, model) } }
+        ui.setContent { NutriTheme(true) { androidx.compose.material3.Surface { Dashboard(snapshot, model) } } }
         ui.onNodeWithTag("dashboard.preset.Hoy").performClick()
         ui.waitUntil(8_000) { ui.onAllNodesWithTag("dashboard.kpi.kcal").fetchSemanticsNodes().isNotEmpty() }
         ui.onRoot().progressScreenshot("progress-dashboard")
@@ -88,7 +88,7 @@ class ProgressScreensTest {
 
     @Test fun bodyDisplaysDerivedValuesAndDateNavigationRemainsReachable() {
         val model = fixture()
-        ui.setContent { NutriTheme(false) { Body(snapshot, model) } }
+        ui.setContent { NutriTheme(false) { androidx.compose.material3.Surface { Body(snapshot, model) } } }
         ui.waitUntil(8_000) { ui.onAllNodesWithText("72").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithTag("body.metric.peso_kg").assertIsDisplayed()
         ui.onRoot().progressScreenshot("progress-body")

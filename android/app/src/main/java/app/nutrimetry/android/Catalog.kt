@@ -430,7 +430,8 @@ private fun CatalogCard(row: JSONObject, recipe: Boolean, shape: RoundedCornerSh
     val scheme = MaterialTheme.colorScheme
     var offset by remember { mutableFloatStateOf(0f) }
     val latestDelete by rememberUpdatedState(delete)
-    val interaction = if (delete == null) Modifier else Modifier.pointerInput(row.optString("id"), delete) {
+    // A swipe on a shared food must cancel the tap without offering deletion.
+    val interaction = Modifier.pointerInput(row.optString("id")) {
         val threshold = 66.dp.toPx()
         val limit = 112.dp.toPx()
         detectHorizontalDragGestures(onDragEnd = {
@@ -438,10 +439,10 @@ private fun CatalogCard(row: JSONObject, recipe: Boolean, shape: RoundedCornerSh
             offset = 0f
         }, onDragCancel = { offset = 0f }) { change, dx ->
             change.consume()
-            offset = (offset + dx).coerceIn(-limit, 0f)
+            offset = if (latestDelete == null) 0f else (offset + dx).coerceIn(-limit, 0f)
         }
     }.semantics {
-        customActions = listOf(CustomAccessibilityAction(catalogTr("Borrar") + " " + row.catalogName()) {
+        if (delete != null) customActions = listOf(CustomAccessibilityAction(catalogTr("Borrar") + " " + row.catalogName()) {
             delete()
             true
         })

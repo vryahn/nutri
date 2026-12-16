@@ -2,7 +2,9 @@ package app.nutrimetry.android
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -127,7 +129,7 @@ class TodayTest {
         compose.onNodeWithText("ESTADO ACTUAL").assertIsDisplayed()
         compose.onNodeWithTag("today_summary_cycle").performClick()
         compose.onNodeWithText("OBJETIVOS").assertIsDisplayed()
-        compose.onRoot().saveScreenshot("hoy-objetivos")
+        compose.onNode(isRoot() and hasAnyDescendant(hasTestTag("today_summary_cycle"))).saveScreenshot("hoy-objetivos")
         compose.onNodeWithTag("today_summary_cycle").performClick()
         compose.onNodeWithText("MINI").assertIsDisplayed()
         compose.onNodeWithTag("today_summary_customize").performClick()

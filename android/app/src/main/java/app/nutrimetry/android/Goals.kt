@@ -585,7 +585,8 @@ fun Targets(data: Snapshot, model: NutriModel? = null, change: (String) -> Unit)
         Surface(modifier = Modifier.goalSwipe(kind == "scheduled",date) { removing = rows }, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
             Column(Modifier.fillMaxWidth().padding(15.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (kind == "current") "● " + tr("Fase vigente").uppercase() else date,
+                    if (kind == "current") Box(Modifier.padding(end = 5.dp).size(7.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+                    Text(if (kind == "current") tr("Fase vigente").uppercase() else date,
                         Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (kind == "current") TextButton({ open("rules",date,rows) }) { Text(tr("Editar reglas"), fontSize = 12.sp) }
                     OutlinedButton({ open(kind,date,rows) }) { Text(tr(if (kind == "history") "Editar meta" else "Editar"), fontSize = 12.sp) }
@@ -604,7 +605,9 @@ fun Targets(data: Snapshot, model: NutriModel? = null, change: (String) -> Unit)
                 }
                 if (kind == "current") {
                     val fraction = if (finish == null) 0f else elapsed.toFloat() / (ChronoUnit.DAYS.between(LocalDate.parse(date),LocalDate.parse(finish))+1)
-                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                    Box(Modifier.fillMaxWidth().height(4.dp).background(MaterialTheme.colorScheme.outlineVariant, CircleShape)) {
+                        if (finish != null) Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).fillMaxHeight().background(MaterialTheme.colorScheme.primary, CircleShape))
+                    }
                 }
                 first.diaryText("applied_rule")?.let { Text(it,style = MaterialTheme.typography.bodySmall) }
                 val rules = first.optJSONObject("rules")

@@ -31,9 +31,13 @@ class NutriApplication : Application() {
         val labels = text("NativeTranslations.txt").lineSequence().map { it.trim().removeSuffix(",") }
             .filter { it.startsWith('"') }.joinToString(",")
         nativeLabels = JSONObject("{$labels}")
-        sans = FontFamily(Typeface.createFromAsset(assets, "Inter.ttf"))
-        displayFont = FontFamily(Typeface.createFromAsset(assets, "SpaceGrotesk.ttf"))
-        nutriMono = FontFamily(Typeface.createFromAsset(assets, "JetBrainsMono.ttf"))
+        fun family(file: String, weight: Int) = FontFamily(
+            Typeface.Builder(assets, file).setFontVariationSettings("'wght' $weight").setWeight(weight).build()
+                ?: Typeface.createFromAsset(assets, file)
+        )
+        sans = family("Inter.ttf", 450)
+        displayFont = family("SpaceGrotesk.ttf", 650)
+        nutriMono = family("JetBrainsMono.ttf", 500)
         nutriLanguage = getSharedPreferences("nutri", MODE_PRIVATE).getString("language", null)
             ?: if (Locale.getDefault().language == "en") "en" else "es"
     }

@@ -39,7 +39,7 @@ class AppFlowTest {
                 "recipes" -> """[{"id":"recipe","owner":"$owner","name":"Ensalada","cooked_weight_g":250}]"""
                 "recipe_per_100g" -> """[{"recipe_id":"recipe","kcal":80,"protein_g":3,"fat_g":4,"carbs_g":8}]"""
                 "meal_labels" -> """[{"id":"breakfast","name":"Desayuno","sort_order":0}]"""
-                "entry_nutrients" -> """[{"id":"item","food_id":"apple","name":"Manzana","day":"$day","meal_label_id":"breakfast","grams":100,"kcal":52,"protein_g":0.3,"carbs_g":14,"fat_g":0.2,"micros":{"sodio_mg":1}}]"""
+                "entry_nutrients" -> """[{"id":"item","food_id":"apple","item":"Manzana","day":"$day","meal_label_id":"breakfast","grams":100,"kcal":52,"protein_g":0.3,"carbs_g":14,"fat_g":0.2,"micros":{"sodio_mg":1}}]"""
                 "daily_totals" -> """[{"day":"$day","kcal":52,"protein_g":0.3,"carbs_g":14,"fat_g":0.2,"micros":{"sodio_mg":1}}]"""
                 "target_edit_rows" -> (0..6).joinToString(",", "[", "]") {
                     """{"id":"t$it","dow":$it,"valid_from":"${day.minusDays(40)}","label":"Fase de demostración","goal":"mantenimiento","kcal":2050,"protein_g":110,"carbs_g":245,"fat_g":70,"micros":{"agua_ml":3000}}"""
@@ -83,7 +83,8 @@ class AppFlowTest {
             ui.onRoot().saveScreenshot("home-$size-body")
         }
         ui.runOnIdle { nutriLanguage = "en" }
-        ui.onNodeWithText("Today").assertExists()
+        ui.onNodeWithTag("tab_0").assertTextContains("Today").performClick()
+        ui.runOnIdle { assertEquals(0, model.page) }
     }
     @Test fun foodRoutingClearsOnCancelAndPreservesCompletedHistoricalOrigin() {
         val monday = day.minusDays(1).toString()
